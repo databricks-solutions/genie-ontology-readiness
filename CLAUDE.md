@@ -54,7 +54,7 @@ from Git or use Autoscaling Lakebase.
 **Lakebase: Autoscaling (default) vs Provisioned (legacy).** With `USE_LAKEBASE=true` and no
 `LAKEBASE_INSTANCE_NAME`, `post_deploy.py` takes the **Autoscaling** branch — now the default and
 fully automated. It idempotently creates-or-reuses the project / branch / endpoint / database and
-the app SP's Postgres role (`role_id` = `gor_<sp>`, starts with a letter; `postgres_role` = the SP
+the app SP's Postgres role (`role_id` = `gor-<sp>`, starts with a letter; `postgres_role` = the SP
 client-id UUID), resolves the database's real underscore Postgres name, renders `LAKEBASE_ENDPOINT_NAME`
 + `LAKEBASE_DATABASE` + `LAKEBASE_USER` into the published `app.yaml`, attaches the `lakebase-db`
 resource itself via `apps update --json` with the `postgres` shape (`{branch, database,

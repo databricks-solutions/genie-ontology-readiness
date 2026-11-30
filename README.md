@@ -434,7 +434,7 @@ also runs as the SP.
 > **Lakebase history: the SP Postgres role and the database-name trap.** For history, the app
 > connects to Lakebase as its own service principal, so the SP needs a **Postgres role** on the
 > Lakebase branch. On the **Autoscaling** (default) path, `post_deploy.py` creates it for you: a
-> role whose id starts with a letter (`gor_<sp>`, the SP client-id UUID sanitized) and whose
+> role whose id starts with a letter (`gor-<sp>`, the SP client-id UUID sanitized) and whose
 > `postgres_role` is the raw SP client-id UUID, then it grants that role schema privileges on the
 > history schemas. **Database-name trap:** a Lakebase Autoscaling database has a hyphenated
 > *resource id* (e.g. `databricks-postgres`) that is **not** its actual Postgres database name,
