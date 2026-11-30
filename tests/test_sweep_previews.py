@@ -521,3 +521,37 @@ def test_main_dry_run_with_registry_tracked_touches_nothing(monkeypatch, capsys,
     assert saved["called"] is False                   # registry never saved
     assert json.loads(path.read_text()) == json.loads(original)   # file untouched
     assert "WOULD REAP gor-pr-feat" in out
+
+
+# --------------------------------------------------------------------------- #
+# Blocking #3 (remaining): a failed live enumeration must not bypass the summary
+# --------------------------------------------------------------------------- #
+def test_run_converts_missing_command_to_failed_result():
+    # A missing/non-executable command raises OSError inside subprocess.run; _run
+    # must turn that into a non-zero CompletedProcess rather than propagate.
+    res = sweep._run(["definitely-not-a-real-binary-xyz-123", "--help"])
+    assert isinstance(res, subprocess.CompletedProcess)
+    assert res.returncode != 0 and res.stdout == ""
+    assert "definitely-not-a-real-binary-xyz-123" in res.stderr
+
+
+def test_main_enumeration_failure_still_sweeps_registry_and_prints_summary(monkeypatch, capsys, tmp_path):
+    (tmp_path / ".polly").mkdir()
+    path = tmp_path / ".polly" / "registry.json"
+    path.write_text(json.dumps([{"slug": "feat", "pr": 42, "worktree": "/wt/feat", "branch": "feat/x"}]))
+    reg = sweep.Registry.load(tmp_path)
+    calls = _wire_main(monkeypatch, [], {"42": "MERGED"}, registry=reg)
+
+    def boom(profile=None):
+        raise RuntimeError("databricks: command not found")
+
+    monkeypatch.setattr(sweep, "list_preview_apps", boom)
+    rc = sweep.main(["--apply"])
+    out = capsys.readouterr().out
+    assert rc == 1                                    # non-zero despite no per-candidate failure
+    assert "live app enumeration" in out              # the enumeration failure is reported
+    assert "LIVE ENUMERATION INCOMPLETE" in out       # header flags the partial list
+    assert "live enumeration incomplete" in out       # summary flags it too
+    assert "summary:" in out                          # the summary always prints
+    assert calls["destroy"] == ["feat"]               # registry-only candidate still considered + reaped
+    assert json.loads(path.read_text()) == []         # and its entry dropped after a clean reap

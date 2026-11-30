@@ -418,18 +418,28 @@ def main(argv=None):
 
     scope_slug = _resolve_scope_slug(parser, args)
     registry = Registry.load(ROOT)
-    try:
-        app_names = list_preview_apps(args.profile)
-    except (RuntimeError, ValueError, OSError) as exc:
-        parser.exit(1, f"ERROR: {exc}\n")
-
-    candidates = build_candidates(app_names, registry, scope_slug=scope_slug)
-    mode = "APPLY" if args.apply else "DRY-RUN"
-    print(f"sweep_previews [{mode}] — {len(candidates)} candidate preview(s) "
-          f"({len(app_names)} live gor-pr- app(s))", flush=True)
 
     reaped, skipped, failed = [], [], []
     reaped_slugs = set()
+
+    # A failed live enumeration must NOT abort the run: we still reap any
+    # registry-tracked previews that don't depend on the live list, record the
+    # enumeration failure, and always print the summary below. Suppressing the
+    # summary here would make a broken CLI look like "nothing to reap".
+    enumeration_ok = True
+    try:
+        app_names = list_preview_apps(args.profile)
+    except (RuntimeError, ValueError, OSError) as exc:
+        enumeration_ok = False
+        app_names = []
+        failed.append((None, f"live enumeration failed: {exc}"))
+        print(f"  FAIL   live app enumeration — {exc}", flush=True)
+
+    candidates = build_candidates(app_names, registry, scope_slug=scope_slug)
+    mode = "APPLY" if args.apply else "DRY-RUN"
+    enum_note = "" if enumeration_ok else " — LIVE ENUMERATION INCOMPLETE, registry-only"
+    print(f"sweep_previews [{mode}] — {len(candidates)} candidate preview(s) "
+          f"({len(app_names)} live gor-pr- app(s){enum_note})", flush=True)
     for cand in sorted(candidates, key=lambda c: c.slug):
         # Each candidate is isolated: any unexpected error is recorded as a failure
         # and the loop moves on, so one bad candidate never aborts the sweep or
@@ -479,7 +489,9 @@ def main(argv=None):
             print(f"  FAIL   registry save — {exc}", flush=True)
 
     verb = "reaped" if args.apply else "would reap"
-    print(f"\nsummary: {len(reaped)} {verb}, {len(skipped)} skipped, {len(failed)} failed", flush=True)
+    enum_summary = "" if enumeration_ok else " (live enumeration incomplete — results may be partial)"
+    print(f"\nsummary: {len(reaped)} {verb}, {len(skipped)} skipped, {len(failed)} failed{enum_summary}",
+          flush=True)
     return 1 if failed else 0
 
 
