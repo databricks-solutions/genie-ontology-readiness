@@ -440,7 +440,7 @@ GENIE_ACTIVE_WINDOW_DAYS = 30
 # create/update events, not on query/conversation events that drive 30-day usage).
 GENIE_NAME_LOOKBACK_DAYS = 90
 
-# Real usage is measured from CONVERSATION-bearing actions only, NOT raw audit
+# Real usage is measured from successful conversation / Agent-mode question actions, NOT raw audit
 # events. Raw events are dominated by genieGetSpace polling and service/eval
 # accounts, which overstate usage (#24). An agent is "active" when it has at
 # least one of these actions in the 30-day window; questions_30d counts them and
@@ -449,6 +449,8 @@ GENIE_CONVERSATION_ACTIONS = (
     "genieStartConversationMessage",
     "createConversationMessage",
     "genieCreateConversationMessage",
+    "createAgenticResponse",
+    "genieCreateAgenticResponse",
 )
 # Best-effort agent-type classification: a space is DASHBOARD-EMBEDDED (an AI/BI
 # Dashboard agent) when its space_id appears in the response.result of one of
@@ -535,7 +537,8 @@ GENIE_AGENTS = _index({
                 "otherwise STANDALONE (absence-of-evidence default). POPULATION vs USAGE: total counts agents "
                 "that EXIST (any aibiGenie event is evidence of existence), but every USAGE signal — "
                 "active_30d, active-share, distinct_users_30d, questions_30d and recency "
-                "(last_active_date) — is derived from CONVERSATION actions only (never raw events, "
+                "(last_active_date) — is derived from SUCCESSFUL (2xx) CONVERSATION / Agent-mode "
+                "question actions only (never raw events, "
                 "which overstate via genieGetSpace polling and service/eval accounts). So an "
                 "existing-but-never-conversed agent lowers active-share and earns no recency rather "
                 "than being dropped. questions_30d/distinct_users_30d/active_30d are over the last "
@@ -545,7 +548,7 @@ GENIE_AGENTS = _index({
             "sql": (
                 "WITH genie_events AS (\n"
                 "  SELECT request_params.space_id AS space_id, action_name, event_date,\n"
-                "         user_identity.email AS user_email\n"
+                "         user_identity.email AS user_email, response.status_code AS status_code\n"
                 "  FROM system.access.audit\n"
                 "  WHERE service_name = 'aibiGenie'\n"
                 "    AND request_params.space_id IS NOT NULL\n"
@@ -574,10 +577,12 @@ GENIE_AGENTS = _index({
                 "  SELECT space_id,\n"
                 "         MAX(CASE WHEN lower(action_name) = 'trashspace' THEN 1 ELSE 0 END) AS trashed,\n"
                 f"         SUM(CASE WHEN lower(action_name) IN ({_GENIE_CONV_SQL})\n"
+                "                   AND status_code BETWEEN 200 AND 299\n"
                 f"                   AND event_date >= current_date() - INTERVAL {GENIE_ACTIVE_WINDOW_DAYS} DAYS\n"
                 "                  THEN 1 ELSE 0 END) AS questions_30d,\n"
                 "         -- recency is conversation-only: polling (genieGetSpace) must not earn it\n"
                 f"         MAX(CASE WHEN lower(action_name) IN ({_GENIE_CONV_SQL})\n"
+                "                   AND status_code BETWEEN 200 AND 299\n"
                 "                  THEN event_date END) AS last_active_date\n"
                 "  FROM genie_events GROUP BY space_id\n"
                 "),\n"
@@ -596,6 +601,7 @@ GENIE_AGENTS = _index({
                 "  (SELECT COALESCE(SUM(questions_30d), 0) FROM standalone) AS questions_30d,\n"
                 "  (SELECT COUNT(DISTINCT e.user_email) FROM genie_events e\n"
                 f"     WHERE lower(e.action_name) IN ({_GENIE_CONV_SQL})\n"
+                "       AND e.status_code BETWEEN 200 AND 299\n"
                 f"       AND e.event_date >= current_date() - INTERVAL {GENIE_ACTIVE_WINDOW_DAYS} DAYS\n"
                 "       AND e.space_id IN (SELECT space_id FROM standalone)) AS distinct_users_30d,\n"
                 "  (SELECT MAX(last_active_date) FROM standalone) AS last_active_date,\n"

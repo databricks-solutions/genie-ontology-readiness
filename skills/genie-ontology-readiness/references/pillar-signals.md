@@ -301,10 +301,10 @@ earns **no** recency, rather than being dropped from the count.
 **Signals**
 
 ```sql
--- Graded usage for STANDALONE Genie Agents, from the audit log over the last 90 days (aibiGenie), minus trashed spaces. A space is DASHBOARD-EMBEDDED (counted separately, not scored) when its space_id is either the OWN request_params.space_id of a getDashboardGenie/updateDashboardGenie row (the dashboard-genie wrapper construct itself) or EXACTLY equals the space_id/genie_space_id value parsed from such a row's response.result JSON (exact match, not a substring); otherwise STANDALONE (absence-of-evidence default). POPULATION vs USAGE: total counts agents that EXIST (any aibiGenie event is evidence of existence), but every USAGE signal — active_30d, active-share, distinct_users_30d, questions_30d and recency (last_active_date) — is derived from CONVERSATION actions only (never raw events, which overstate via genieGetSpace polling and service/eval accounts). So an existing-but-never-conversed agent lowers active-share and earns no recency rather than being dropped. questions_30d/distinct_users_30d/active_30d are over the last 30 days; last_active_date is the most recent conversation over the full lookback.
+-- Graded usage for STANDALONE Genie Agents, from the audit log over the last 90 days (aibiGenie), minus trashed spaces. A space is DASHBOARD-EMBEDDED (counted separately, not scored) when its space_id is either the OWN request_params.space_id of a getDashboardGenie/updateDashboardGenie row (the dashboard-genie wrapper construct itself) or EXACTLY equals the space_id/genie_space_id value parsed from such a row's response.result JSON (exact match, not a substring); otherwise STANDALONE (absence-of-evidence default). POPULATION vs USAGE: total counts agents that EXIST (any aibiGenie event is evidence of existence), but every USAGE signal — active_30d, active-share, distinct_users_30d, questions_30d and recency (last_active_date) — is derived from SUCCESSFUL (2xx) CONVERSATION / Agent-mode question actions only (never raw events, which overstate via genieGetSpace polling and service/eval accounts). So an existing-but-never-conversed agent lowers active-share and earns no recency rather than being dropped. questions_30d/distinct_users_30d/active_30d are over the last 30 days; last_active_date is the most recent conversation over the full lookback.
 WITH genie_events AS (
   SELECT request_params.space_id AS space_id, action_name, event_date,
-         user_identity.email AS user_email
+         user_identity.email AS user_email, response.status_code AS status_code
   FROM system.access.audit
   WHERE service_name = 'aibiGenie'
     AND request_params.space_id IS NOT NULL
@@ -330,11 +330,13 @@ dashboard_space_ids AS (
 per_space AS (
   SELECT space_id,
          MAX(CASE WHEN lower(action_name) = 'trashspace' THEN 1 ELSE 0 END) AS trashed,
-         SUM(CASE WHEN lower(action_name) IN ('geniestartconversationmessage', 'createconversationmessage', 'geniecreateconversationmessage')
+         SUM(CASE WHEN lower(action_name) IN ('geniestartconversationmessage', 'createconversationmessage', 'geniecreateconversationmessage', 'createagenticresponse', 'geniecreateagenticresponse')
+                   AND status_code BETWEEN 200 AND 299
                    AND event_date >= current_date() - INTERVAL 30 DAYS
                   THEN 1 ELSE 0 END) AS questions_30d,
          -- recency is conversation-only: polling (genieGetSpace) must not earn it
-         MAX(CASE WHEN lower(action_name) IN ('geniestartconversationmessage', 'createconversationmessage', 'geniecreateconversationmessage')
+         MAX(CASE WHEN lower(action_name) IN ('geniestartconversationmessage', 'createconversationmessage', 'geniecreateconversationmessage', 'createagenticresponse', 'geniecreateagenticresponse')
+                   AND status_code BETWEEN 200 AND 299
                   THEN event_date END) AS last_active_date
   FROM genie_events GROUP BY space_id
 ),
@@ -352,7 +354,8 @@ SELECT
   (SELECT COUNT(*) FROM standalone WHERE questions_30d > 0) AS active_30d,
   (SELECT COALESCE(SUM(questions_30d), 0) FROM standalone) AS questions_30d,
   (SELECT COUNT(DISTINCT e.user_email) FROM genie_events e
-     WHERE lower(e.action_name) IN ('geniestartconversationmessage', 'createconversationmessage', 'geniecreateconversationmessage')
+     WHERE lower(e.action_name) IN ('geniestartconversationmessage', 'createconversationmessage', 'geniecreateconversationmessage', 'createagenticresponse', 'geniecreateagenticresponse')
+       AND e.status_code BETWEEN 200 AND 299
        AND e.event_date >= current_date() - INTERVAL 30 DAYS
        AND e.space_id IN (SELECT space_id FROM standalone)) AS distinct_users_30d,
   (SELECT MAX(last_active_date) FROM standalone) AS last_active_date,

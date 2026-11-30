@@ -466,28 +466,80 @@ class GenieClassificationTest(unittest.TestCase):
         con.execute("CREATE OR REPLACE MACRO get_json_object(j, p) AS json_extract_string(j, p)")
         con.execute("CREATE TABLE audit (event_date DATE, service_name VARCHAR, action_name VARCHAR, "
                     "request_params STRUCT(space_id VARCHAR, display_name VARCHAR), "
-                    "user_identity STRUCT(email VARCHAR), response STRUCT(result VARCHAR), workspace_id BIGINT)")
+                    "user_identity STRUCT(email VARCHAR), response STRUCT(result VARCHAR, status_code INTEGER), workspace_id BIGINT)")
         con.execute(
             "INSERT INTO audit VALUES "
             # standalone, active: two distinct users ask questions in the last 30 days
-            "(current_date() - 3, 'aibiGenie', 'createConversationMessage', {'space_id': 'fresh', 'display_name': 'Fresh'}, {'email': 'alice@example.com'}, {'result': NULL}, 1), "
-            "(current_date() - 3, 'aibiGenie', 'genieStartConversationMessage', {'space_id': 'fresh', 'display_name': 'Fresh'}, {'email': 'bob@example.com'}, {'result': NULL}, 1), "
+            "(current_date() - 3, 'aibiGenie', 'createConversationMessage', {'space_id': 'fresh', 'display_name': 'Fresh'}, {'email': 'alice@example.com'}, {'result': NULL, 'status_code': 200}, 1), "
+            "(current_date() - 3, 'aibiGenie', 'genieStartConversationMessage', {'space_id': 'fresh', 'display_name': 'Fresh'}, {'email': 'bob@example.com'}, {'result': NULL, 'status_code': 200}, 1), "
             # standalone, stale: a conversation 60 days ago (counted, not active)
-            "(current_date() - 60, 'aibiGenie', 'createConversationMessage', {'space_id': 'stale', 'display_name': 'Stale'}, {'email': 'alice@example.com'}, {'result': NULL}, 1), "
+            "(current_date() - 60, 'aibiGenie', 'createConversationMessage', {'space_id': 'stale', 'display_name': 'Stale'}, {'email': 'alice@example.com'}, {'result': NULL, 'status_code': 200}, 1), "
             # trashed: excluded entirely
-            "(current_date() - 5, 'aibiGenie', 'trashSpace', {'space_id': 'gone', 'display_name': NULL}, {'email': 'alice@example.com'}, {'result': NULL}, 1), "
+            "(current_date() - 5, 'aibiGenie', 'trashSpace', {'space_id': 'gone', 'display_name': NULL}, {'email': 'alice@example.com'}, {'result': NULL, 'status_code': 200}, 1), "
             # polling noise with the 'new' placeholder id: not an agent
-            "(current_date() - 2, 'aibiGenie', 'genieGetSpace', {'space_id': 'new', 'display_name': NULL}, {'email': 'svc@example.com'}, {'result': NULL}, 1), "
+            "(current_date() - 2, 'aibiGenie', 'genieGetSpace', {'space_id': 'new', 'display_name': NULL}, {'email': 'svc@example.com'}, {'result': NULL, 'status_code': 200}, 1), "
             # standalone, polling only: a recent genieGetSpace with no conversation. It EXISTS
             # (counted in total) but must not be active and must not drive recency.
-            "(current_date() - 1, 'aibiGenie', 'genieGetSpace', {'space_id': 'poll', 'display_name': 'Poll'}, {'email': 'svc@example.com'}, {'result': NULL}, 1), "
+            "(current_date() - 1, 'aibiGenie', 'genieGetSpace', {'space_id': 'poll', 'display_name': 'Poll'}, {'email': 'svc@example.com'}, {'result': NULL, 'status_code': 200}, 1), "
             # dashboard-embedded via response.result: 'dash' is a standalone-looking conversation
             # agent, but a dashboard-genie row embeds it, so it leaves the scored population.
-            "(current_date() - 2, 'aibiGenie', 'createConversationMessage', {'space_id': 'dash', 'display_name': 'Dash'}, {'email': 'carol@example.com'}, {'result': NULL}, 1), "
+            "(current_date() - 2, 'aibiGenie', 'createConversationMessage', {'space_id': 'dash', 'display_name': 'Dash'}, {'email': 'carol@example.com'}, {'result': NULL, 'status_code': 200}, 1), "
             # the dashboard-genie row itself: its OWN wrapper space_id 'wrap' is a dashboard
             # construct (not a standalone agent), and its response.result embeds 'dash'.
-            "(current_date() - 1, 'aibiGenie', 'getDashboardGenie', {'space_id': 'wrap', 'display_name': NULL}, {'email': 'carol@example.com'}, {'result': '{\"genie_space_id\":\"dash\"}'}, 1)")
+            "(current_date() - 1, 'aibiGenie', 'getDashboardGenie', {'space_id': 'wrap', 'display_name': NULL}, {'email': 'carol@example.com'}, {'result': '{\"genie_space_id\":\"dash\"}', 'status_code': 200}, 1)")
         return con
+
+    def _usage_queries(self, actions, status_codes, count=1):
+        con = self._audit_table()
+        con.execute("DELETE FROM audit")
+        con.execute("ALTER TABLE audit ADD COLUMN event_time TIMESTAMP DEFAULT current_timestamp")
+        for action in actions:
+            for status in status_codes:
+                for i in range(count):
+                    con.execute(
+                        "INSERT INTO audit (event_date, service_name, action_name, request_params, "
+                        "user_identity, response, workspace_id) VALUES "
+                        "(current_date(), 'aibiGenie', ?, {'space_id': 'solo', 'display_name': 'Solo'}, "
+                        "{'email': ?}, {'result': NULL, 'status_code': ?}, 1)",
+                        [action, f"user{i}@example.com", status])
+
+        async def execute(sql, **kwargs):
+            result = con.execute(sql.replace("system.access.audit", "audit"))
+            return [dict(zip([d[0] for d in result.description], row)) for row in result.fetchall()]
+
+        with patch.object(probes, "execute_sql", side_effect=execute), \
+             patch.object(probes, "is_multi_workspace", return_value=False):
+            audit = asyncio.run(probes._genie_audit_counts())
+            rows = asyncio.run(probes._genie_audit_rows())
+        con.close()
+        self.assertIsNotNone(audit["total"])  # a SQL error must not pass as graceful degradation
+        self.assertEqual(len(rows), 1)
+        return audit, rows[0]
+
+    def test_agent_mode_only_questions_are_used_in_aggregate_and_drill_down(self):
+        for action in ("createAgenticResponse", "genieCreateAgenticResponse"):
+            with self.subTest(action=action):
+                audit, row = self._usage_queries([action], [200, 299])
+                self.assertEqual((audit["active_30d"], audit["questions_30d"],
+                                  audit["distinct_users_30d"], audit["recency_days"]), (1, 2, 1, 0))
+                self.assertEqual((row["active_30d"], row["questions"], row["users"]), ("Yes", 2, 1))
+
+    def test_100_forbidden_questions_earn_zero_usage_points(self):
+        for action in S.GENIE_CONVERSATION_ACTIONS:
+            with self.subTest(action=action):
+                audit, row = self._usage_queries([action], [403], count=100)
+                self.assertEqual((audit["active_30d"], audit["questions_30d"],
+                                  audit["distinct_users_30d"], audit["recency_days"]), (0, 0, 0, None))
+                score = S.genie_usage_score(audit["total"], audit["active_30d"],
+                                            audit["distinct_users_30d"], audit["questions_30d"],
+                                            audit["recency_days"])
+                self.assertEqual(score - S.GENIE_EXISTENCE_POINTS, 0)
+                self.assertEqual((row["active_30d"], row["questions"], row["users"]), ("No", 0, 0))
+
+    def test_only_2xx_requests_count_in_mixed_activity(self):
+        audit, row = self._usage_queries(S.GENIE_CONVERSATION_ACTIONS, [199, 200, 299, 300, 403, 500, None])
+        self.assertEqual(audit["questions_30d"], 2 * len(S.GENIE_CONVERSATION_ACTIONS))
+        self.assertEqual(row["questions"], audit["questions_30d"])
 
     def test_dashboard_embedded_excluded_from_scored_population(self):
         con = self._audit_table()
@@ -532,15 +584,15 @@ class GenieClassificationTest(unittest.TestCase):
         con.execute("CREATE OR REPLACE MACRO get_json_object(j, p) AS json_extract_string(j, p)")
         con.execute("CREATE TABLE audit (event_date DATE, service_name VARCHAR, action_name VARCHAR, "
                     "request_params STRUCT(space_id VARCHAR, display_name VARCHAR), "
-                    "user_identity STRUCT(email VARCHAR), response STRUCT(result VARCHAR), workspace_id BIGINT)")
+                    "user_identity STRUCT(email VARCHAR), response STRUCT(result VARCHAR, status_code INTEGER), workspace_id BIGINT)")
         con.execute(
             "INSERT INTO audit VALUES "
             # two standalone agents whose ids overlap: 'abc' is a substring of 'abcd'
-            "(current_date() - 2, 'aibiGenie', 'createConversationMessage', {'space_id': 'abc', 'display_name': 'ABC'}, {'email': 'alice@example.com'}, {'result': NULL}, 1), "
-            "(current_date() - 2, 'aibiGenie', 'createConversationMessage', {'space_id': 'abcd', 'display_name': 'ABCD'}, {'email': 'bob@example.com'}, {'result': NULL}, 1), "
+            "(current_date() - 2, 'aibiGenie', 'createConversationMessage', {'space_id': 'abc', 'display_name': 'ABC'}, {'email': 'alice@example.com'}, {'result': NULL, 'status_code': 200}, 1), "
+            "(current_date() - 2, 'aibiGenie', 'createConversationMessage', {'space_id': 'abcd', 'display_name': 'ABCD'}, {'email': 'bob@example.com'}, {'result': NULL, 'status_code': 200}, 1), "
             # a dashboard-genie row whose parsed space_id is EXACTLY 'abc'; its result text
             # also mentions 'abcd' as a substring, which must NOT classify 'abcd'.
-            "(current_date() - 1, 'aibiGenie', 'getDashboardGenie', {'space_id': 'wrap', 'display_name': NULL}, {'email': 'alice@example.com'}, {'result': '{\"space_id\":\"abc\",\"note\":\"linked from abcd dashboard\"}'}, 1)")
+            "(current_date() - 1, 'aibiGenie', 'getDashboardGenie', {'space_id': 'wrap', 'display_name': NULL}, {'email': 'alice@example.com'}, {'result': '{\"space_id\":\"abc\",\"note\":\"linked from abcd dashboard\"}', 'status_code': 200}, 1)")
         sql = S.render_sql(S.GENIE_AGENTS["queries_by_id"]["audit_counts"]["sql"], workspace_filter="")
         sql = sql.replace("system.access.audit", "audit").rstrip(";")
         cols = [d[0] for d in con.execute(sql).description]
@@ -564,13 +616,13 @@ class GenieClassificationTest(unittest.TestCase):
         con.execute("CREATE OR REPLACE MACRO get_json_object(j, p) AS json_extract_string(j, p)")
         con.execute("CREATE TABLE audit (event_date DATE, service_name VARCHAR, action_name VARCHAR, "
                     "request_params STRUCT(space_id VARCHAR, display_name VARCHAR), "
-                    "user_identity STRUCT(email VARCHAR), response STRUCT(result VARCHAR), workspace_id BIGINT)")
+                    "user_identity STRUCT(email VARCHAR), response STRUCT(result VARCHAR, status_code INTEGER), workspace_id BIGINT)")
         con.execute(
             "INSERT INTO audit VALUES "
             # a plain standalone conversation agent
-            "(current_date() - 2, 'aibiGenie', 'createConversationMessage', {'space_id': 'solo', 'display_name': 'Solo'}, {'email': 'carol@example.com'}, {'result': NULL}, 1), "
+            "(current_date() - 2, 'aibiGenie', 'createConversationMessage', {'space_id': 'solo', 'display_name': 'Solo'}, {'email': 'carol@example.com'}, {'result': NULL, 'status_code': 200}, 1), "
             # wrapper-only: a getDashboardGenie row with NULL response.result; its own space_id is the wrapper
-            "(current_date() - 1, 'aibiGenie', 'getDashboardGenie', {'space_id': 'wraponly', 'display_name': NULL}, {'email': 'carol@example.com'}, {'result': NULL}, 1)")
+            "(current_date() - 1, 'aibiGenie', 'getDashboardGenie', {'space_id': 'wraponly', 'display_name': NULL}, {'email': 'carol@example.com'}, {'result': NULL, 'status_code': 200}, 1)")
         sql = S.render_sql(S.GENIE_AGENTS["queries_by_id"]["audit_counts"]["sql"], workspace_filter="")
         sql = sql.replace("system.access.audit", "audit").rstrip(";")
         cols = [d[0] for d in con.execute(sql).description]
@@ -591,18 +643,18 @@ class GenieClassificationTest(unittest.TestCase):
         con.execute("CREATE OR REPLACE MACRO get_json_object(j, p) AS json_extract_string(j, p)")
         con.execute("CREATE TABLE audit (event_date DATE, service_name VARCHAR, action_name VARCHAR, "
                     "request_params STRUCT(space_id VARCHAR, display_name VARCHAR), "
-                    "user_identity STRUCT(email VARCHAR), response STRUCT(result VARCHAR), workspace_id BIGINT)")
+                    "user_identity STRUCT(email VARCHAR), response STRUCT(result VARCHAR, status_code INTEGER), workspace_id BIGINT)")
         con.execute(
             "INSERT INTO audit VALUES "
             # a plain standalone conversation agent (the only one that should be scored)
-            "(current_date() - 2, 'aibiGenie', 'createConversationMessage', {'space_id': 'solo', 'display_name': 'Solo'}, {'email': 'carol@example.com'}, {'result': NULL}, 1), "
+            "(current_date() - 2, 'aibiGenie', 'createConversationMessage', {'space_id': 'solo', 'display_name': 'Solo'}, {'email': 'carol@example.com'}, {'result': NULL, 'status_code': 200}, 1), "
             # two conversation agents that a dashboard embeds
-            "(current_date() - 2, 'aibiGenie', 'createConversationMessage', {'space_id': 'd1', 'display_name': 'D1'}, {'email': 'alice@example.com'}, {'result': NULL}, 1), "
-            "(current_date() - 2, 'aibiGenie', 'createConversationMessage', {'space_id': 'd2', 'display_name': 'D2'}, {'email': 'bob@example.com'}, {'result': NULL}, 1), "
+            "(current_date() - 2, 'aibiGenie', 'createConversationMessage', {'space_id': 'd1', 'display_name': 'D1'}, {'email': 'alice@example.com'}, {'result': NULL, 'status_code': 200}, 1), "
+            "(current_date() - 2, 'aibiGenie', 'createConversationMessage', {'space_id': 'd2', 'display_name': 'D2'}, {'email': 'bob@example.com'}, {'result': NULL, 'status_code': 200}, 1), "
             # d1 embedded via updateDashboardGenie, $.space_id only (wrapper space_id 'w1')
-            "(current_date() - 1, 'aibiGenie', 'updateDashboardGenie', {'space_id': 'w1', 'display_name': NULL}, {'email': 'alice@example.com'}, {'result': '{\"space_id\":\"d1\"}'}, 1), "
+            "(current_date() - 1, 'aibiGenie', 'updateDashboardGenie', {'space_id': 'w1', 'display_name': NULL}, {'email': 'alice@example.com'}, {'result': '{\"space_id\":\"d1\"}', 'status_code': 200}, 1), "
             # d2 embedded via updateDashboardGenie, id duplicated across BOTH json paths (wrapper 'w2')
-            "(current_date() - 1, 'aibiGenie', 'updateDashboardGenie', {'space_id': 'w2', 'display_name': NULL}, {'email': 'bob@example.com'}, {'result': '{\"space_id\":\"d2\",\"genie_space_id\":\"d2\"}'}, 1)")
+            "(current_date() - 1, 'aibiGenie', 'updateDashboardGenie', {'space_id': 'w2', 'display_name': NULL}, {'email': 'bob@example.com'}, {'result': '{\"space_id\":\"d2\",\"genie_space_id\":\"d2\"}', 'status_code': 200}, 1)")
         sql = S.render_sql(S.GENIE_AGENTS["queries_by_id"]["audit_counts"]["sql"], workspace_filter="")
         sql = sql.replace("system.access.audit", "audit").rstrip(";")
         cols = [d[0] for d in con.execute(sql).description]
@@ -636,6 +688,40 @@ class GenieCurationTest(unittest.IsolatedAsyncioTestCase):
     """Best-effort per-agent curation (#24): populated where the serialized space is
     readable, and degraded to a clear 'not readable' row — NEVER 0 — otherwise. Curation
     never affects the numeric score."""
+
+    async def test_inspections_are_bounded_and_preserve_order(self):
+        active = peak = 0
+
+        async def inspect(*args):
+            nonlocal active, peak
+            active += 1
+            peak = max(peak, active)
+            await asyncio.sleep(0)
+            active -= 1
+            return "forbidden", None
+
+        rows = [{"space_id": str(i), "agent": f"Agent {i}"} for i in range(40)]
+        with patch.object(probes, "get_workspace_host", return_value="https://example.com"), \
+             patch.object(probes, "get_auth_headers", return_value={"Authorization": "test"}), \
+             patch.object(probes, "_inspect_space", side_effect=inspect):
+            result = await probes._genie_curation(rows)
+        self.assertEqual(peak, 5)
+        self.assertEqual([r["title"] for r in result], [r["agent"] for r in rows[:30]])
+        self.assertTrue(all(r["instructions"] is None for r in result))
+
+    async def test_inspection_timeout_degrades_to_not_assessed(self):
+        with patch.object(probes, "get_workspace_host", return_value="https://example.com"), \
+             patch.object(probes, "get_auth_headers", return_value={"Authorization": "test"}), \
+             patch.object(probes, "_inspect_space", AsyncMock()), \
+             patch.object(probes.asyncio, "wait_for", side_effect=self._timeout) as wait:
+            result = await probes._genie_curation([{"space_id": "slow", "agent": "Slow"}])
+        self.assertEqual(wait.call_args.kwargs["timeout"], 15)
+        self.assertFalse(result[0]["readable"])
+        self.assertIsNone(result[0]["instructions"])
+
+    async def _timeout(self, coroutine, **kwargs):
+        coroutine.close()
+        raise TimeoutError
 
     async def test_readable_agent_gets_counts(self):
         with patch.object(probes, "get_workspace_host", lambda: "https://ws"), \

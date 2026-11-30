@@ -1419,6 +1419,7 @@ async def _genie_audit_rows() -> list[dict]:
         ws_join = (" LEFT JOIN system.access.workspaces_latest w "
                    "ON CAST(a.workspace_id AS STRING) = CAST(w.workspace_id AS STRING)") if multi else ""
         conv_30d = (f"lower(action_name) IN ({_CONV_IN}) "
+                    "AND response.status_code BETWEEN 200 AND 299 "
                     f"AND event_date >= current_date() - INTERVAL {GENIE_ACTIVE_WINDOW_DAYS} DAYS")
         rows = await execute_sql(
             # names: latest display_name per space over the wider name window; the
@@ -1507,7 +1508,8 @@ async def _genie_curation(standalone_rows: list[dict]) -> list[dict]:
     only — it NEVER affects the numeric score. Where the serialized space can't be
     fetched (other workspace / no CAN_EDIT / 403 / not-found) the agent degrades to a
     clear 'not readable' row with null counts, never 0/absent, so a partial read
-    ('where visible') isn't mistaken for poor curation. Bounded by _MAX_INSPECT."""
+    ('where visible') isn't mistaken for poor curation. Bounded by _MAX_INSPECT,
+    five concurrent reads, and 15 seconds per read."""
     if not standalone_rows:
         return []
     try:
@@ -1515,19 +1517,20 @@ async def _genie_curation(standalone_rows: list[dict]) -> list[dict]:
         headers = get_auth_headers(force_sp=True)  # Genie REST isn't covered by the OBO sql scope
     except Exception:
         host, headers = "", None
-    out: list[dict] = []
-    for r in standalone_rows[:_MAX_INSPECT]:
+    semaphore = asyncio.Semaphore(5)
+
+    async def inspect(r):
         sid = r.get("space_id")
         title = r.get("agent") or sid or "(unknown agent)"
         if not host or not headers or not sid:
-            out.append(_curation_not_readable(title))
-            continue
+            return _curation_not_readable(title)
         try:
-            status, data = await _inspect_space(host, headers, sid, title)
+            async with semaphore:
+                status, data = await asyncio.wait_for(_inspect_space(host, headers, sid, title), timeout=15)
         except Exception:
             status, data = "error", None
         if status == "ok" and data:
-            out.append({
+            return {
                 "title": data["title"], "readable": True, "type": "standalone",
                 "instructions": data["instructions"],
                 "sample_questions": data["sample_questions"],
@@ -1535,10 +1538,10 @@ async def _genie_curation(standalone_rows: list[dict]) -> list[dict]:
                 "functions": data["functions"],
                 "benchmarks": data["benchmarks"],
                 "tables": data["tables"],
-            })
-        else:
-            out.append(_curation_not_readable(title))
-    return out
+            }
+        return _curation_not_readable(title)
+
+    return await asyncio.gather(*(inspect(r) for r in standalone_rows[:_MAX_INSPECT]))
 
 
 def _genie_audit_signals(audit: dict) -> list:
@@ -1620,7 +1623,9 @@ async def probe_genie_agents() -> dict:
         "gap_ids": gap_ids,
         "note": (f"Scored from standalone Genie Agents in the in-scope workspaces' system.access.audit "
                  f"events over the last {_GENIE_AUDIT_LOOKBACK_DAYS} days (aibiGenie), graded on real "
-                 "conversation usage. Agent type is a best-effort audit heuristic: 'dashboard-embedded' "
+                 "successful (2xx) conversation / Agent-mode question usage. Scoring method: Genie usage v2; "
+                 "scores are not comparable with the previous 40-point existence floor / binary usage method. "
+                 "Agent type is a best-effort audit heuristic: 'dashboard-embedded' "
                  "is positively detected — the agent is an AI/BI dashboard-genie action's own space, or "
                  "its exact space id appears in that action's response — while 'standalone' means no "
                  "dashboard association was observed in the audit window, absence of evidence, not a "
