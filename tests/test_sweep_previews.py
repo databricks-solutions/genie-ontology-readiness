@@ -8,6 +8,7 @@ by default, and worktrees/branches removed only when the registry claims them.
 import json
 import subprocess
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -555,3 +556,147 @@ def test_main_enumeration_failure_still_sweeps_registry_and_prints_summary(monke
     assert "summary:" in out                          # the summary always prints
     assert calls["destroy"] == ["feat"]               # registry-only candidate still considered + reaped
     assert json.loads(path.read_text()) == []         # and its entry dropped after a clean reap
+
+
+# --------------------------------------------------------------------------- #
+# Timestamp / age helpers
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize("value", [
+    "2024-01-15T10:30:00Z",
+    "2024-01-15T10:30:00+00:00",
+    "2024-01-15T10:30:00.123456789Z",   # nanoseconds trimmed to micros
+    "2024-01-15T10:30:00",               # naive -> assumed UTC
+])
+def test_parse_timestamp_accepts_rfc3339_variants(value):
+    parsed = sweep._parse_timestamp(value)
+    assert parsed is not None and parsed.tzinfo is not None
+
+
+@pytest.mark.parametrize("value", [None, "", "not-a-date", 12345, "2024-13-40T99:99:99Z"])
+def test_parse_timestamp_rejects_bad_values(value):
+    assert sweep._parse_timestamp(value) is None
+
+
+def test_resolve_age_days_prefers_live_time_then_registry():
+    now = datetime(2024, 1, 20, tzinfo=timezone.utc)
+    cand = _cand(slug="159", app_name="gor-pr-159", pr="159")
+    cand.registry_created_at = "2024-01-01T00:00:00Z"   # 19 days old
+    # Live app time (10 days old) wins over the registry fallback.
+    live = {"gor-pr-159": datetime(2024, 1, 10, tzinfo=timezone.utc)}
+    assert round(sweep.resolve_age_days(cand, live, now)) == 10
+    # Falls back to the registry created_at when there's no live time.
+    assert round(sweep.resolve_age_days(cand, {}, now)) == 19
+    # Indeterminate when neither source has a usable timestamp.
+    cand.registry_created_at = None
+    assert sweep.resolve_age_days(cand, {}, now) is None
+
+
+# --------------------------------------------------------------------------- #
+# decide(): TTL cost-guard
+# --------------------------------------------------------------------------- #
+def test_decide_ttl_reaps_over_age_open_pr_labelled_ttl():
+    action, reason = sweep.decide(_cand(), "OPEN", max_age_days=5, age_days=10.0)
+    assert action == "reap" and reason.startswith("ttl")
+
+
+def test_decide_ttl_keeps_under_age_open_pr():
+    action, reason = sweep.decide(_cand(), "OPEN", max_age_days=5, age_days=2.0)
+    assert action == "skip" and "under TTL" in reason
+
+
+def test_decide_ttl_indeterminate_age_never_reaps():
+    action, reason = sweep.decide(_cand(), "OPEN", max_age_days=5, age_days=None)
+    assert action == "skip" and "indeterminate" in reason
+
+
+def test_decide_open_pr_without_ttl_is_unchanged():
+    assert sweep.decide(_cand(), "OPEN") == ("skip", "PR still OPEN")
+
+
+def test_decide_merged_closed_labels_are_distinct():
+    assert sweep.decide(_cand(), "MERGED")[1] == "pr-merged"
+    assert sweep.decide(_cand(), "CLOSED")[1] == "pr-closed"
+
+
+def test_decide_ttl_never_overrides_disqualification_or_denylist():
+    # A disqualified candidate stays skipped even if hugely over-age.
+    bad = _cand(slug="159", disqualified="conflict")
+    assert sweep.decide(bad, "OPEN", max_age_days=1, age_days=999)[0] == "skip"
+    # A protected name is never TTL-reaped either.
+    protected = _cand(slug="159", app_name="genie-ontology-readiness-dev", pr="159")
+    assert sweep.decide(protected, "OPEN", max_age_days=1, age_days=999)[0] == "skip"
+
+
+# --------------------------------------------------------------------------- #
+# main(): TTL end-to-end
+# --------------------------------------------------------------------------- #
+def _wire_ttl_main(monkeypatch, apps, states, app_times, registry=None):
+    calls = _wire_main(monkeypatch, apps, states, registry=registry)
+    monkeypatch.setattr(sweep, "app_create_times", lambda profile=None: dict(app_times))
+    return calls
+
+
+def test_main_ttl_reaps_over_age_open_pr_and_labels_it(monkeypatch, capsys):
+    old = datetime.now(timezone.utc) - timedelta(days=30)
+    calls = _wire_ttl_main(monkeypatch, ["gor-pr-159"], {"159": "OPEN"}, {"gor-pr-159": old})
+    rc = sweep.main(["--max-age-days", "7", "--apply"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert calls["destroy"] == ["159"]            # reaped despite the OPEN PR
+    assert "REAP   gor-pr-159 (ttl" in out        # labelled as a TTL reap
+    assert "1 via ttl/age" in out                 # summary distinguishes it
+
+
+def test_main_ttl_dry_run_lists_would_be_reaps_with_age_but_deletes_nothing(monkeypatch, capsys):
+    old = datetime.now(timezone.utc) - timedelta(days=30)
+    calls = _wire_ttl_main(monkeypatch, ["gor-pr-159"], {"159": "OPEN"}, {"gor-pr-159": old})
+    rc = sweep.main(["--max-age-days", "7"])      # dry-run (no --apply)
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert calls["destroy"] == []                 # warn-only: nothing deleted
+    assert "WOULD REAP gor-pr-159 (ttl age" in out and "d > 7d" in out   # names it and its age
+
+
+def test_main_ttl_under_age_open_pr_is_not_reaped(monkeypatch, capsys):
+    young = datetime.now(timezone.utc) - timedelta(days=2)
+    calls = _wire_ttl_main(monkeypatch, ["gor-pr-159"], {"159": "OPEN"}, {"gor-pr-159": young})
+    rc = sweep.main(["--max-age-days", "7", "--apply"])
+    assert rc == 0 and calls["destroy"] == []
+    assert "under TTL" in capsys.readouterr().out
+
+
+def test_main_ttl_indeterminate_age_open_pr_is_not_reaped(monkeypatch, capsys):
+    # No live time and no registry created_at -> age indeterminate -> never reaped.
+    calls = _wire_ttl_main(monkeypatch, ["gor-pr-159"], {"159": "OPEN"}, {})
+    rc = sweep.main(["--max-age-days", "7", "--apply"])
+    assert rc == 0 and calls["destroy"] == []
+    assert "indeterminate" in capsys.readouterr().out
+
+
+def test_main_ttl_still_respects_denylist(monkeypatch, capsys):
+    # A protected app name that somehow carries the prefix is never TTL-reaped.
+    monkeypatch.setattr(sweep, "FIXED_APP_NAMES", frozenset({"gor-pr-999"}))
+    old = datetime.now(timezone.utc) - timedelta(days=90)
+    calls = _wire_ttl_main(monkeypatch, ["gor-pr-999"], {"999": "OPEN"},
+                           {"gor-pr-999": old})
+    rc = sweep.main(["--max-age-days", "1", "--apply"])
+    assert rc == 0 and calls["destroy"] == []
+    assert "999" not in calls["state"]            # disqualified by name before any query
+
+
+def test_main_merged_reaping_unchanged_when_ttl_unset(monkeypatch, capsys):
+    calls = _wire_main(monkeypatch, ["gor-pr-159", "gor-pr-160"],
+                       {"159": "MERGED", "160": "OPEN"})
+    rc = sweep.main(["--apply"])                   # no --max-age-days
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert calls["destroy"] == ["159"]            # merged reaped, open kept
+    assert "SKIP   gor-pr-160 — PR still OPEN" in out
+    assert "via ttl" not in out                    # no TTL accounting when the flag is off
+
+
+def test_main_rejects_non_positive_max_age(monkeypatch):
+    _wire_main(monkeypatch, [], {})
+    with pytest.raises(SystemExit) as exc:
+        sweep.main(["--max-age-days", "0"])
+    assert exc.value.code != 0
