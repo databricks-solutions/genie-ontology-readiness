@@ -433,12 +433,15 @@ SELECT COALESCE(nm.space_name, a.space_id) AS agent, a.space_id AS space_id, a.e
             THEN 'Dashboard-embedded' ELSE 'Standalone' END AS type
 FROM (
   SELECT request_params.space_id AS space_id, COUNT(*) AS events,
-         SUM(CASE WHEN lower(action_name) IN ('geniestartconversationmessage', 'createconversationmessage', 'geniecreateconversationmessage')
+         SUM(CASE WHEN lower(action_name) IN ('geniestartconversationmessage', 'createconversationmessage', 'geniecreateconversationmessage', 'createagenticresponse', 'geniecreateagenticresponse')
+                   AND response.status_code BETWEEN 200 AND 299
                    AND event_date >= current_date() - INTERVAL 30 DAYS THEN 1 ELSE 0 END) AS questions,
-         COUNT(DISTINCT CASE WHEN lower(action_name) IN ('geniestartconversationmessage', 'createconversationmessage', 'geniecreateconversationmessage')
+         COUNT(DISTINCT CASE WHEN lower(action_name) IN ('geniestartconversationmessage', 'createconversationmessage', 'geniecreateconversationmessage', 'createagenticresponse', 'geniecreateagenticresponse')
+                              AND response.status_code BETWEEN 200 AND 299
                               AND event_date >= current_date() - INTERVAL 30 DAYS THEN user_identity.email END) AS users,
          MAX(CASE WHEN lower(action_name) = 'trashspace' THEN 1 ELSE 0 END) AS trashed,
-         MAX(CASE WHEN lower(action_name) IN ('geniestartconversationmessage', 'createconversationmessage', 'geniecreateconversationmessage')
+         MAX(CASE WHEN lower(action_name) IN ('geniestartconversationmessage', 'createconversationmessage', 'geniecreateconversationmessage', 'createagenticresponse', 'geniecreateagenticresponse')
+                   AND response.status_code BETWEEN 200 AND 299
                    AND event_date >= current_date() - INTERVAL 30 DAYS THEN 1 ELSE 0 END) AS active_30d
   FROM system.access.audit
   WHERE service_name = 'aibiGenie' AND request_params.space_id IS NOT NULL
