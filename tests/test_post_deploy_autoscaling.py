@@ -78,6 +78,9 @@ class _PgFake:
         self.read_only_endpoints = set(read_only_endpoints)  # excluded from list-endpoints RW set
         self.cli_calls = []
         self.updates = []             # apps update payloads (the attach)
+        # The app's current resources. `apps update` sets these and `apps get` reflects them, so a
+        # post-attach re-read sees what was attached (matching the real workspace round-trip).
+        self.resources = [{"name": "sql-warehouse", "sql_warehouse": {"id": "wh"}}]
 
     def _resource_json(self, verb, name):
         if verb == "get-endpoint":
@@ -103,9 +106,11 @@ class _PgFake:
         if a[:2] == ["apps", "get"]:
             return {"service_principal_client_id": SP,
                     "active_deployment": {"source_code_path": "/Workspace/Users/me/app"},
-                    "resources": [{"name": "sql-warehouse", "sql_warehouse": {"id": "wh"}}]}
+                    "resources": [dict(r) for r in self.resources]}
         if a[:2] == ["apps", "update"]:
-            self.updates.append(json.loads(a[a.index("--json") + 1]))
+            payload = json.loads(a[a.index("--json") + 1])
+            self.updates.append(payload)
+            self.resources = payload["resources"]  # reflect the attach for a later apps get
             return {"name": APP}
         if a[:2] == ["postgres", "list-endpoints"]:  # reuse: find the branch's read-write endpoint
             branch = a[2].rstrip("/")
@@ -187,6 +192,21 @@ def test_destination_parses_explicit_endpoint_else_reuses_deployed_else_derives(
     # explicit endpoint on the SAME branch as the deployed resource keeps the deployed database
     dest = post_deploy._autoscaling_destination("projects/p/branches/production/endpoints/x", deployed)
     assert dest["database_resource"] == "projects/p/branches/production/databases/d"
+
+
+@pytest.mark.parametrize("bad", [
+    "primary",                                   # bare name
+    "projects/p/branches/b",                     # no /endpoints/ segment
+    "projects/p/endpoints/e",                    # missing /branches/
+    "projects/p/branches/b/endpoints/e/extra",   # trailing segment
+    "projects//branches/b/endpoints/e",          # empty project segment
+])
+def test_destination_rejects_a_malformed_endpoint_override(monkeypatch, bad):
+    """A non-empty but malformed LAKEBASE_ENDPOINT_NAME must STOP, not silently fall back to the
+    deployed/derived destination (which would point history somewhere the operator did not ask for)."""
+    monkeypatch.setattr(post_deploy, "APP_NAME", APP)
+    with pytest.raises(SystemExit):
+        post_deploy._autoscaling_destination(bad, {})
 
 
 # --- _pg_get tri-state (fail-closed) -----------------------------------------
@@ -417,8 +437,9 @@ def test_bundle_mode_sequence_render_publish_attach(monkeypatch):
 
 
 def test_attach_sequence_update_then_grant_then_restart(monkeypatch):
-    """attach_lakebase_autoscaling must update (attach) -> grant -> restart (apps deploy). Removing
-    _restart_app or reordering grant/restart fails here."""
+    """attach_lakebase_autoscaling must update (attach) -> confirm -> grant -> restart (apps deploy).
+    Removing _restart_app or reordering grant/restart fails here. The real _update_resources runs
+    against the fake (so the post-attach confirm re-read sees the attached resource)."""
     order = []
     fake = _PgFake(existing=list(_ids().values()))
     monkeypatch.setattr(post_deploy, "APP_NAME", APP)
@@ -434,8 +455,12 @@ def test_attach_sequence_update_then_grant_then_restart(monkeypatch):
             order.append("restart")
         return 0
     monkeypatch.setattr(post_deploy, "cli", _fake_cli)
-    monkeypatch.setattr(post_deploy, "_update_resources",
-                        lambda **kw: order.append(("attach", kw)) or True)
+    real_update = post_deploy._update_resources
+
+    def _spy_update(**kw):
+        order.append(("attach", kw))
+        return real_update(**kw)  # really attaches via the fake, so the confirm re-read matches
+    monkeypatch.setattr(post_deploy, "_update_resources", _spy_update)
     monkeypatch.setattr(post_deploy, "_grant_history", lambda: order.append("grant"))
 
     post_deploy.setup_lakebase_autoscaling(FIRST_INSTALL)
@@ -446,6 +471,62 @@ def test_attach_sequence_update_then_grant_then_restart(monkeypatch):
     _, kw = next(s for s in order if isinstance(s, tuple))
     assert kw["postgres"]["database"] == _ids()["database"]
     assert kw.get("lakebase") is None  # not the Provisioned shape
+
+
+def test_attach_failure_stops_before_grant_or_restart(monkeypatch):
+    """BLOCKING (data loss): a failed re-attach must STOP — never grant, restart, or return success.
+    Under INFRA=true the preceding bundle deploy already stripped lakebase-db, so a silent success
+    here would leave history DETACHED (CLAUDE.md forbids losing the history database)."""
+    order = []
+    fake = _PgFake(existing=list(_ids().values()))
+    monkeypatch.setattr(post_deploy, "APP_NAME", APP)
+    monkeypatch.setattr(post_deploy, "PROFILE", "")
+    monkeypatch.setattr(post_deploy, "LAKEBASE_INSTANCE", "")
+    monkeypatch.setattr(post_deploy, "LAKEBASE_ENDPOINT_NAME", "")
+    monkeypatch.setattr(post_deploy, "USE_LAKEBASE", True)
+    monkeypatch.setattr(post_deploy, "cli_json", fake.cli_json)
+    monkeypatch.setattr(subprocess, "run", fake.subprocess_run)
+    monkeypatch.setattr(post_deploy, "_update_resources", lambda **kw: False)  # attach fails
+
+    def _fake_cli(*args, check=True):
+        if args[:2] == ("apps", "deploy"):
+            order.append("restart")
+        return 0
+    monkeypatch.setattr(post_deploy, "cli", _fake_cli)
+    monkeypatch.setattr(post_deploy, "_grant_history", lambda: order.append("grant"))
+
+    post_deploy.setup_lakebase_autoscaling(FIRST_INSTALL)
+    with pytest.raises(SystemExit):
+        post_deploy.attach_lakebase_autoscaling()
+    assert order == []  # neither granted nor restarted
+
+
+def test_attach_confirm_stops_when_destination_mismatches(monkeypatch):
+    """The attach succeeds but the re-read shows a different (or missing) destination: still STOP
+    before grant/restart rather than report a success that silently dropped history."""
+    order = []
+    fake = _PgFake(existing=list(_ids().values()))
+    monkeypatch.setattr(post_deploy, "APP_NAME", APP)
+    monkeypatch.setattr(post_deploy, "PROFILE", "")
+    monkeypatch.setattr(post_deploy, "LAKEBASE_INSTANCE", "")
+    monkeypatch.setattr(post_deploy, "LAKEBASE_ENDPOINT_NAME", "")
+    monkeypatch.setattr(post_deploy, "USE_LAKEBASE", True)
+    monkeypatch.setattr(post_deploy, "cli_json", fake.cli_json)
+    monkeypatch.setattr(subprocess, "run", fake.subprocess_run)
+    # update reports success but does not actually attach (fake.resources stays warehouse-only).
+    monkeypatch.setattr(post_deploy, "_update_resources", lambda **kw: True)
+
+    def _fake_cli(*args, check=True):
+        if args[:2] == ("apps", "deploy"):
+            order.append("restart")
+        return 0
+    monkeypatch.setattr(post_deploy, "cli", _fake_cli)
+    monkeypatch.setattr(post_deploy, "_grant_history", lambda: order.append("grant"))
+
+    post_deploy.setup_lakebase_autoscaling(FIRST_INSTALL)
+    with pytest.raises(SystemExit):
+        post_deploy.attach_lakebase_autoscaling()
+    assert order == []  # neither granted nor restarted
 
 
 def test_provisioned_path_is_taken_when_instance_name_is_set(monkeypatch):

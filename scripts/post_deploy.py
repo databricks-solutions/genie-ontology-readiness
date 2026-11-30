@@ -567,7 +567,13 @@ def _autoscaling_destination(endpoint_setting, live_resources):
     deployed_branch = (live_resources.get("LAKEBASE_BRANCH") or "").strip("/")
     deployed_db = (live_resources.get("LAKEBASE_DATABASE_RESOURCE") or "").strip("/")
     ep = (endpoint_setting or "").strip()
-    if ep.startswith("projects/") and "/endpoints/" in ep:
+    # An override must be the canonical resource path. Reject a malformed value loudly rather than
+    # silently ignore it and point history at the deployed/derived destination instead.
+    if ep and not re.fullmatch(r"projects/[^/]+/branches/[^/]+/endpoints/[^/]+", ep):
+        _stop([f"LAKEBASE_ENDPOINT_NAME={endpoint_setting!r} is not a valid endpoint resource path. "
+               "Use projects/<project>/branches/<branch>/endpoints/<endpoint>, or unset it to reuse "
+               "the deployed endpoint (or derive one from the app name). Nothing was changed."])
+    if ep:
         parts = ep.split("/")
         branch = f"projects/{parts[1]}/branches/{parts[3]}"
         endpoint_id = parts[5]
@@ -814,6 +820,38 @@ def _update_resources(warehouse_id=None, lakebase=None, postgres=None):
     return False
 
 
+def _attached_lakebase(app):
+    """The app's attached lakebase-db destination, or None when nothing is attached.
+
+    Returns ("postgres", branch, database_resource) for an Autoscaling resource, or
+    ("database", instance, database) for a Provisioned one — the same identity the attach sends,
+    so a caller can confirm the resource actually landed where it intended."""
+    for r in (app.get("resources", []) if isinstance(app, dict) else []):
+        if r.get("name") != "lakebase-db":
+            continue
+        pg = r.get("postgres")
+        if pg:
+            return ("postgres", pg.get("branch", ""), pg.get("database", ""))
+        db = r.get("database")
+        if db:
+            return ("database", db.get("instance_name", ""), db.get("database_name", ""))
+    return None
+
+
+def _confirm_attached(expected):
+    """Re-read the app and STOP unless its lakebase-db resource matches `expected`.
+
+    A 200 from `apps update` is not proof the history database is attached where we intend, and a
+    bundle deploy under INFRA=true has already stripped the resource — so confirm the destination
+    before granting/restarting. A mismatch means history is NOT safely attached: stop loudly rather
+    than report a success that silently dropped it (CLAUDE.md: never lose the history database)."""
+    got = _attached_lakebase(cli_json("apps", "get", APP_NAME))
+    if got != expected:
+        _stop([f"Lakebase re-attachment did not take effect: the app's lakebase-db resource is "
+               f"{got!r}, not the intended {expected!r}. History is NOT attached; nothing was "
+               f"granted or restarted. Re-run post_deploy.py once the workspace is reachable."])
+
+
 def _restart_app():
     """Restart the app so its lifespan re-runs init_pool with the lakebase-db resource present."""
     app = cli_json("apps", "get", APP_NAME)
@@ -838,7 +876,13 @@ def attach_lakebase():
     if not _LAKEBASE.get("host"):
         return
     print("\n[Lakebase] Attaching lakebase-db resource (Provisioned, post-publish)")
-    _update_resources(lakebase={"instance": LAKEBASE_INSTANCE, "database": LAKEBASE_DATABASE})
+    expected = ("database", LAKEBASE_INSTANCE, LAKEBASE_DATABASE)
+    if not _update_resources(lakebase={"instance": LAKEBASE_INSTANCE, "database": LAKEBASE_DATABASE}):
+        _stop(["Could not attach the lakebase-db resource (Provisioned) to the app after retries. "
+               "A bundle deploy has already removed the resource, so history is DETACHED — this run "
+               "must not report success. Re-run post_deploy.py once the workspace is reachable; the "
+               "app has no history database until the attach succeeds."])
+    _confirm_attached(expected)
     _grant_history()
     _restart_app()
 
@@ -853,8 +897,13 @@ def attach_lakebase_autoscaling():
     if not _LAKEBASE.get("host"):
         return
     print("\n[Lakebase] Attaching lakebase-db resource (Autoscaling, post-publish)")
-    _update_resources(postgres={"branch": _LAKEBASE["branch"],
-                                "database": _LAKEBASE["database_resource"]})
+    expected = ("postgres", _LAKEBASE["branch"], _LAKEBASE["database_resource"])
+    if not _update_resources(postgres={"branch": expected[1], "database": expected[2]}):
+        _stop(["Could not attach the lakebase-db resource (Autoscaling) to the app after retries. "
+               "A bundle deploy under INFRA=true has already removed the resource, so history is "
+               "DETACHED — this run must not report success. Re-run post_deploy.py once the "
+               "workspace is reachable; the app has no history database until the attach succeeds."])
+    _confirm_attached(expected)
     _grant_history()
     _restart_app()
 
