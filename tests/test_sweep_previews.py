@@ -369,3 +369,155 @@ def test_main_rejects_empty_profile(monkeypatch):
     with pytest.raises(SystemExit) as exc:
         sweep.main(["--profile", "  "])
     assert exc.value.code != 0
+
+
+# --------------------------------------------------------------------------- #
+# Blocking #1: registry PR must never override a numeric slug's authoritative PR
+# --------------------------------------------------------------------------- #
+def test_valid_pr_accepts_positive_ints_only():
+    assert sweep._valid_pr(42) == "42"
+    assert sweep._valid_pr("042") == "42"
+    assert sweep._valid_pr(" 7 ") == "7"
+    for bad in (None, "abc", "1.0", 0, -3, "", True, False, "12x"):
+        assert sweep._valid_pr(bad) is None
+
+
+def test_build_candidates_numeric_slug_vs_registry_pr_conflict_is_disqualified():
+    reg = sweep.Registry(Path("x"), {"159": {"pr": 42}}, True)
+    cand = sweep.build_candidates(["gor-pr-159"], reg)[0]
+    assert cand.pr == "159"                 # the slug stays authoritative
+    assert cand.disqualified and "conflicts" in cand.disqualified
+    assert sweep.decide(cand, "MERGED")[0] == "skip"   # merged PR #42 cannot authorize reaping slug 159
+
+
+def test_main_conflicting_registry_pr_skips_without_querying_or_destroying(monkeypatch, capsys):
+    reg = sweep.Registry(Path("x"), {"159": {"pr": 42}}, True)
+    calls = _wire_main(monkeypatch, ["gor-pr-159"], {"159": "MERGED", "42": "MERGED"}, registry=reg)
+    rc = sweep.main(["--apply"])
+    assert rc == 0
+    assert calls["destroy"] == []            # nothing torn down
+    assert calls["state"] == []              # a disqualified candidate is never even queried
+    assert "conflicts" in capsys.readouterr().out
+
+
+def test_build_candidates_malformed_pr_disqualifies_non_numeric_slug():
+    reg = sweep.Registry(Path("x"), [{"slug": "feat", "pr": "abc"}], True)
+    cand = sweep.build_candidates(["gor-pr-feat"], reg)[0]
+    assert cand.pr is None and cand.disqualified and "positive integer" in cand.disqualified
+
+
+@pytest.mark.parametrize("bad_pr", ["abc", 0, -1, "1.5"])
+def test_build_candidates_malformed_pr_ignored_when_numeric_slug_stands_in(bad_pr):
+    reg = sweep.Registry(Path("x"), [{"slug": "159", "pr": bad_pr}], True)
+    cand = sweep.build_candidates(["gor-pr-159"], reg)[0]
+    assert cand.pr == "159" and cand.disqualified is None   # slug is its own authoritative PR
+
+
+# --------------------------------------------------------------------------- #
+# Blocking #2: the denylist-checked name is exactly the teardown target
+# --------------------------------------------------------------------------- #
+def test_build_candidates_inconsistent_registry_app_name_is_disqualified():
+    # registry claims app_name gor-pr-42 for slug 999 — teardown would destroy
+    # gor-pr-999, so the mismatch must disqualify the candidate.
+    reg = sweep.Registry(Path("x"), [{"slug": "999", "app_name": "gor-pr-42"}], True)
+    cand = sweep.build_candidates([], reg)[0]
+    assert cand.slug == "999" and cand.app_name == "gor-pr-999"   # name derived from slug, not registry
+    assert cand.disqualified and "inconsistent" in cand.disqualified
+    assert sweep.decide(cand, "MERGED")[0] == "skip"
+
+
+def test_main_inconsistent_app_name_never_destroys_wrong_app(monkeypatch, capsys):
+    reg = sweep.Registry(Path("x"), [{"slug": "999", "app_name": "gor-pr-42", "pr": 999}], True)
+    calls = _wire_main(monkeypatch, [], {"999": "MERGED", "42": "MERGED"}, registry=reg)
+    rc = sweep.main(["--apply"])
+    assert rc == 0
+    assert calls["destroy"] == []            # neither gor-pr-999 nor gor-pr-42 is torn down
+    assert "inconsistent" in capsys.readouterr().out
+
+
+def test_reap_revalidates_target_against_denylist(monkeypatch):
+    # Even if a protected name reached reap(), the last-chance guard refuses it and
+    # never calls destroy.
+    calls = _wire_reap(monkeypatch)
+    monkeypatch.setattr(sweep, "FIXED_APP_NAMES", frozenset({"gor-pr-42"}))
+    cand = _cand(slug="42", app_name="gor-pr-42", pr="42")
+    ok, errors = sweep.reap(cand, profile=None)
+    assert ok is False and any("refusing" in e for e in errors)
+    assert calls["destroy"] == []
+
+
+# --------------------------------------------------------------------------- #
+# Blocking #3: subprocess / save exceptions become per-item failures, not aborts
+# --------------------------------------------------------------------------- #
+def test_main_subprocess_exception_is_recorded_and_sweep_continues(monkeypatch, capsys):
+    calls = _wire_main(monkeypatch, ["gor-pr-159", "gor-pr-160"], {"160": "MERGED"})
+
+    def exploding_state(pr, cwd=sweep.ROOT):
+        if str(pr) == "159":
+            raise FileNotFoundError("gh: command not found")
+        calls["state"].append(str(pr))
+        return "MERGED"
+
+    monkeypatch.setattr(sweep, "get_pr_state", exploding_state)
+    rc = sweep.main(["--apply"])
+    out = capsys.readouterr().out
+    assert rc == 1                           # a failure forces non-zero exit
+    assert calls["destroy"] == ["160"]       # the healthy candidate still reaped
+    assert "unexpected error" in out and "summary:" in out   # summary always prints
+
+
+def test_main_destroy_exception_is_recorded_and_sweep_continues(monkeypatch, capsys):
+    calls = _wire_main(monkeypatch, ["gor-pr-159", "gor-pr-160"],
+                       {"159": "MERGED", "160": "MERGED"})
+    real_destroy = calls  # closure marker
+
+    def exploding_destroy(slug, profile=None, cwd=sweep.ROOT):
+        real_destroy["destroy"].append(slug)
+        if slug == "159":
+            raise OSError("preview.sh not executable")
+        return True, _cp()
+
+    monkeypatch.setattr(sweep, "destroy_preview", exploding_destroy)
+    rc = sweep.main(["--apply"])
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert calls["destroy"] == ["159", "160"]   # it still attempted the second candidate
+    assert "unexpected error" in out and "summary:" in out
+
+
+def test_main_registry_save_failure_is_recorded(monkeypatch, capsys, tmp_path):
+    (tmp_path / ".polly").mkdir()
+    path = tmp_path / ".polly" / "registry.json"
+    path.write_text(json.dumps([{"slug": "feat", "pr": 42, "worktree": "/wt/feat"}]))
+    reg = sweep.Registry.load(tmp_path)
+
+    def boom():
+        raise OSError("disk full")
+
+    monkeypatch.setattr(reg, "save", boom)
+    _wire_main(monkeypatch, ["gor-pr-feat"], {"42": "MERGED"}, registry=reg)
+    rc = sweep.main(["--apply"])
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert "registry save" in out and "summary:" in out
+
+
+# --------------------------------------------------------------------------- #
+# Dry-run must never save the registry or make a destructive call
+# --------------------------------------------------------------------------- #
+def test_main_dry_run_with_registry_tracked_touches_nothing(monkeypatch, capsys, tmp_path):
+    (tmp_path / ".polly").mkdir()
+    path = tmp_path / ".polly" / "registry.json"
+    original = json.dumps([{"slug": "feat", "pr": 42, "worktree": "/wt/feat", "branch": "feat/x"}])
+    path.write_text(original)
+    reg = sweep.Registry.load(tmp_path)
+    saved = {"called": False}
+    monkeypatch.setattr(reg, "save", lambda: saved.__setitem__("called", True))
+    calls = _wire_main(monkeypatch, ["gor-pr-feat"], {"42": "MERGED"}, registry=reg)
+    rc = sweep.main([])  # dry-run
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert calls["destroy"] == [] and calls["worktree"] == [] and calls["branch"] == []
+    assert saved["called"] is False                   # registry never saved
+    assert json.loads(path.read_text()) == json.loads(original)   # file untouched
+    assert "WOULD REAP gor-pr-feat" in out

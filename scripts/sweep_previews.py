@@ -66,18 +66,38 @@ class Candidate:
     """One preview app we are considering reaping."""
 
     slug: str
+    # Canonical teardown target: ALWAYS f"gor-pr-{slug}". This is exactly the app
+    # scripts/preview.sh will destroy, so it is the name the denylist is checked on.
     app_name: str
     app_live: bool = False          # seen in the live `databricks apps list`
-    pr: Optional[str] = None        # resolved PR number (from slug or registry)
+    pr: Optional[str] = None        # authoritative PR number for THIS slug
     worktree: Optional[str] = None  # registry-recorded worktree path (ours to remove)
     branch: Optional[str] = None    # registry-recorded local branch (ours to delete)
     in_registry: bool = False
     reg_key: object = field(default=None, repr=False)
+    # When set, the candidate is unsafe to act on (PR conflict, malformed registry
+    # PR, or a registry app_name inconsistent with the slug); it is always skipped.
+    disqualified: Optional[str] = None
 
 
 # --------------------------------------------------------------------------- #
 # .polly/registry.json handling (tolerant: absent, empty, list, or keyed dict)
 # --------------------------------------------------------------------------- #
+def _valid_pr(value):
+    """Return the canonical string form of a positive-integer PR number, else None.
+
+    Malformed registry PR values (non-numeric, zero, negative, floats like "1.0")
+    are rejected so they can never authorize a teardown.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    return str(number) if number > 0 else None
+
+
 def _entry_slug(entry):
     if not isinstance(entry, dict):
         return None
@@ -86,10 +106,8 @@ def _entry_slug(entry):
     name = entry.get("app_name") or entry.get("app") or entry.get("name")
     if isinstance(name, str) and name.startswith(PREFIX):
         return name[len(PREFIX):]
-    pr = entry.get("pr") if entry.get("pr") is not None else entry.get("pr_number")
-    if pr is not None:
-        return str(pr)
-    return None
+    pr = _valid_pr(entry.get("pr") if entry.get("pr") is not None else entry.get("pr_number"))
+    return pr
 
 
 def _slug_from_key(key):
@@ -98,13 +116,14 @@ def _slug_from_key(key):
     return key[len(PREFIX):] if key.startswith(PREFIX) else key
 
 
-def _entry_app_name(entry, slug):
-    return entry.get("app_name") or entry.get("app") or entry.get("name") or f"{PREFIX}{slug}"
+def _entry_declared_app_name(entry):
+    """The app name a registry entry explicitly claims (for cross-checking), or None."""
+    name = entry.get("app_name") or entry.get("app") or entry.get("name")
+    return name if isinstance(name, str) and name else None
 
 
-def _entry_pr(entry):
-    pr = entry.get("pr") if entry.get("pr") is not None else entry.get("pr_number")
-    return str(pr) if pr is not None else None
+def _entry_raw_pr(entry):
+    return entry.get("pr") if entry.get("pr") is not None else entry.get("pr_number")
 
 
 class Registry:
@@ -180,7 +199,17 @@ class Registry:
 # External command seams (mocked in tests)
 # --------------------------------------------------------------------------- #
 def _run(cmd, cwd=ROOT):
-    return subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True)
+    """Run a command, turning a missing/non-executable binary into a failed result.
+
+    An OSError (e.g. the `gh`/`databricks` CLI is not installed) is reported as a
+    non-zero CompletedProcess rather than raised, so one unusable tool can't abort
+    the whole sweep — the caller records it as a per-item failure instead.
+    """
+    try:
+        return subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True)
+    except OSError as exc:
+        message = f"{cmd[0]}: {exc}"
+        return subprocess.CompletedProcess(cmd, 127, stdout="", stderr=message)
 
 
 def _profile_args(profile):
@@ -252,20 +281,45 @@ def build_candidates(app_names, registry, scope_slug=None):
         slug = _slug_from_key(key) or _entry_slug(entry)
         if not slug:
             continue
-        app_name = _entry_app_name(entry, slug)
+        # The app name is ALWAYS derived from the slug — never taken from the
+        # registry — so the denylist check inspects the exact teardown target.
+        canonical = f"{PREFIX}{slug}"
         cand = candidates.get(slug)
         if cand is None:
-            cand = Candidate(slug=slug, app_name=app_name, app_live=False)
+            cand = Candidate(slug=slug, app_name=canonical, app_live=False)
             candidates[slug] = cand
-        elif not cand.app_live:
-            cand.app_name = app_name
         cand.in_registry = True
         cand.reg_key = key
-        pr = _entry_pr(entry)
-        if pr:
-            cand.pr = pr
-        elif cand.pr is None and slug.isdigit():
-            cand.pr = slug
+
+        # Cross-check any registry-declared app name against the canonical target:
+        # an inconsistency means the registry is pointing teardown at a different
+        # app than the denylist would vet, so refuse the candidate entirely.
+        declared = _entry_declared_app_name(entry)
+        if declared and declared != canonical:
+            cand.disqualified = (f"registry app_name {declared!r} is inconsistent with slug "
+                                 f"{slug!r} (teardown target is {canonical!r})")
+
+        # Resolve the authoritative PR for THIS slug. A numeric slug is its own PR;
+        # a registry PR is accepted only when it agrees. A disagreement is a hard
+        # conflict (never trust the registry over the slug); a malformed registry PR
+        # is ignored when a numeric slug can stand in, else it disqualifies.
+        slug_pr = slug if slug.isdigit() else None
+        raw_pr = _entry_raw_pr(entry)
+        reg_pr = _valid_pr(raw_pr)
+        if slug_pr:
+            if reg_pr and reg_pr != slug_pr:
+                cand.disqualified = cand.disqualified or (
+                    f"registry PR #{reg_pr} conflicts with numeric slug {slug} (authoritative PR #{slug_pr})")
+            cand.pr = slug_pr
+        elif reg_pr:
+            cand.pr = reg_pr
+        elif raw_pr is not None:
+            cand.disqualified = cand.disqualified or (
+                f"registry PR value {raw_pr!r} is not a positive integer")
+            cand.pr = None
+        else:
+            cand.pr = None
+
         cand.worktree = entry.get("worktree") or entry.get("worktree_path")
         cand.branch = entry.get("branch")
     result = list(candidates.values())
@@ -276,6 +330,8 @@ def build_candidates(app_names, registry, scope_slug=None):
 
 def decide(candidate, pr_state):
     """Return (action, reason) where action is 'reap', 'skip', or 'fail'."""
+    if candidate.disqualified:
+        return "skip", candidate.disqualified
     if not is_sweepable_name(candidate.app_name):
         return "skip", "protected / non-ephemeral app name (never a gor-pr- preview to reap)"
     if candidate.pr is None:
@@ -305,6 +361,12 @@ def plan_actions(candidate):
 def reap(candidate, profile, cwd=ROOT):
     """Perform the deletions for a reapable candidate. Returns (ok, list_of_errors)."""
     errors = []
+    # Last-chance guard: re-derive the exact teardown target from the slug and
+    # re-validate it (prefix + denylist) immediately before any destruction, so a
+    # fixed app name can never be torn down even if upstream logic regressed.
+    target = f"{PREFIX}{candidate.slug}"
+    if not is_sweepable_name(target):
+        return False, [f"refusing to destroy non-sweepable app name {target!r}"]
     ok, res = destroy_preview(candidate.slug, profile, cwd=cwd)
     if not ok:
         errors.append(f"bundle destroy failed: {res.stderr.strip() or res.stdout.strip()}")
@@ -369,39 +431,52 @@ def main(argv=None):
     reaped, skipped, failed = [], [], []
     reaped_slugs = set()
     for cand in sorted(candidates, key=lambda c: c.slug):
-        if is_sweepable_name(cand.app_name) and cand.pr is not None:
-            state = get_pr_state(cand.pr)
-        else:
-            state = None
-        action, reason = decide(cand, state)
-        if action == "skip":
-            skipped.append((cand, reason))
-            print(f"  SKIP   {cand.app_name} — {reason}", flush=True)
-            continue
-        if action == "fail":
-            failed.append((cand, reason))
-            print(f"  FAIL   {cand.app_name} — {reason}", flush=True)
-            continue
-        plan = plan_actions(cand)
-        detail = "; ".join(f"{what}: {target}" for what, target in plan)
-        if not args.apply:
-            print(f"  WOULD REAP {cand.app_name} ({reason}) — {detail}", flush=True)
-            reaped.append((cand, reason))
-            continue
-        print(f"  REAP   {cand.app_name} ({reason}) — {detail}", flush=True)
-        ok, errors = reap(cand, args.profile)
-        if ok:
-            reaped.append((cand, reason))
-            if cand.in_registry:
-                reaped_slugs.add(cand.slug)
-        else:
-            failed.append((cand, "; ".join(errors)))
-            for err in errors:
-                print(f"         ! {err}", flush=True)
+        # Each candidate is isolated: any unexpected error is recorded as a failure
+        # and the loop moves on, so one bad candidate never aborts the sweep or
+        # suppresses the final summary.
+        try:
+            # Only query GitHub for a candidate that is otherwise safe to act on.
+            if not cand.disqualified and is_sweepable_name(cand.app_name) and cand.pr is not None:
+                state = get_pr_state(cand.pr)
+            else:
+                state = None
+            action, reason = decide(cand, state)
+            if action == "skip":
+                skipped.append((cand, reason))
+                print(f"  SKIP   {cand.app_name} — {reason}", flush=True)
+                continue
+            if action == "fail":
+                failed.append((cand, reason))
+                print(f"  FAIL   {cand.app_name} — {reason}", flush=True)
+                continue
+            plan = plan_actions(cand)
+            detail = "; ".join(f"{what}: {target}" for what, target in plan)
+            if not args.apply:
+                print(f"  WOULD REAP {cand.app_name} ({reason}) — {detail}", flush=True)
+                reaped.append((cand, reason))
+                continue
+            print(f"  REAP   {cand.app_name} ({reason}) — {detail}", flush=True)
+            ok, errors = reap(cand, args.profile)
+            if ok:
+                reaped.append((cand, reason))
+                if cand.in_registry:
+                    reaped_slugs.add(cand.slug)
+            else:
+                failed.append((cand, "; ".join(errors)))
+                for err in errors:
+                    print(f"         ! {err}", flush=True)
+        except Exception as exc:  # noqa: BLE001 — isolate failures so the sweep continues
+            failed.append((cand, f"unexpected error: {exc}"))
+            print(f"  FAIL   {cand.app_name} — unexpected error: {exc}", flush=True)
 
-    if args.apply and reaped_slugs and registry.remove_slugs(reaped_slugs):
-        registry.save()
-        print(f"  registry: dropped {len(reaped_slugs)} entr(y/ies)", flush=True)
+    if args.apply and reaped_slugs:
+        try:
+            if registry.remove_slugs(reaped_slugs):
+                registry.save()
+                print(f"  registry: dropped {len(reaped_slugs)} entr(y/ies)", flush=True)
+        except OSError as exc:
+            failed.append((None, f"registry save failed: {exc}"))
+            print(f"  FAIL   registry save — {exc}", flush=True)
 
     verb = "reaped" if args.apply else "would reap"
     print(f"\nsummary: {len(reaped)} {verb}, {len(skipped)} skipped, {len(failed)} failed", flush=True)
