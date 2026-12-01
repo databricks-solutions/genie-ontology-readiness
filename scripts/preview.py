@@ -285,8 +285,16 @@ def main(argv=None):
                 raise ValueError(
                     f"{app_name} already uses Git provider '{existing['git_repository']['provider']}', "
                     f"not '{args.git_provider}'. Destroy it and redeploy, or pass --git-provider to match.")
+            # Require an EXACT sql-warehouse match: a missing resource (have_wh == "") would
+            # otherwise slip through and deploy with no warehouse ever attached, so stop on both
+            # "missing" and "different" (a different BRANCH stays fine — the deploy checks it out).
             have_wh = _warehouse_id(existing)
-            if have_wh and have_wh != warehouse:
+            if have_wh != warehouse:
+                if not have_wh:
+                    raise ValueError(
+                        f"{app_name} exists but has NO sql-warehouse resource, so the requested "
+                        f"warehouse '{warehouse}' would never attach. Destroy it and redeploy: "
+                        f"`scripts/preview.sh destroy --slug {slug} --yes`.")
                 raise ValueError(
                     f"{app_name} already uses SQL warehouse '{have_wh}', not '{warehouse}'. Destroy it "
                     f"and redeploy, or set WAREHOUSE_ID={have_wh} to reuse the existing warehouse.")

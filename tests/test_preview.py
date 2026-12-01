@@ -200,6 +200,20 @@ def test_deploy_existing_with_different_warehouse_stops(monkeypatch, capsys):
     assert all(c[:3] != ["databricks", "apps", "deploy"] for c in _cmds(calls))
 
 
+def test_deploy_existing_without_sql_warehouse_stops(monkeypatch, capsys):
+    """An existing app with no sql-warehouse resource (resources: []) must be REJECTED, not
+    deployed warehouse-less. have_wh == "" previously slipped through the `have_wh and ...` guard."""
+    nowh = {"url": "https://preview.example.test",
+            "git_repository": {"url": REPO_GIT_URL, "provider": "gitHub"},
+            "resources": []}
+    calls = _mock(monkeypatch, {"WAREHOUSE_ID": "wh"}, existing=nowh)
+    with pytest.raises(SystemExit) as exc:
+        preview.main(["deploy", "--pr", "159"])
+    assert exc.value.code != 0
+    assert "NO sql-warehouse resource" in capsys.readouterr().err
+    assert all(c[:3] != ["databricks", "apps", "deploy"] for c in _cmds(calls))
+
+
 def test_deploy_fork_pr_uses_fork_repo(monkeypatch):
     """A PR opened from a fork deploys the fork's branch from the fork's repo URL."""
     calls = _mock(monkeypatch, {"WAREHOUSE_ID": "wh"}, existing=None,
