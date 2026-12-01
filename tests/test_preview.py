@@ -97,6 +97,7 @@ def _compat_app(env):
     return {"url": "https://preview.example.test",
             "service_principal_client_id": "sp-abc-123",
             "git_repository": {"url": REPO_GIT_URL, "provider": "gitHub"},
+            "git_source": {"branch": "pr-head-branch", "source_code_path": "app"},
             "resources": [{"name": "sql-warehouse",
                            "sql_warehouse": {"id": env.get("WAREHOUSE_ID", ""), "permission": "CAN_USE"}}]}
 
@@ -345,6 +346,16 @@ def test_deploy_creates_git_app_built_server_side(monkeypatch, capsys):
                               "database": "projects/gor-previews/branches/gor-pr-159/databases/gor-pr-159",
                               "permission": "CAN_CONNECT_AND_CREATE"}
     assert any(r["name"] == "sql-warehouse" for r in payload["resources"])  # warehouse preserved
+    # `apps update` is a FULL REPLACE, so the attach body carries the COMPLETE spec — the git
+    # config MUST be preserved or the subsequent `apps deploy --git-branch` is rejected ("Git
+    # repository must be configured ..."). Not a resources-only body.
+    assert payload["name"] == "gor-pr-159"
+    assert payload["git_repository"]["url"] == REPO_GIT_URL
+    assert payload["git_repository"]["provider"] == "gitHub"
+    assert payload["git_source"] == {"branch": "pr-head-branch", "source_code_path": "app"}
+    assert payload["user_api_scopes"] == ["sql"]
+    i_update = cmds.index(update)
+    assert i_update < i_deploy  # attach precedes the git deploy, which then still runs
     # Dedicated project created-or-reused; per-PR branch/endpoint/database created off it.
     assert ["databricks", "postgres", "create-project", "gor-previews"] in [c[:4] for c in cmds]
     assert any(c[:3] == ["databricks", "postgres", "create-branch"]
@@ -903,6 +914,10 @@ def test_deploy_opt_out_detaches_existing_lakebase(monkeypatch, capsys):
     payload = json.loads(update[update.index("--json") + 1])
     assert all(r["name"] != "lakebase-db" for r in payload["resources"])  # detached
     assert any(r["name"] == "sql-warehouse" for r in payload["resources"])  # warehouse kept
+    # The detach is ALSO a full-replace update, so it must preserve the git config too.
+    assert payload["git_repository"]["url"] == REPO_GIT_URL
+    assert payload["git_source"]["branch"] == "pr-head-branch"
+    assert payload["user_api_scopes"] == ["sql"]
     assert all(c[:2] != ["databricks", "postgres"] for c in cmds)  # no provisioning when off
     assert "detached" in capsys.readouterr().out
 
@@ -1098,8 +1113,31 @@ def test_deploy_existing_app_attaches_lakebase_resource(monkeypatch):
     assert "sql-warehouse" in names and "lakebase-db" in names  # merged, warehouse kept
     lb = next(r for r in payload["resources"] if r["name"] == "lakebase-db")
     assert lb["postgres"]["branch"] == "projects/gor-previews/branches/gor-pr-159"
+    # Full-replace update must preserve the existing app's git config.
+    assert payload["git_repository"]["url"] == REPO_GIT_URL
+    assert payload["git_source"]["branch"] == "pr-head-branch"
     assert any(c[:3] == ["databricks", "postgres", "create-role"] for c in cmds)
     assert any(c[:3] == ["databricks", "apps", "deploy"] for c in cmds)
+
+
+def test_attach_preserves_git_config_so_deploy_runs(monkeypatch, capsys):
+    """LIVE-CAUGHT: the lakebase-db attach is a full-replace `apps update`, so it MUST carry the
+    git config; otherwise the following `apps deploy --git-branch` is rejected with "Git repository
+    must be configured ...". Assert the attach body preserves git_repository + git_source +
+    user_api_scopes (not a resources-only body) and the git deploy still runs."""
+    calls = _mock(monkeypatch, {"WAREHOUSE_ID": "wh"}, existing=None, compute_states=["STARTING", "ACTIVE"])
+    preview.main(["deploy", "--pr", "159"])
+    cmds = _cmds(calls)
+    update = next(c for c in cmds if c[:3] == ["databricks", "apps", "update"])
+    payload = json.loads(update[update.index("--json") + 1])
+    assert payload["git_repository"]["url"] and payload["git_repository"]["provider"]
+    assert payload["git_source"]["branch"] and payload["git_source"]["source_code_path"]
+    assert payload["user_api_scopes"] == ["sql"]
+    assert {"sql-warehouse", "lakebase-db"} <= {r["name"] for r in payload["resources"]}
+    i_update = cmds.index(update)
+    i_deploy = next(i for i, c in enumerate(cmds) if c[:3] == ["databricks", "apps", "deploy"])
+    assert i_update < i_deploy  # git deploy runs AFTER the attach (and is not blocked)
+    assert capsys.readouterr().out.rstrip().endswith("https://preview.example.test")
 
 
 def test_deploy_reports_history_enabled_when_resource_survives(monkeypatch, capsys):

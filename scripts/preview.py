@@ -667,14 +667,47 @@ def _resources_without_lakebase(app):
     return out
 
 
-def _apps_update_resources(app_name, resources, env, auth_args):
-    """Set the app's resources via ``apps update`` (also re-asserts user_api_scopes). Returns True
-    on success, False on any failure (non-zero rc OR a hung/timed-out call). NEVER raises, so both
-    attach and detach are fully failure-isolated. Mirrors post_deploy._update_resources' merge
-    (update_mask replaces the array)."""
-    payload = json.dumps({"resources": resources, "user_api_scopes": ["sql"]})
+def _preserve_git_repository(app):
+    """The ``git_repository`` (url + provider, plus auto_deploy / caller_credential_id when set) to
+    carry through an ``apps update``, or None when the app has no git source. ``apps update`` is a
+    FULL REPLACE — omitting this clears the app's git config and breaks ``apps deploy --git-branch``
+    ("Git repository must be configured ..."), which is exactly the live attach bug this guards."""
+    gr = (app or {}).get("git_repository") or {}
+    if not gr.get("url"):
+        return None
+    out = {"url": gr["url"], "provider": gr.get("provider", "") or DEFAULT_GIT_PROVIDER}
+    for key in ("auto_deploy", "caller_credential_id"):
+        if gr.get(key) is not None:
+            out[key] = gr[key]
+    return out
+
+
+def _preserve_git_source(app):
+    """The ``git_source`` (branch + source_code_path) to carry through an ``apps update``, or None
+    when the app has none. Preserved verbatim (the per-deploy ``apps deploy --git-branch`` drives
+    the actual ref; this just keeps the app a git app)."""
+    gs = (app or {}).get("git_source") or {}
+    if not gs.get("branch"):
+        return None
+    return {"branch": gs["branch"], "source_code_path": gs.get("source_code_path") or APP_SOURCE_PATH}
+
+
+def _apps_update_resources(app_name, app, resources, env, auth_args):
+    """Set the app's resources via ``apps update`` — a documented FULL REPLACE, so send the COMPLETE
+    desired app spec: name, the preserved git_repository + git_source (so a git-deploy app stays a
+    git app — a resources-only body would wipe its git config and break the subsequent
+    ``apps deploy --git-branch``), user_api_scopes, and the full resources list. Returns True on
+    success, False on any failure (non-zero rc OR a hung/timed-out call). NEVER raises, so both
+    attach and detach stay fully failure-isolated."""
+    body = {"name": app_name, "resources": resources, "user_api_scopes": ["sql"]}
+    git_repository = _preserve_git_repository(app)
+    if git_repository:
+        body["git_repository"] = git_repository
+    git_source = _preserve_git_source(app)
+    if git_source:
+        body["git_source"] = git_source
     try:
-        r = _run(["databricks", "apps", "update", app_name, "--json", payload, *auth_args],
+        r = _run(["databricks", "apps", "update", app_name, "--json", json.dumps(body), *auth_args],
                  env, capture=True)
     except (ValueError, OSError) as exc:  # _run turns a hung/timed-out call into ValueError
         print(f"  (warning) apps update (resources) failed: {exc}")
@@ -686,9 +719,10 @@ def _apps_update_resources(app_name, resources, env, auth_args):
 
 
 def _attach_lakebase(app_name, app, resource, env, auth_args):
-    """Merge the ``lakebase-db`` resource into the app's resources (keeping the rest). Raises
-    ValueError on failure so the caller isolates it and detaches to a stateless app."""
-    if not _apps_update_resources(app_name, _resources_without_lakebase(app) + [resource],
+    """Merge the ``lakebase-db`` resource into the app's resources (keeping the rest AND the app's
+    git config). Raises ValueError on failure so the caller isolates it and detaches to a stateless
+    app."""
+    if not _apps_update_resources(app_name, app, _resources_without_lakebase(app) + [resource],
                                   env, auth_args):
         raise ValueError("could not attach the lakebase-db resource")
     print("  attached the lakebase-db resource (Autoscaling postgres shape)")
@@ -696,14 +730,15 @@ def _attach_lakebase(app_name, app, resource, env, auth_args):
 
 def _ensure_lakebase_detached(app_name, app, env, auth_args):
     """Make the app genuinely stateless: if a ``lakebase-db`` resource is attached, remove it (so
-    opt-out and failed-provisioning redeploys never leave history silently ON). NEVER raises.
+    opt-out and failed-provisioning redeploys never leave history silently ON), preserving the
+    app's git config and every other resource. NEVER raises.
 
     Returns True when the app ends up with no lakebase-db (already none, or detached now), and
     False when a detach was needed but FAILED — the caller must then warn loudly (history state is
     uncertain) rather than claim stateless."""
     if not _attached_lakebase_branch(app):
         return True
-    if _apps_update_resources(app_name, _resources_without_lakebase(app), env, auth_args):
+    if _apps_update_resources(app_name, app, _resources_without_lakebase(app), env, auth_args):
         print("  detached the lakebase-db resource (stateless)")
         return True
     return False
@@ -986,8 +1021,11 @@ def main(argv=None):
                 created = json.loads(cr.stdout) if cr.stdout.strip() else {}
             except (ValueError, TypeError):
                 created = {}
-            # The new app currently has exactly the resources we just sent (warehouse only).
+            # The new app currently has exactly the resources + git config we just sent; carry the
+            # git config so the lakebase-db attach (a full-replace apps update) preserves it.
             app_for_reconcile = {"service_principal_client_id": _sp_client_id(created),
+                                 "git_repository": body.get("git_repository"),
+                                 "git_source": body.get("git_source"),
                                  "resources": body["resources"]}
 
         # Reconcile per-PR Lakebase BEFORE compute starts, so the SP's Postgres role and the
