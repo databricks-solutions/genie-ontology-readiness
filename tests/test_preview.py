@@ -346,13 +346,14 @@ def test_deploy_creates_git_app_built_server_side(monkeypatch, capsys):
                               "database": "projects/gor-previews/branches/gor-pr-159/databases/gor-pr-159",
                               "permission": "CAN_CONNECT_AND_CREATE"}
     assert any(r["name"] == "sql-warehouse" for r in payload["resources"])  # warehouse preserved
-    # `apps update` is a FULL REPLACE, so the attach body carries the COMPLETE spec — the git
-    # config MUST be preserved or the subsequent `apps deploy --git-branch` is rejected ("Git
-    # repository must be configured ..."). Not a resources-only body.
+    # `apps update` is a FULL REPLACE. Two live-caught constraints: (a) git_repository MUST be
+    # present or `apps deploy --git-branch` is rejected ("Git repository must be configured ...");
+    # (b) git_source MUST be OMITTED (auto_deploy is disabled; the API rejects git_source on
+    # UpdateApp then — the explicit `apps deploy --git-branch` re-supplies branch + source path).
     assert payload["name"] == "gor-pr-159"
     assert payload["git_repository"]["url"] == REPO_GIT_URL
     assert payload["git_repository"]["provider"] == "gitHub"
-    assert payload["git_source"] == {"branch": "pr-head-branch", "source_code_path": "app"}
+    assert "git_source" not in payload
     assert payload["user_api_scopes"] == ["sql"]
     i_update = cmds.index(update)
     assert i_update < i_deploy  # attach precedes the git deploy, which then still runs
@@ -914,9 +915,9 @@ def test_deploy_opt_out_detaches_existing_lakebase(monkeypatch, capsys):
     payload = json.loads(update[update.index("--json") + 1])
     assert all(r["name"] != "lakebase-db" for r in payload["resources"])  # detached
     assert any(r["name"] == "sql-warehouse" for r in payload["resources"])  # warehouse kept
-    # The detach is ALSO a full-replace update, so it must preserve the git config too.
+    # The detach is ALSO a full-replace update: keep git_repository, omit git_source.
     assert payload["git_repository"]["url"] == REPO_GIT_URL
-    assert payload["git_source"]["branch"] == "pr-head-branch"
+    assert "git_source" not in payload
     assert payload["user_api_scopes"] == ["sql"]
     assert all(c[:2] != ["databricks", "postgres"] for c in cmds)  # no provisioning when off
     assert "detached" in capsys.readouterr().out
@@ -1100,6 +1101,51 @@ def test_provisioning_failure_recovery_survives_refresh_timeout(monkeypatch, cap
     assert any(c[:3] == ["databricks", "apps", "update"] for c in _cmds(calls))
 
 
+def test_git_source_app_precedence():
+    """Precedence helper: pick a source that HAS git_repository, preferring the (complete) in-memory
+    snapshot over a possibly-incomplete refreshed one; None when neither carries git."""
+    complete = {"git_repository": {"url": "x.git", "provider": "gitHub"}, "resources": []}
+    no_git = {"resources": [{"name": "sql-warehouse", "sql_warehouse": {"id": "wh"}}]}
+    assert preview._git_source_app(complete, no_git) is complete   # in-memory has git -> preferred
+    assert preview._git_source_app(no_git, complete) is complete   # fall back to the one WITH git
+    assert preview._git_source_app(no_git, no_git) is None         # none -> caller refuses
+
+
+def test_apps_update_refuses_to_clear_git_repository(monkeypatch):
+    """REFUSE-RULE: when git_repository cannot be determined, _apps_update_resources returns False
+    and sends NO apps update (a full-replace body without git_repository would CLEAR it)."""
+    ran = {"n": 0}
+
+    def run(cmd, **kwargs):
+        ran["n"] += 1
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(preview.subprocess, "run", run)
+    app_without_git = {"resources": [{"name": "sql-warehouse", "sql_warehouse": {"id": "wh"}}]}
+    ok = preview._apps_update_resources(
+        "gor-pr-1", app_without_git,
+        [{"name": "sql-warehouse", "sql_warehouse": {"id": "wh"}},
+         {"name": "lakebase-db", "postgres": {"branch": "b", "database": "d",
+                                              "permission": "CAN_CONNECT_AND_CREATE"}}],
+        {}, [])
+    assert ok is False
+    assert ran["n"] == 0  # refused BEFORE any apps update -> no git-clearing PUT
+
+
+def test_attach_refuses_and_degrades_when_git_unresolvable(monkeypatch, capsys):
+    """REFUSE-RULE end to end: if git_repository is unresolvable, the attach refuses (no
+    git-clearing apps update is sent), the deploy DEGRADES to stateless, and still exits 0."""
+    monkeypatch.setattr(preview, "_preserve_git_repository", lambda app: None)
+    calls = _mock(monkeypatch, {"WAREHOUSE_ID": "wh"}, existing=None, compute_states=["STARTING", "ACTIVE"])
+    preview.main(["deploy", "--pr", "159"])
+    cmds = _cmds(calls)
+    assert all(c[:3] != ["databricks", "apps", "update"] for c in cmds)  # no git-clearing PUT
+    out = capsys.readouterr().out
+    assert "refusing the resource update" in out
+    assert out.rstrip().endswith("https://preview.example.test")  # deploy still proceeded (degrade)
+    assert any(c[:3] == ["databricks", "apps", "deploy"] for c in cmds)
+
+
 def test_deploy_existing_app_attaches_lakebase_resource(monkeypatch):
     """Redeploy of an existing preview attaches the lakebase-db resource via `apps update` (merge),
     ensures the SP Postgres role, and still redeploys from Git without a create."""
@@ -1113,25 +1159,26 @@ def test_deploy_existing_app_attaches_lakebase_resource(monkeypatch):
     assert "sql-warehouse" in names and "lakebase-db" in names  # merged, warehouse kept
     lb = next(r for r in payload["resources"] if r["name"] == "lakebase-db")
     assert lb["postgres"]["branch"] == "projects/gor-previews/branches/gor-pr-159"
-    # Full-replace update must preserve the existing app's git config.
+    # Full-replace update preserves git_repository (keeps it a git app) but omits git_source.
     assert payload["git_repository"]["url"] == REPO_GIT_URL
-    assert payload["git_source"]["branch"] == "pr-head-branch"
+    assert "git_source" not in payload
     assert any(c[:3] == ["databricks", "postgres", "create-role"] for c in cmds)
     assert any(c[:3] == ["databricks", "apps", "deploy"] for c in cmds)
 
 
-def test_attach_preserves_git_config_so_deploy_runs(monkeypatch, capsys):
-    """LIVE-CAUGHT: the lakebase-db attach is a full-replace `apps update`, so it MUST carry the
-    git config; otherwise the following `apps deploy --git-branch` is rejected with "Git repository
-    must be configured ...". Assert the attach body preserves git_repository + git_source +
-    user_api_scopes (not a resources-only body) and the git deploy still runs."""
+def test_attach_update_body_keeps_git_repository_omits_git_source(monkeypatch, capsys):
+    """LIVE-CAUGHT (two constraints): the lakebase-db attach is a full-replace `apps update`, so it
+    MUST include git_repository (or `apps deploy --git-branch` is rejected: "Git repository must be
+    configured ..."), and it MUST NOT include git_source (auto_deploy is disabled; the API rejects
+    git_source on UpdateApp then). The explicit `apps deploy --git-branch` re-supplies the ref, so
+    the git deploy still runs after the attach."""
     calls = _mock(monkeypatch, {"WAREHOUSE_ID": "wh"}, existing=None, compute_states=["STARTING", "ACTIVE"])
     preview.main(["deploy", "--pr", "159"])
     cmds = _cmds(calls)
     update = next(c for c in cmds if c[:3] == ["databricks", "apps", "update"])
     payload = json.loads(update[update.index("--json") + 1])
-    assert payload["git_repository"]["url"] and payload["git_repository"]["provider"]
-    assert payload["git_source"]["branch"] and payload["git_source"]["source_code_path"]
+    assert payload["git_repository"]["url"] and payload["git_repository"]["provider"]  # (a) kept
+    assert "git_source" not in payload                                                 # (b) omitted
     assert payload["user_api_scopes"] == ["sql"]
     assert {"sql-warehouse", "lakebase-db"} <= {r["name"] for r in payload["resources"]}
     i_update = cmds.index(update)

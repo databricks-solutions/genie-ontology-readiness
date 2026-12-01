@@ -682,30 +682,45 @@ def _preserve_git_repository(app):
     return out
 
 
-def _preserve_git_source(app):
-    """The ``git_source`` (branch + source_code_path) to carry through an ``apps update``, or None
-    when the app has none. Preserved verbatim (the per-deploy ``apps deploy --git-branch`` drives
-    the actual ref; this just keeps the app a git app)."""
-    gs = (app or {}).get("git_source") or {}
-    if not gs.get("branch"):
-        return None
-    return {"branch": gs["branch"], "source_code_path": gs.get("source_code_path") or APP_SOURCE_PATH}
+def _git_source_app(*candidates):
+    """The first candidate app dict (in preference order) that carries a usable ``git_repository``
+    (url), else None. Used to build a full-replace apps-update body from a source that actually HAS
+    the git config — preferring the complete in-memory snapshot over a possibly-incomplete refresh —
+    so the update can never clear git_repository."""
+    for candidate in candidates:
+        if _preserve_git_repository(candidate):
+            return candidate
+    return None
 
 
 def _apps_update_resources(app_name, app, resources, env, auth_args):
     """Set the app's resources via ``apps update`` — a documented FULL REPLACE, so send the COMPLETE
-    desired app spec: name, the preserved git_repository + git_source (so a git-deploy app stays a
-    git app — a resources-only body would wipe its git config and break the subsequent
-    ``apps deploy --git-branch``), user_api_scopes, and the full resources list. Returns True on
-    success, False on any failure (non-zero rc OR a hung/timed-out call). NEVER raises, so both
-    attach and detach stay fully failure-isolated."""
-    body = {"name": app_name, "resources": resources, "user_api_scopes": ["sql"]}
+    desired app spec: name, the preserved git_repository, user_api_scopes, and the full resources
+    list. Two Apps-API constraints, both live-caught, shape this body:
+
+      (a) git_repository MUST be included, or the app stops being a git app and the subsequent
+          ``apps deploy --git-branch`` is rejected ("Git repository must be configured ...").
+      (b) git_source MUST NOT be included: the preview app is created with auto_deploy DISABLED
+          (#170 deploys via an explicit ``apps deploy``), and the API rejects git_source on an
+          UpdateApp unless auto_deploy is enabled ("git_source can only be set ... when auto_deploy
+          is enabled"). It is unnecessary anyway — the explicit ``apps deploy --git-branch <b>
+          --git-source-code-path app`` right after re-supplies the branch + source path at deploy
+          time.
+
+    REFUSE-RULE: if git_repository cannot be determined from ``app``, REFUSE the update (warn,
+    return False) rather than send a body that omits it — because the update is full-replace, an
+    omitted git_repository would CLEAR it (the "Git repository must be configured" failure). The
+    caller then degrades (stateless / "history state UNCERTAIN"), never a git-clearing PUT.
+
+    Returns True on success, False on any failure (refusal, non-zero rc, OR a hung/timed-out call).
+    NEVER raises, so both attach and detach stay fully failure-isolated."""
     git_repository = _preserve_git_repository(app)
-    if git_repository:
-        body["git_repository"] = git_repository
-    git_source = _preserve_git_source(app)
-    if git_source:
-        body["git_source"] = git_source
+    if not git_repository:
+        print("  (warning) cannot resolve the app's git_repository to preserve on a full-replace "
+              "apps update (sending the update would CLEAR it); refusing the resource update.")
+        return False
+    body = {"name": app_name, "resources": resources, "user_api_scopes": ["sql"],
+            "git_repository": git_repository}
     try:
         r = _run(["databricks", "apps", "update", app_name, "--json", json.dumps(body), *auth_args],
                  env, capture=True)
@@ -784,10 +799,14 @@ def _reconcile_preview_lakebase(app_name, app, project_id, slug, lakebase_on, en
         # leave history silently ON. Only claim STATELESS after a confirmed clean detach (or when
         # there was no prior attachment); otherwise warn LOUDLY that history state is uncertain.
         try:
-            latest = _get_app(app_name, env, auth_args) or app
+            refreshed = _get_app(app_name, env, auth_args)
         except (ValueError, OSError):
-            latest = app
-        if _ensure_lakebase_detached(app_name, latest, env, auth_args):
+            refreshed = None
+        # Build the detach body from a source that HAS git_repository — prefer the complete
+        # in-memory snapshot, use the refresh only if IT carries git (a refreshed snapshot that
+        # lacks git must not trigger a git-clearing PUT; the refuse-rule catches the else case).
+        detach_app = _git_source_app(app, refreshed) or refreshed or app
+        if _ensure_lakebase_detached(app_name, detach_app, env, auth_args):
             print("  the preview will run STATELESS (history off). The app itself is unaffected.")
         else:
             print("  (warning) could NOT detach a prior lakebase-db resource after the failure; the "
@@ -1022,10 +1041,9 @@ def main(argv=None):
             except (ValueError, TypeError):
                 created = {}
             # The new app currently has exactly the resources + git config we just sent; carry the
-            # git config so the lakebase-db attach (a full-replace apps update) preserves it.
+            # git_repository so the lakebase-db attach (a full-replace apps update) preserves it.
             app_for_reconcile = {"service_principal_client_id": _sp_client_id(created),
                                  "git_repository": body.get("git_repository"),
-                                 "git_source": body.get("git_source"),
                                  "resources": body["resources"]}
 
         # Reconcile per-PR Lakebase BEFORE compute starts, so the SP's Postgres role and the
