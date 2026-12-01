@@ -88,6 +88,10 @@ LAKEBASE_ENDPOINT_ID = "primary"
 # Lakebase create/get/delete calls are long-running (project create especially); give them a
 # bigger budget than the default per-call cap.
 LAKEBASE_CALL_TIMEOUT = int(os.environ.get("PREVIEW_LAKEBASE_TIMEOUT", "600"))
+# A fresh `apps create --no-wait` response does not reliably carry the service-principal client id
+# (it is assigned slightly later; post_deploy.py documents the same caveat), so poll `apps get` for
+# it up to this wall-clock budget before giving up and degrading to a stateless preview.
+SP_ID_TIMEOUT = int(os.environ.get("PREVIEW_SP_ID_TIMEOUT", "180"))
 # Values that opt a preview OUT of Lakebase (PREVIEW_LAKEBASE=…); anything else = on.
 _LAKEBASE_OFF_VALUES = {"off", "false", "0", "no", "none", "disable", "disabled"}
 
@@ -586,6 +590,34 @@ def _sp_client_id(app):
     return (app or {}).get("service_principal_client_id", "") or ""
 
 
+def _resolve_sp_client_id(app_name, env, auth_args, initial=""):
+    """Resolve the app's SP client id ROBUSTLY. A fresh ``apps create --no-compute --no-wait``
+    response often omits ``service_principal_client_id`` — the SP is assigned slightly later and is
+    only reliably readable via ``apps get`` (post_deploy.py documents the same "known only after the
+    app is created" caveat). So if ``initial`` (from the create response / live app) is empty, POLL
+    ``apps get`` up to SP_ID_TIMEOUT, tolerating transient read errors / hung calls. Returns "" if
+    it never resolves in the bound — the caller then degrades to stateless (never aborts)."""
+    if initial:
+        return initial
+    deadline = time.monotonic() + SP_ID_TIMEOUT
+    while True:
+        try:
+            sp = _sp_client_id(_get_app(app_name, env, auth_args,
+                                        timeout=min(DEFAULT_CALL_TIMEOUT,
+                                                    max(1.0, deadline - time.monotonic()))))
+        except (ValueError, OSError):
+            sp = ""  # a hung/timed-out read is transient here — keep polling within the budget
+        if sp:
+            return sp
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            print("  (warning) the app's service-principal id did not resolve within "
+                  f"{SP_ID_TIMEOUT}s")
+            return ""
+        print("  waiting for the app's service-principal id to be assigned...")
+        time.sleep(min(POLL_INTERVAL, remaining))
+
+
 def _ensure_sp_postgres_role(branch, sp_client_id, env, auth_args):
     """Create-or-reuse the app SP's Postgres role on the branch (``role_id = gor-<sp>``,
     ``postgres_role`` = the SP client-id UUID) and return its RESOURCE NAME
@@ -701,24 +733,28 @@ def _reconcile_preview_lakebase(app_name, app, project_id, slug, lakebase_on, en
     source_branch = (env.get("PREVIEW_LAKEBASE_SOURCE_BRANCH") or DEFAULT_LAKEBASE_SOURCE_BRANCH).strip()
     ttl = (env.get("PREVIEW_LAKEBASE_BRANCH_TTL") or "").strip()
     try:
-        # SP id first — it owns the Postgres role, which the database references as its owner.
-        # Prefer the id already in hand (the create response / live app); re-read only if missing
-        # (a last resort — some CLI `--no-wait` create outputs may omit it). Provisioning (incl.
-        # the SP role) runs BEFORE compute starts, so the start-time git auto-deploy container
-        # already has both its role and the attached resource.
-        sp = _sp_client_id(app) or _sp_client_id(_get_app(app_name, env, auth_args))
+        # SP id first — it owns the Postgres role, which the database references as its owner. A
+        # fresh create response may omit it, so resolve it robustly (poll `apps get`, bounded).
+        # Provisioning (incl. the SP role) runs BEFORE compute starts, so the start-time git
+        # auto-deploy container already has both its role and the attached resource.
+        sp = _resolve_sp_client_id(app_name, env, auth_args, initial=_sp_client_id(app))
         prov = _provision_preview_lakebase(project_id, slug, sp, env, auth_args,
                                            source_branch_id=source_branch, ttl=ttl)
         _attach_lakebase(app_name, app, _lakebase_postgres_resource(prov), env, auth_args)
         return True
     except (ValueError, OSError) as exc:
-        print(f"  (warning) Lakebase setup failed ({exc}); the preview will run STATELESS "
-              "(history off). The app itself is unaffected.")
-        # Reliably ATTEMPT to detach any existing lakebase-db so a prior attachment can't leave
-        # history silently ON. If the detach itself fails, do NOT claim stateless — warn loudly
-        # that the app may retain its previous Lakebase attachment. Never aborts the deploy.
-        if not _ensure_lakebase_detached(app_name, _get_app(app_name, env, auth_args) or app,
-                                         env, auth_args):
+        print(f"  (warning) Lakebase setup failed ({exc}).")
+        # Recovery must NEVER escape/abort: protect the refresh (fall back to the in-memory
+        # snapshot if it times out) and detach any existing lakebase-db so a prior attachment can't
+        # leave history silently ON. Only claim STATELESS after a confirmed clean detach (or when
+        # there was no prior attachment); otherwise warn LOUDLY that history state is uncertain.
+        try:
+            latest = _get_app(app_name, env, auth_args) or app
+        except (ValueError, OSError):
+            latest = app
+        if _ensure_lakebase_detached(app_name, latest, env, auth_args):
+            print("  the preview will run STATELESS (history off). The app itself is unaffected.")
+        else:
             print("  (warning) could NOT detach a prior lakebase-db resource after the failure; the "
                   "app MAY RETAIN its previous Lakebase attachment (history state UNCERTAIN). "
                   "Continuing with the deploy.")

@@ -108,7 +108,8 @@ def _mock(monkeypatch, env, *, existing=None, auth_ok=True, isatty=True, confirm
           active_deploy_id=None, active_deploy_state="SUCCEEDED", deployment_states=None,
           pre_deploy_ids=(), deploy_emits_id=True, reveal_new=True, snapshot_bad=None,
           hang=None, sp_client_id="sp-abc-123", lb_existing=(), pg_db_name=None,
-          attached_branch=None, pg_fail=None, branch_missing=False, pg_conflict=None):
+          attached_branch=None, pg_fail=None, branch_missing=False, pg_conflict=None,
+          create_sp_empty=False):
     """Install a fake subprocess.run + stdin and return the recorded (cmd, kwargs) calls.
 
     existing: None -> the app does not exist (create path); True -> a default compatible
@@ -253,10 +254,11 @@ def _mock(monkeypatch, env, *, existing=None, auth_ok=True, isatty=True, confirm
                 created_body = json.loads(cmd[cmd.index("--json") + 1])
             except (ValueError, IndexError):
                 created_body = {}
-            # The create RESPONSE carries the SP client id and the resources just sent (the deploy
-            # flow reads the SP from here rather than an extra `apps get`).
+            # The create RESPONSE carries the resources just sent. A fresh `--no-wait` create
+            # often omits the SP client id (assigned slightly later); create_sp_empty models that,
+            # so the deploy must poll `apps get` (which DOES return it) to resolve it.
             out = json.dumps({"name": created_body.get("name", ""),
-                              "service_principal_client_id": sp_client_id,
+                              "service_principal_client_id": "" if create_sp_empty else sp_client_id,
                               "resources": created_body.get("resources", [])})
         elif cmd[:3] == ["databricks", "apps", "start"]:
             started["done"] = True
@@ -1023,6 +1025,64 @@ def test_create_or_reuse_tolerates_conflict_race(monkeypatch, capsys):
     # Provisioning continued past the branch to the database + attach.
     assert any(c[:3] == ["databricks", "postgres", "create-database"] for c in _cmds(calls))
     assert out.rstrip().endswith("https://preview.example.test")
+
+
+def test_deploy_resolves_sp_id_by_polling_when_create_omits_it(monkeypatch):
+    """BLOCKING H: a fresh `apps create --no-wait` response omits the SP client id (assigned
+    slightly later). The deploy POLLS `apps get` until it is populated, THEN creates the role +
+    database (spec.role) and attaches — so the running app boots with history ON."""
+    calls = _mock(monkeypatch, {"WAREHOUSE_ID": "wh"}, existing=None,
+                  compute_states=["STARTING", "ACTIVE"], create_sp_empty=True)
+    preview.main(["deploy", "--pr", "159"])
+    cmds = _cmds(calls)
+    i_create = next(i for i, c in enumerate(cmds) if c[:3] == ["databricks", "apps", "create"])
+    i_role = next(i for i, c in enumerate(cmds) if c[:3] == ["databricks", "postgres", "create-role"])
+    # The SP id came from an `apps get` issued AFTER create (the poll), before the role step.
+    assert any(c[:3] == ["databricks", "apps", "get"] for c in cmds[i_create + 1:i_role])
+    role = next(c for c in cmds if c[:3] == ["databricks", "postgres", "create-role"])
+    assert "gor-sp-abc-123" in role  # resolved id used for the role
+    cdb = next(c for c in cmds if c[:3] == ["databricks", "postgres", "create-database"])
+    assert json.loads(cdb[cdb.index("--json") + 1])["spec"]["role"].endswith("/roles/gor-sp-abc-123")
+    assert any(c[:3] == ["databricks", "apps", "deploy"] for c in cmds)
+
+
+def test_deploy_sp_id_never_resolves_degrades_to_stateless(monkeypatch, capsys):
+    """H (boundary): if the SP id never resolves within the bound, degrade to stateless — warn and
+    continue the deploy (exit 0), never abort."""
+    monkeypatch.setattr(preview, "SP_ID_TIMEOUT", 0)
+    calls = _mock(monkeypatch, {"WAREHOUSE_ID": "wh"}, existing=None,
+                  compute_states=["STARTING", "ACTIVE"], sp_client_id="")  # apps get also empty
+    preview.main(["deploy", "--pr", "159"])
+    out = capsys.readouterr().out
+    assert "service-principal id did not resolve" in out
+    assert out.rstrip().endswith("https://preview.example.test")
+    assert any(c[:3] == ["databricks", "apps", "deploy"] for c in _cmds(calls))
+
+
+def test_provisioning_failure_recovery_survives_refresh_timeout(monkeypatch, capsys):
+    """codex #3: if the recovery refresh (`apps get`) TIMES OUT after a provisioning failure, the
+    handler must NOT escape/abort — it falls back to the in-memory snapshot, still detaches any
+    prior lakebase-db, and the git deploy completes (exit 0)."""
+    state = {"branch_seen": False, "hung": False}
+
+    def hang(cmd):
+        if cmd[:3] == ["databricks", "postgres", "create-branch"]:
+            state["branch_seen"] = True
+            return False  # let create-branch FAIL via pg_fail, not hang
+        if state["branch_seen"] and not state["hung"] and cmd[:3] == ["databricks", "apps", "get"]:
+            state["hung"] = True
+            return True   # hang ONLY the recovery refresh (first apps get after the failure)
+        return False
+
+    calls = _mock(monkeypatch, {"WAREHOUSE_ID": "wh"}, existing=True,
+                  attached_branch="projects/gor-previews/branches/gor-pr-159",
+                  pg_fail=lambda c: c[:3] == ["databricks", "postgres", "create-branch"], hang=hang)
+    preview.main(["deploy", "--pr", "159"])
+    out = capsys.readouterr().out
+    assert "Lakebase setup failed" in out
+    assert out.rstrip().endswith("https://preview.example.test")  # did NOT abort
+    # Recovery fell back to the in-memory snapshot and still attempted the detach (apps update).
+    assert any(c[:3] == ["databricks", "apps", "update"] for c in _cmds(calls))
 
 
 def test_deploy_existing_app_attaches_lakebase_resource(monkeypatch):
