@@ -201,16 +201,28 @@ def _compute_state(app):
     return ((app.get("compute_status") or {}).get("state") or "").upper()
 
 
-def _deployment_ids(app_name, env, auth_args, *, timeout=None):
-    """A set of existing deployment ids on a SUCCESSFUL `apps list-deployments` (possibly empty),
-    or None when the snapshot is UNAVAILABLE — the command failed/timed out, or returned
-    unparseable or unrecognized output.
+_DEPLOYMENT_LIST_KEYS = ("deployments", "app_deployments")
 
-    None must never be conflated with set(): an errored snapshot treated as "empty" would make a
-    pre-existing stale deployment look new in a (post - pre) diff. A genuine empty list (the call
-    succeeded, zero deployments) returns set() and is safe to diff against."""
-    r = _run(["databricks", "apps", "list-deployments", app_name, *auth_args, "--output", "json"],
-             env, capture=True, timeout=timeout)
+
+def _deployment_ids(app_name, env, auth_args, *, timeout=None):
+    """A set of existing deployment ids on a SUCCESSFUL, WELL-FORMED `apps list-deployments`
+    (possibly the empty set), or None when the snapshot is UNAVAILABLE.
+
+    None must never be conflated with set(): an unavailable snapshot treated as "empty" would
+    make a pre-existing stale deployment look new in a (post - pre) diff and re-open the
+    stale-tracking fail-open. Validation is strict — ANYTHING not positively a clean list of
+    well-formed deployment entries is UNAVAILABLE (None):
+      1. command nonzero, timed out, or stdout not parseable JSON -> None;
+      2. normalize to the list: a top-level JSON array, or a dict with exactly ONE recognized
+         key (deployments / app_deployments) whose value IS a list; anything else -> None;
+      3. every entry must be a dict with a non-empty string deployment_id — a single malformed
+         entry makes the whole snapshot None (never silently skipped);
+      4. only then return the set of ids (legitimately set() for a genuine empty list)."""
+    try:
+        r = _run(["databricks", "apps", "list-deployments", app_name, *auth_args,
+                  "--output", "json"], env, capture=True, timeout=timeout)
+    except ValueError:
+        return None  # a hung/timed-out list call is UNAVAILABLE, fail closed downstream
     if r.returncode:
         return None
     try:
@@ -219,12 +231,22 @@ def _deployment_ids(app_name, env, auth_args, *, timeout=None):
         return None
     if isinstance(data, list):
         items = data
-    elif isinstance(data, dict) and ("deployments" in data or "app_deployments" in data):
-        items = data.get("deployments") or data.get("app_deployments") or []
+    elif isinstance(data, dict):
+        keys = [k for k in _DEPLOYMENT_LIST_KEYS if k in data]
+        if len(keys) != 1 or not isinstance(data[keys[0]], list):
+            return None  # ambiguous/missing key, or value not a list -> unavailable
+        items = data[keys[0]]
     else:
-        return None  # unrecognized shape -> unavailable, NOT an empty snapshot
-    return {d.get("deployment_id") for d in items
-            if isinstance(d, dict) and d.get("deployment_id")}
+        return None  # not a list or dict -> unavailable
+    ids = set()
+    for entry in items:
+        if not isinstance(entry, dict):
+            return None
+        dep_id = entry.get("deployment_id")
+        if not isinstance(dep_id, str) or not dep_id:
+            return None  # malformed entry -> whole snapshot unavailable, not partially trusted
+        ids.add(dep_id)
+    return ids
 
 
 def _new_deployment_id(app_name, env, auth_args, pre_ids, *, timeout=None):

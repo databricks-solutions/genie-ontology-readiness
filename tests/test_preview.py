@@ -56,6 +56,41 @@ def test_normalize_git_url_empty_errors():
         preview.normalize_git_url("")
 
 
+def _stub_list_deployments(monkeypatch, *, returncode=0, stdout="", timeout=False):
+    """Stub subprocess.run for a direct _deployment_ids call: one list-deployments result."""
+    def run(cmd, **kwargs):
+        if timeout:
+            raise subprocess.TimeoutExpired(cmd, 1)
+        return subprocess.CompletedProcess(cmd, returncode, stdout=stdout, stderr="")
+    monkeypatch.setattr(preview.subprocess, "run", run)
+
+
+@pytest.mark.parametrize("stdout, returncode, timeout, expected", [
+    # Well-formed -> a set of ids (possibly empty).
+    ('[{"deployment_id": "a"}, {"deployment_id": "b"}]', 0, False, {"a", "b"}),
+    ('[]', 0, False, set()),                                   # genuine empty list -> set()
+    ('{"deployments": [{"deployment_id": "a"}]}', 0, False, {"a"}),
+    ('{"app_deployments": []}', 0, False, set()),
+    # Unavailable -> None (never set()).
+    ("", 1, False, None),                                      # command nonzero
+    (None, 0, True, None),                                     # hung / timed out
+    ("this is not json", 0, False, None),                      # unparseable JSON
+    ('{"unexpected": true}', 0, False, None),                  # unrecognized shape
+    ('{"deployments": {}}', 0, False, None),                   # recognized key, value is a dict
+    ('{"deployments": "x"}', 0, False, None),                  # recognized key, value is a string
+    ('{"deployments": [], "app_deployments": []}', 0, False, None),  # ambiguous: two keys
+    ('[{}]', 0, False, None),                                  # list entry with no id
+    ('[{"deployment_id": ""}]', 0, False, None),               # empty id
+    ('[{"deployment_id": 123}]', 0, False, None),              # non-string id
+    ('["x"]', 0, False, None),                                 # non-dict entry
+    ('"x"', 0, False, None),                                   # top-level not a list/dict
+])
+def test_deployment_ids_strict_shape(monkeypatch, stdout, returncode, timeout, expected):
+    _stub_list_deployments(monkeypatch, returncode=returncode, stdout=stdout or "",
+                           timeout=timeout)
+    assert preview._deployment_ids("gor-pr-1", {}, []) == expected
+
+
 def _compat_app(env):
     """A live apps-get JSON whose Git source + warehouse MATCH what a default --pr deploy
     requests, so reconciliation proceeds to redeploy."""
@@ -92,8 +127,10 @@ def _mock(monkeypatch, env, *, existing=None, auth_ok=True, isatty=True, confirm
     Deployment-id discovery: `apps list-deployments` returns pre_deploy_ids on the FIRST call
     (the pre-deploy snapshot) and, on every later call, pre_deploy_ids + new_deploy_id when
     reveal_new (modelling the new deployment appearing after the snapshot). snapshot_bad makes
-    that FIRST (snapshot) call unreliable: "rc" (nonzero), "malformed" (unparseable), or "shape"
-    (unrecognized JSON) — later calls behave normally. `apps deploy` stdout carries
+    that FIRST (snapshot) call unreliable: "rc" (nonzero), "timeout" (hung), "malformed"
+    (unparseable), "shape" (unrecognized JSON), "coll_dict" ({"deployments": {}} — value not a
+    list), or "coll_entry" ([{}] — entry without an id) — later calls behave normally. `apps
+    deploy` stdout carries
     deployment_id = new_deploy_id only when deploy_emits_id. `apps start` returns
     start_rc/start_stderr. hang(cmd) -> raise TimeoutExpired to simulate a hung CLI call."""
     monkeypatch.setattr(preview.os, "environ", dict(env))
@@ -157,12 +194,18 @@ def _mock(monkeypatch, env, *, existing=None, auth_ok=True, isatty=True, confirm
         elif cmd[:3] == ["databricks", "apps", "list-deployments"]:
             first = not snapshotted["done"]  # the first call is the pre-deploy snapshot
             snapshotted["done"] = True
+            if first and snapshot_bad == "timeout":
+                raise subprocess.TimeoutExpired(cmd, 1)  # hung snapshot -> unavailable
             if first and snapshot_bad == "rc":
                 rc, out = 1, ""            # command failed -> unavailable snapshot
             elif first and snapshot_bad == "malformed":
                 out = "this is not json"   # unparseable -> unavailable
             elif first and snapshot_bad == "shape":
                 out = json.dumps({"unexpected": True})  # unrecognized shape -> unavailable
+            elif first and snapshot_bad == "coll_dict":
+                out = json.dumps({"deployments": {}})   # recognized key, value not a list
+            elif first and snapshot_bad == "coll_entry":
+                out = json.dumps([{}])                   # a list, but an entry with no id
             else:
                 ids = list(pre_deploy_ids)
                 if not first and reveal_new:
@@ -472,7 +515,8 @@ def test_deploy_tracks_new_deployment_not_stale_active(monkeypatch, capsys):
     assert all(c[:3] != ["databricks", "apps", "update-permissions"] for c in _cmds(calls))
 
 
-@pytest.mark.parametrize("snapshot_bad", ["rc", "malformed", "shape"])
+@pytest.mark.parametrize("snapshot_bad",
+                         ["rc", "timeout", "malformed", "shape", "coll_dict", "coll_entry"])
 def test_deploy_unreliable_presnapshot_fails_closed_not_stale(monkeypatch, capsys, snapshot_bad):
     """If the pre-deploy snapshot is UNAVAILABLE (command failed / malformed / unknown shape) it
     must NOT be treated as empty: difference-based discovery is disabled, so a stale dep-old that
