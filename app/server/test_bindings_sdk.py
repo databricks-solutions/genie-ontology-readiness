@@ -1,21 +1,25 @@
 """Tests for the SDK-backed Unity Catalog binding resolution (issue #60, phase 1).
 
-These prove the transport migration preserves the app's identity model exactly:
+These prove the transport migration preserves the app's identity model and does
+not change its event-loop / latency behavior:
 
-* ``workspace_client`` selects the SAME identity ``get_auth_headers`` would — the
+* ``_build_client`` selects the SAME identity ``get_auth_headers`` would — the
   forwarded viewer token (OBO) when present, the app service principal otherwise,
   and the SP under the ``FORCE_SP`` deploy knob.
+* The SP path reproduces ``get_auth_headers``'s credential PRECEDENCE exactly
+  (injected ``DATABRICKS_TOKEN`` → ``w.config.token`` → OAuth/authenticate()), so
+  a token wins over OAuth just as it did on the old ``aiohttp`` path.
+* ``workspace_client`` builds off the event loop under a hard wall-clock
+  deadline — a slow/hanging discovery fails fast and never blocks a concurrent
+  coroutine, and reused worker threads / concurrent viewers never leak tokens.
 * ``accessible_catalogs`` / ``all_catalogs`` run as that ambient identity (no
-  ``force_sp``, no SP retry) and record it via ``record_rest_identity``.
-* Failures degrade gracefully: the catalogs read failing returns ``None`` (caller
-  falls back to SQL enumeration); a single catalog's bindings read failing is
-  swallowed (that catalog is omitted) without failing the whole resolution.
-* ``async_call`` bridges a sync SDK call onto the executor with the request's
-  contextvars copied, so OBO/phase state stays visible in the worker thread.
+  ``force_sp``, no SP retry), record it, and degrade gracefully on failure.
 """
 
+import asyncio
+import time
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from databricks.sdk.service.catalog import (
     CatalogInfo,
@@ -53,7 +57,17 @@ def _fake_client(catalogs=None, bindings_by_catalog=None, catalogs_error=None, b
     return wc
 
 
-class WorkspaceClientIdentityTest(unittest.TestCase):
+def _fake_cached(token=None, host="https://cached"):
+    """A stand-in cached SP client with an explicit ``config.token``/``config.host``
+    (a bare MagicMock's ``.config.token`` would be a truthy Mock and mis-trigger
+    the PAT branch)."""
+    cached = MagicMock()
+    cached.config.token = token
+    cached.config.host = host
+    return cached
+
+
+class BuildClientIdentityTest(unittest.TestCase):
     def tearDown(self):
         set_user_token(None)
 
@@ -63,7 +77,7 @@ class WorkspaceClientIdentityTest(unittest.TestCase):
              patch.object(sdk_client, "Config") as cfg, \
              patch.object(sdk_client, "WorkspaceClient") as wsc, \
              patch.object(sdk_client, "_get_workspace_client") as sp:
-            out = sdk_client.workspace_client()
+            out = sdk_client._build_client()
         sp.assert_not_called()  # OBO, not the SP client
         _, kwargs = cfg.call_args
         self.assertEqual(kwargs["token"], "viewer-token")
@@ -73,17 +87,19 @@ class WorkspaceClientIdentityTest(unittest.TestCase):
 
     def test_force_sp_uses_sp_client_even_with_token(self):
         set_user_token("viewer-token")
-        with patch.object(sdk_client, "Config") as cfg, \
-             patch.object(sdk_client, "_get_workspace_client") as sp:
-            out = sdk_client.workspace_client(force_sp=True)
-        cfg.assert_not_called()  # no per-request OBO client built
+        with patch.dict("os.environ", {}, clear=True), \
+             patch.object(sdk_client, "Config") as cfg, \
+             patch.object(sdk_client, "_get_workspace_client", return_value=_fake_cached(token=None)) as sp:
+            out = sdk_client._build_client(force_sp=True)
+        cfg.assert_not_called()  # no per-request client built; OAuth via cached
         self.assertIs(out, sp.return_value)
 
     def test_no_token_uses_sp_client(self):
         set_user_token(None)
-        with patch.object(sdk_client, "Config") as cfg, \
-             patch.object(sdk_client, "_get_workspace_client") as sp:
-            out = sdk_client.workspace_client()
+        with patch.dict("os.environ", {}, clear=True), \
+             patch.object(sdk_client, "Config") as cfg, \
+             patch.object(sdk_client, "_get_workspace_client", return_value=_fake_cached(token=None)) as sp:
+            out = sdk_client._build_client()
         cfg.assert_not_called()
         self.assertIs(out, sp.return_value)
 
@@ -92,9 +108,10 @@ class WorkspaceClientIdentityTest(unittest.TestCase):
         # token resolves to the SP — SP-only mode honored exactly as for REST.
         set_user_token("viewer-token")
         with patch.object(config, "FORCE_SP", True), \
+             patch.dict("os.environ", {}, clear=True), \
              patch.object(sdk_client, "Config") as cfg, \
-             patch.object(sdk_client, "_get_workspace_client") as sp:
-            out = sdk_client.workspace_client()
+             patch.object(sdk_client, "_get_workspace_client", return_value=_fake_cached(token=None)) as sp:
+            out = sdk_client._build_client()
         cfg.assert_not_called()
         self.assertIs(out, sp.return_value)
 
@@ -102,7 +119,49 @@ class WorkspaceClientIdentityTest(unittest.TestCase):
         set_user_token("viewer-token")
         with patch.object(sdk_client, "get_workspace_host", return_value=""):
             with self.assertRaises(RuntimeError):
-                sdk_client.workspace_client()
+                sdk_client._build_client()
+
+
+class SpCredentialPrecedenceTest(unittest.TestCase):
+    """BLOCKING #2 regression: the SP path must reproduce get_auth_headers()'s
+    credential precedence — a token wins over OAuth, never the reverse."""
+
+    def test_env_token_wins_and_short_circuits(self):
+        with patch.dict("os.environ", {"DATABRICKS_TOKEN": "env-tok"}, clear=True), \
+             patch.object(sdk_client, "get_workspace_host", return_value="https://h"), \
+             patch.object(sdk_client, "Config") as cfg, \
+             patch.object(sdk_client, "WorkspaceClient") as wsc, \
+             patch.object(sdk_client, "_get_workspace_client") as cached:
+            out = sdk_client._sp_client()
+        cached.assert_not_called()  # injected token short-circuits before the SDK client
+        self.assertEqual(cfg.call_args.kwargs["token"], "env-tok")
+        self.assertEqual(cfg.call_args.kwargs["auth_type"], "pat")
+        self.assertIs(out, wsc.return_value)
+
+    def test_config_token_wins_over_oauth(self):
+        # OAuth creds present (cached client) AND a token present → must use the
+        # token, matching the old aiohttp path (which sent w.config.token before
+        # ever calling authenticate()), NOT the cached OAuth client.
+        cached = _fake_cached(token="cfg-tok", host="https://h")
+        with patch.dict("os.environ", {}, clear=True), \
+             patch.object(sdk_client, "get_workspace_host", return_value="https://h"), \
+             patch.object(sdk_client, "Config") as cfg, \
+             patch.object(sdk_client, "WorkspaceClient") as wsc, \
+             patch.object(sdk_client, "_get_workspace_client", return_value=cached):
+            out = sdk_client._sp_client()
+        self.assertEqual(cfg.call_args.kwargs["token"], "cfg-tok")
+        self.assertEqual(cfg.call_args.kwargs["auth_type"], "pat")
+        self.assertIs(out, wsc.return_value)   # a fresh PAT client...
+        self.assertIsNot(out, cached)          # ...not the cached OAuth client
+
+    def test_oauth_only_uses_cached_client(self):
+        cached = _fake_cached(token=None)
+        with patch.dict("os.environ", {}, clear=True), \
+             patch.object(sdk_client, "Config") as cfg, \
+             patch.object(sdk_client, "_get_workspace_client", return_value=cached):
+            out = sdk_client._sp_client()
+        cfg.assert_not_called()  # no token anywhere → OAuth/authenticate() via cached
+        self.assertIs(out, cached)
 
 
 class AsyncCallTest(unittest.IsolatedAsyncioTestCase):
@@ -119,6 +178,66 @@ class AsyncCallTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_returns_callable_result(self):
         self.assertEqual(await sdk_client.async_call(lambda a, b: a + b, 2, 3), 5)
+
+
+class WorkspaceClientAsyncTest(unittest.IsolatedAsyncioTestCase):
+    """BLOCKING #1: construction is offloaded off the loop under a hard deadline."""
+
+    def tearDown(self):
+        set_user_token(None)
+
+    async def test_slow_discovery_fails_fast_without_blocking_loop(self):
+        beats = 0
+
+        async def heartbeat():
+            nonlocal beats
+            for _ in range(40):
+                await asyncio.sleep(0.01)
+                beats += 1
+
+        def slow_build(force_sp=False):
+            time.sleep(1.0)  # simulate a slow/hanging Config discovery probe
+            return "sentinel"
+
+        loop = asyncio.get_running_loop()
+        hb = asyncio.create_task(heartbeat())
+        with patch.object(sdk_client, "_build_client", slow_build), \
+             patch.object(sdk_client, "CLIENT_BUILD_DEADLINE_SECONDS", 0.2):
+            start = loop.time()
+            with self.assertRaises(RuntimeError):
+                await sdk_client.workspace_client()
+            elapsed = loop.time() - start
+        await hb
+        # Caller freed at ~the deadline (not after the 1s build).
+        self.assertLess(elapsed, 0.9)
+        # The event loop kept running the heartbeat while the build was in flight
+        # in a worker thread — it was never blocked.
+        self.assertGreaterEqual(beats, 5)
+
+    async def test_concurrent_viewers_are_isolated(self):
+        def record_build(force_sp=False):
+            return config.get_user_token()
+
+        async def one(tok):
+            set_user_token(tok)
+            return await sdk_client.workspace_client()
+
+        with patch.object(sdk_client, "_build_client", record_build):
+            a, b = await asyncio.gather(one("tok-A"), one("tok-B"))
+        self.assertEqual((a, b), ("tok-A", "tok-B"))
+
+    async def test_reused_worker_does_not_leak_token_into_sp_build(self):
+        def record_build(force_sp=False):
+            tok = config.get_user_token()
+            return tok if tok else "SP"
+
+        with patch.object(sdk_client, "_build_client", record_build):
+            set_user_token("viewer-A")
+            obo = await sdk_client.workspace_client()
+            set_user_token(None)
+            sp = await sdk_client.workspace_client()
+        self.assertEqual(obo, "viewer-A")
+        self.assertEqual(sp, "SP")  # the reused worker did not retain viewer-A
 
 
 class AccessibleCatalogsSDKTest(unittest.IsolatedAsyncioTestCase):
@@ -141,14 +260,14 @@ class AccessibleCatalogsSDKTest(unittest.IsolatedAsyncioTestCase):
                 workspace_id=999, binding_type=WorkspaceBindingBindingType.BINDING_TYPE_READ_ONLY)],
         }
         fake = _fake_client(catalogs=cats, bindings_by_catalog=binds)
-        with patch.object(bindings, "workspace_client", return_value=fake) as wc:
+        with patch.object(bindings, "workspace_client", AsyncMock(return_value=fake)) as wc:
             out = await bindings.accessible_catalogs({"111"})
         names = {c["name"]: c["access"] for c in out}
         self.assertEqual(names, {"open_cat": "OPEN", "iso_bound": "READ_WRITE"})
         self.assertNotIn("system", names)   # internal excluded
         self.assertNotIn("iso_other", names)  # bound to a different workspace
-        # Ambient identity: no force_sp override anywhere.
-        for call in wc.call_args_list:
+        # Ambient identity: no force_sp override.
+        for call in wc.await_args_list:
             self.assertNotIn("force_sp", call.kwargs)
             self.assertEqual(call.args, ())
         self.assertEqual(resolved_identity()["via"], "obo")
@@ -157,18 +276,18 @@ class AccessibleCatalogsSDKTest(unittest.IsolatedAsyncioTestCase):
         start_identity_capture()
         set_user_token(None)
         fake = _fake_client(catalogs=[CatalogInfo(name="c1", isolation_mode=IsolationMode.ISOLATION_MODE_OPEN)])
-        with patch.object(bindings, "workspace_client", return_value=fake):
+        with patch.object(bindings, "workspace_client", AsyncMock(return_value=fake)):
             out = await bindings.accessible_catalogs({"111"})
         self.assertEqual([c["name"] for c in out], ["c1"])
         self.assertEqual(resolved_identity()["ran_as"], "service_principal")
 
     async def test_catalogs_list_failure_returns_none(self):
         fake = _fake_client(catalogs_error=RuntimeError("PERMISSION_DENIED"))
-        with patch.object(bindings, "workspace_client", return_value=fake):
+        with patch.object(bindings, "workspace_client", AsyncMock(return_value=fake)):
             self.assertIsNone(await bindings.accessible_catalogs({"111"}))
 
     async def test_no_client_returns_none(self):
-        with patch.object(bindings, "workspace_client", side_effect=RuntimeError("no host")):
+        with patch.object(bindings, "workspace_client", AsyncMock(side_effect=RuntimeError("no host"))):
             self.assertIsNone(await bindings.accessible_catalogs({"111"}))
 
     async def test_per_catalog_binding_failure_is_swallowed(self):
@@ -181,14 +300,14 @@ class AccessibleCatalogsSDKTest(unittest.IsolatedAsyncioTestCase):
         binds = {"iso_good": [WorkspaceBinding(
             workspace_id=111, binding_type=WorkspaceBindingBindingType.BINDING_TYPE_READ_WRITE)]}
         fake = _fake_client(catalogs=cats, bindings_by_catalog=binds, bindings_errors={"iso_bad"})
-        with patch.object(bindings, "workspace_client", return_value=fake):
+        with patch.object(bindings, "workspace_client", AsyncMock(return_value=fake)):
             out = await bindings.accessible_catalogs({"111"})
         names = {c["name"] for c in out}
         self.assertEqual(names, {"iso_good"})
 
     async def test_empty_catalogs_returns_empty_list(self):
         fake = _fake_client(catalogs=[])
-        with patch.object(bindings, "workspace_client", return_value=fake):
+        with patch.object(bindings, "workspace_client", AsyncMock(return_value=fake)):
             self.assertEqual(await bindings.accessible_catalogs({"111"}), [])
 
 
@@ -206,7 +325,7 @@ class AllCatalogsSDKTest(unittest.IsolatedAsyncioTestCase):
             CatalogInfo(name="c", isolation_mode=None),  # defaults to OPEN
         ]
         fake = _fake_client(catalogs=cats)
-        with patch.object(bindings, "workspace_client", return_value=fake):
+        with patch.object(bindings, "workspace_client", AsyncMock(return_value=fake)):
             out = await bindings.all_catalogs()
         self.assertEqual(
             out,
@@ -220,7 +339,7 @@ class AllCatalogsSDKTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_failure_returns_none(self):
         fake = _fake_client(catalogs_error=RuntimeError("boom"))
-        with patch.object(bindings, "workspace_client", return_value=fake):
+        with patch.object(bindings, "workspace_client", AsyncMock(return_value=fake)):
             self.assertIsNone(await bindings.all_catalogs())
 
 

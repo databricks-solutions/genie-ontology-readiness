@@ -108,11 +108,13 @@ async def _list_catalogs_meta(wc) -> Optional[list[dict]]:
     ]
 
 
-def _client_or_none():
+async def _client_or_none():
     """Build the request's effective-identity client, or ``None`` when one can't
-    be made (e.g. no workspace host) — caller then falls back to enumeration."""
+    be made (no workspace host, or construction/discovery exceeds the hard
+    deadline) — caller then falls back to enumeration. Construction is offloaded
+    off the event loop inside ``workspace_client``."""
     try:
-        return workspace_client()
+        return await workspace_client()
     except Exception as e:
         logger.info("no workspace client for binding resolution (%s); caller falls back", type(e).__name__)
         return None
@@ -121,7 +123,7 @@ def _client_or_none():
 async def accessible_catalogs(workspace_ids: set[str]) -> Optional[list[dict]]:
     """Catalogs accessible from ``workspace_ids`` per UC bindings, or None if the
     catalog/binding APIs can't be read (caller falls back to enumeration)."""
-    wc = _client_or_none()
+    wc = await _client_or_none()
     if wc is None:
         return None
     catalogs_meta = await _list_catalogs_meta(wc)
@@ -160,7 +162,7 @@ async def accessible_catalogs(workspace_ids: set[str]) -> Optional[list[dict]]:
 async def all_catalogs() -> Optional[list[dict]]:
     """All non-internal catalogs on the metastore (name + isolation), access 'ALL'.
     Used when the workspace filter isn't a specific include selection. None on failure."""
-    wc = _client_or_none()
+    wc = await _client_or_none()
     if wc is None:
         return None
     catalogs_meta = await _list_catalogs_meta(wc)
