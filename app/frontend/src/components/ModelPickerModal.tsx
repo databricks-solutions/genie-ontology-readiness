@@ -2,7 +2,7 @@ import { useEffect, useMemo } from 'react';
 import { X, Check, Cpu } from 'lucide-react';
 import type { AIModel } from '../types';
 
-// Grouped model picker overlay: Proprietary vs Open source, then by family within
+// Grouped model picker overlay: Proprietary, Open source, or unknown licensing; by family within
 // each. Replaces a long flat dropdown when a workspace exposes many serving
 // endpoints. Selecting a model sets it and closes.
 export default function ModelPickerModal({
@@ -24,9 +24,9 @@ export default function ModelPickerModal({
     return () => document.removeEventListener('keydown', onKey);
   }, [onClose]);
 
-  // Two sections (proprietary first), each a list of [family, models] groups.
+  // Keep unverified licensing separate from both known licensing groups.
   const sections = useMemo(() => {
-    const build = (open: boolean) => {
+    const build = (open: boolean | null) => {
       const byFamily = new Map<string, AIModel[]>();
       for (const m of models) {
         if (m.open_source !== open) continue;
@@ -39,6 +39,7 @@ export default function ModelPickerModal({
     return [
       { title: 'Proprietary', groups: build(false) },
       { title: 'Open source', groups: build(true) },
+      { title: 'Custom / unknown licensing', groups: build(null) },
     ].filter((s) => s.groups.length > 0);
   }, [models]);
 

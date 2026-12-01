@@ -5,7 +5,8 @@ export interface AIModel {
   label: string;
   provider: string;
   family: string;
-  open_source: boolean;
+  /** null means licensing is unverified for this endpoint ID. */
+  open_source: boolean | null;
 }
 
 export interface ConfigPillar {

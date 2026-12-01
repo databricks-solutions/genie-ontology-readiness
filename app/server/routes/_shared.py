@@ -9,6 +9,7 @@ from typing import Optional
 
 from fastapi import Header
 
+from server.model_metadata import AI_MODELS
 from server.security import resolve_principal, safe_error
 from server.user_agent import with_ua
 
@@ -65,23 +66,6 @@ def _cache_clear():
 # ---------------------------------------------------------------------------
 DEFAULT_LLM_MODEL = "databricks-claude-sonnet-4-6"
 _ai_model: ContextVar[str] = ContextVar("ai_model", default=DEFAULT_LLM_MODEL)
-
-# AI_MODELS: label/provider lookup for known models. Used to provide pretty labels
-# and provider info for models found via the workspace serving endpoints API.
-# This is NOT the source of truth for availability — the actual available models
-# come from list_available_models() which queries the workspace API.
-AI_MODELS = {
-    "databricks-claude-sonnet-5": {"label": "Claude Sonnet 5", "provider": "Anthropic"},
-    "databricks-claude-opus-5": {"label": "Claude Opus 5", "provider": "Anthropic"},
-    "databricks-claude-sonnet-4-6": {"label": "Claude Sonnet 4.6", "provider": "Anthropic"},
-    "databricks-claude-opus-4-6": {"label": "Claude Opus 4.6", "provider": "Anthropic"},
-    "databricks-gpt-5-6": {"label": "GPT-5.6", "provider": "OpenAI"},
-    "databricks-gpt-5-4": {"label": "GPT-5.4", "provider": "OpenAI"},
-    "databricks-gpt-5-4-mini": {"label": "GPT-5.4 Mini", "provider": "OpenAI"},
-    "databricks-gemini-2-5-pro": {"label": "Gemini 2.5 Pro", "provider": "Google"},
-    "databricks-gemini-2-5-flash": {"label": "Gemini 2.5 Flash", "provider": "Google"},
-}
-
 
 # ---------------------------------------------------------------------------
 # Foundation Model API streaming (customer's own model serving / AI Gateway)
@@ -263,29 +247,12 @@ async def stream_llm_response(
 
 
 def _derive_label_and_provider(model_id: str) -> tuple[str, str]:
-    """Derive a reasonable label and provider from a model endpoint name.
-
-    If the model_id is in AI_MODELS, use the curated values.
-    Otherwise, infer from the model name:
-      - Label: strip leading 'databricks-', replace '-' with spaces, title-case
-      - Provider: infer from model name (claude→Anthropic, gpt→OpenAI, etc.)
-    """
+    """Use curated metadata, or a readable label with unknown provider."""
     if model_id in AI_MODELS:
         info = AI_MODELS[model_id]
         return info["label"], info["provider"]
 
-    # Infer provider from model name substring
-    provider = "Databricks"
-    if "claude" in model_id:
-        provider = "Anthropic"
-    elif "gpt" in model_id:
-        provider = "OpenAI"
-    elif "gemini" in model_id or "gemma" in model_id:
-        provider = "Google"
-    elif "llama" in model_id:
-        provider = "Meta"
-    elif "qwen" in model_id:
-        provider = "Alibaba"
+    provider = "Custom / unknown"
 
     # Derive label: strip leading 'databricks-', replace '-' with spaces, title-case
     label = model_id
@@ -296,42 +263,12 @@ def _derive_label_and_provider(model_id: str) -> tuple[str, str]:
     return label, provider
 
 
-# Model-family classification for the grouped picker: (family, open_source),
-# matched by keyword on the (lowercased) endpoint id. Proprietary vs open-source
-# is a property of the family, not the provider (Google ships both Gemini
-# [proprietary] and Gemma [open], and OpenAI ships both GPT [proprietary] and
-# gpt-oss [open]). Order matters — the more specific open-weight tokens must
-# come before their proprietary parent: gpt-oss before gpt, gemma before gemini.
-_FAMILY_RULES = (
-    ("claude", ("Claude", False)),
-    ("gpt-oss", ("GPT", True)),   # OpenAI open-weight — must precede the "gpt" rule
-    ("gpt", ("GPT", False)),
-    ("gemma", ("Gemma", True)),
-    ("gemini", ("Gemini", False)),
-    ("llama", ("Llama", True)),
-    ("qwen", ("Qwen", True)),
-    ("mixtral", ("Mistral", True)),
-    ("mistral", ("Mistral", True)),
-    ("deepseek", ("DeepSeek", True)),
-    ("phi", ("Phi", True)),
-    ("dbrx", ("DBRX", True)),
-)
-
-
-def _classify_family(model_id: str, provider: str) -> tuple[str, bool]:
-    """Return (family, open_source) for a model endpoint id. Unknown families
-    fall back to the provider name and are treated as proprietary (conservative)."""
-    m = (model_id or "").lower()
-    for token, (family, open_source) in _FAMILY_RULES:
-        if token in m:
-            return family, open_source
-    return (provider or "Other"), False
-
-
 def _model_record(model_id: str) -> dict:
-    """One model's full record for the picker: {id, label, provider, family, open_source}."""
+    """Picker metadata; open_source=None means unknown licensing, never proprietary."""
     label, provider = _derive_label_and_provider(model_id)
-    family, open_source = _classify_family(model_id, provider)
+    metadata = AI_MODELS.get(model_id, {})
+    family = metadata.get("family", "Custom / unknown")
+    open_source = metadata.get("open_source")
     return {"id": model_id, "label": label, "provider": provider,
             "family": family, "open_source": open_source}
 
