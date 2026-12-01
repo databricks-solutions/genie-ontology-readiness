@@ -32,6 +32,7 @@ import datetime
 import functools
 import json
 import logging
+import re
 import aiohttp
 
 from server.signal_spec import (
@@ -1461,11 +1462,80 @@ async def _genie_audit_counts() -> dict:
         return {"total": None, "active_30d": None}
 
 
+# A Genie space id is a hex token (e.g. `01f194e2db14...`). Only ids of this shape
+# are looked up over REST: it keeps the raw id out of the URL path unless it's
+# well-formed, and skips the `new` placeholder. Cap the per-run lookups so an account
+# with many spaces un-named-in-window can't turn the drill-down into a REST burst.
+_GENIE_SPACE_ID_RE = re.compile(r"^[0-9a-fA-F]{8,}$")
+_GENIE_NAME_REST_MAX = 30
+
+
+async def _genie_space_title(host: str, headers: dict, sid: str) -> str | None:
+    """Best-effort: resolve one Genie Space's display title via the Genie REST API.
+
+    ``GET /api/2.0/genie/spaces/{id}`` returns ``title`` and needs only CAN_RUN —
+    unlike the serialized-space curation read (``_inspect_space``), which Databricks
+    gates behind CAN_EDIT. Returns the title, or None on any non-200 / parse failure
+    so the caller keeps the raw space id."""
+    try:
+        async with aiohttp.ClientSession(timeout=_PROBE_TIMEOUT, headers=with_ua()) as session:
+            async with session.get(f"{host}/api/2.0/genie/spaces/{sid}", headers=headers) as resp:
+                if resp.status != 200:
+                    return None
+                data = await resp.json()
+    except Exception:
+        return None
+    title = (data or {}).get("title") or (data or {}).get("name")
+    return title.strip() if isinstance(title, str) and title.strip() else None
+
+
+async def _resolve_genie_names_rest(space_ids: list[str]) -> dict[str, str]:
+    """Best-effort id→title map for spaces whose ``display_name`` wasn't in the audit
+    name window (#29: a space only *queried* in the window has no create/update event,
+    so no name resolves from the audit log).
+
+    The Genie REST API isn't covered by the OBO ``sql`` scope, so this runs SP-only
+    (``force_sp``) like the other Genie/Domains REST reads. It only resolves spaces
+    co-located in the app's own workspace — a space in another selected workspace
+    returns 404 here and keeps its id, so no cross-workspace name leaks in (the
+    issue's workspace-scope constraint, matching the activity scan). Bounded to
+    ``_GENIE_NAME_REST_MAX`` lookups, five concurrent, 15 s each; degrades to ``{}``
+    on any failure (no host/headers, REST unavailable, etc.)."""
+    ids = [s for s in dict.fromkeys(space_ids) if _GENIE_SPACE_ID_RE.match(s or "")][:_GENIE_NAME_REST_MAX]
+    if not ids:
+        return {}
+    try:
+        host = get_workspace_host()
+        headers = get_auth_headers(force_sp=True)  # Genie REST isn't covered by the OBO sql scope
+    except Exception:
+        host, headers = "", None
+    if not host or not headers:
+        return {}
+    semaphore = asyncio.Semaphore(5)
+
+    async def one(sid: str) -> tuple[str, str | None]:
+        try:
+            async with semaphore:
+                return sid, await asyncio.wait_for(_genie_space_title(host, headers, sid), timeout=15)
+        except Exception:
+            return sid, None
+
+    pairs = await asyncio.gather(*(one(s) for s in ids))
+    resolved = {sid: title for sid, title in pairs if title}
+    if resolved:
+        record_identity("sp_forced_call")  # REST reads bypass execute_sql's central capture
+    return resolved
+
+
 async def _genie_audit_rows() -> list[dict]:
     """Best-effort per-agent drill-down: the top Genie Agents (by audit events) in
     scope, each with its type (standalone vs dashboard-embedded), 30-day conversation
     questions / distinct users / active flag, and (when >1 workspace is selected)
-    which workspace they live in. Bounded so it can't blow the streaming timeout."""
+    which workspace they live in. Bounded so it can't blow the streaming timeout.
+
+    Names come from the audit log's create/update ``display_name`` first; spaces only
+    *queried* in the window (no name there) are then enriched best-effort via the
+    Genie REST API (#29), and anything still unresolved keeps its space id."""
     try:
         wsf, wparams = workspace_predicate()  # applied inside the inner audit scans (unqualified column)
         multi = is_multi_workspace()
@@ -1541,6 +1611,19 @@ async def _genie_audit_rows() -> list[dict]:
             if multi:
                 row["workspace"] = r.get("workspace") or r.get("workspace_id")
             out.append(row)
+        # #29: a space only queried in the window has no create/update event, so its
+        # name didn't resolve from the audit log (agent == space_id). Enrich those
+        # best-effort via the Genie REST API; unresolved ones keep their id. Guarded
+        # so a REST failure never drops the audit-derived rows.
+        try:
+            unresolved = [row["space_id"] for row in out
+                          if row.get("space_id") and row["agent"] == row["space_id"]]
+            names = await _resolve_genie_names_rest(unresolved) if unresolved else {}
+            for row in out:
+                if row["agent"] == row["space_id"] and names.get(row["space_id"]):
+                    row["agent"] = names[row["space_id"]]
+        except Exception as e:
+            logger.info(f"genie name REST enrichment failed: {str(e)[:80]}")
         return out
     except Exception as e:
         logger.info(f"genie per-agent drill-down failed: {str(e)[:80]}")

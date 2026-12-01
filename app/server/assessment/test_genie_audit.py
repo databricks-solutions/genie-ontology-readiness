@@ -116,5 +116,108 @@ class GenieAuditRowsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(execute.await_args.kwargs["parameters"], {"wsf_0": "7474644235756678"})
 
 
+def _drill_row(agent, space_id, **over):
+    row = {"agent": agent, "space_id": space_id, "events": "1",
+           "questions": "0", "users": "0", "active_30d": 0, "dashboard_embedded": 0}
+    row.update(over)
+    return row
+
+
+class GenieNameRestEnrichmentTest(unittest.IsolatedAsyncioTestCase):
+    """#29: resolve Genie Space names for spaces only *queried* in the audit window
+    (no create/update event, so no display_name), without widening the data scope."""
+
+    def tearDown(self):
+        set_workspace_filter(None)
+
+    async def test_name_in_window_resolves_without_rest(self):
+        # In-window create/update → name from the audit log; REST path is never used.
+        execute = AsyncMock(return_value=[_drill_row("Sales Assistant", "01f1aaaa")])
+        resolver = AsyncMock(return_value={})
+        with patch.object(probes, "execute_sql", execute), \
+             patch.object(probes, "_resolve_genie_names_rest", resolver):
+            rows = await probes._genie_audit_rows()
+        resolver.assert_not_awaited()
+        self.assertEqual(rows[0]["agent"], "Sales Assistant")
+        self.assertEqual(rows[0]["space_id"], "01f1aaaa")
+
+    async def test_name_outside_window_resolved_via_rest(self):
+        # Only queried in the window (agent == space_id) → REST resolves the title;
+        # the id column is kept alongside the resolved name.
+        execute = AsyncMock(return_value=[_drill_row("01f1bbbb", "01f1bbbb")])
+        resolver = AsyncMock(return_value={"01f1bbbb": "Finance Explorer"})
+        with patch.object(probes, "execute_sql", execute), \
+             patch.object(probes, "_resolve_genie_names_rest", resolver):
+            rows = await probes._genie_audit_rows()
+        resolver.assert_awaited_once_with(["01f1bbbb"])
+        self.assertEqual(rows[0]["agent"], "Finance Explorer")
+        self.assertEqual(rows[0]["space_id"], "01f1bbbb")
+
+    async def test_unresolved_name_degrades_to_space_id(self):
+        # REST can't resolve it (other workspace / no access / unavailable) → the row
+        # degrades cleanly to its id; in-window names are left untouched; only the
+        # unresolved id is sent to the REST path.
+        execute = AsyncMock(return_value=[
+            _drill_row("Resolved One", "01f1cccc", active_30d=1),
+            _drill_row("01f1dddd", "01f1dddd"),
+        ])
+        resolver = AsyncMock(return_value={})  # nothing resolved
+        with patch.object(probes, "execute_sql", execute), \
+             patch.object(probes, "_resolve_genie_names_rest", resolver):
+            rows = await probes._genie_audit_rows()
+        resolver.assert_awaited_once_with(["01f1dddd"])
+        self.assertEqual(rows[0]["agent"], "Resolved One")
+        self.assertEqual(rows[1]["agent"], rows[1]["space_id"])
+
+    async def test_rest_failure_keeps_audit_rows(self):
+        # A raising REST path must never drop the audit-derived rows.
+        execute = AsyncMock(return_value=[_drill_row("01f1eeee", "01f1eeee")])
+        resolver = AsyncMock(side_effect=RuntimeError("genie REST down"))
+        with patch.object(probes, "execute_sql", execute), \
+             patch.object(probes, "_resolve_genie_names_rest", resolver):
+            rows = await probes._genie_audit_rows()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["agent"], rows[0]["space_id"])
+
+
+class ResolveGenieNamesRestTest(unittest.IsolatedAsyncioTestCase):
+    async def test_resolves_titles_sp_only_and_skips_non_hex(self):
+        titles = {"01f1aaaa": "Sales", "01f1bbbb": None}
+        title = AsyncMock(side_effect=lambda host, headers, sid: titles.get(sid))
+        with patch.object(probes, "get_workspace_host", return_value="https://ws"), \
+             patch.object(probes, "get_auth_headers", return_value={"Authorization": "Bearer sp"}) as gah, \
+             patch.object(probes, "_genie_space_title", title):
+            out = await probes._resolve_genie_names_rest(["01f1aaaa", "01f1bbbb", "new", ""])
+        self.assertEqual(out, {"01f1aaaa": "Sales"})       # only the one with a title
+        gah.assert_called_once_with(force_sp=True)          # SP-only, never OBO
+        looked_up = {c.args[2] for c in title.await_args_list}
+        self.assertEqual(looked_up, {"01f1aaaa", "01f1bbbb"})  # 'new' / '' are not hex-shaped
+
+    async def test_caps_the_number_of_lookups(self):
+        ids = [f"01f1{i:04x}" for i in range(probes._GENIE_NAME_REST_MAX + 10)]
+        title = AsyncMock(return_value="x")
+        with patch.object(probes, "get_workspace_host", return_value="https://ws"), \
+             patch.object(probes, "get_auth_headers", return_value={"Authorization": "Bearer sp"}), \
+             patch.object(probes, "_genie_space_title", title):
+            await probes._resolve_genie_names_rest(ids)
+        self.assertEqual(title.await_count, probes._GENIE_NAME_REST_MAX)
+
+    async def test_degrades_when_no_host_or_headers(self):
+        title = AsyncMock(return_value="x")
+        with patch.object(probes, "get_workspace_host", return_value=""), \
+             patch.object(probes, "get_auth_headers", return_value=None), \
+             patch.object(probes, "_genie_space_title", title):
+            out = await probes._resolve_genie_names_rest(["01f1aaaa"])
+        self.assertEqual(out, {})
+        title.assert_not_awaited()
+
+    async def test_empty_input_makes_no_calls(self):
+        title = AsyncMock()
+        with patch.object(probes, "_genie_space_title", title):
+            out = await probes._resolve_genie_names_rest([])
+        self.assertEqual(out, {})
+        title.assert_not_awaited()
+
+
 if __name__ == "__main__":
     unittest.main()
