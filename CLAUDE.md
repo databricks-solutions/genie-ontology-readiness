@@ -116,7 +116,8 @@ deploy") — **no local Node/npm, no local `app/frontend/dist`, no Python deps, 
 Previews are per-slug isolated (the app NAME `gor-pr-<slug>`; there is no shared bundle/Terraform
 state to leak) and stateless (only a SQL warehouse resource; no Lakebase). You need permission to
 deploy Databricks Apps, CLI authentication, a SQL warehouse you can use in that same workspace, and
-the branch pushed to the repo (Databricks clones it to build):
+the branch pushed to the repo (Databricks clones it to build). Resolving the branch from `--pr`
+needs `gh` installed + authenticated; otherwise pass `--branch` (and `--git-url` for a fork):
 
 ```bash
 WAREHOUSE_ID=<your-warehouse-id> bash scripts/preview.sh deploy --profile <your-profile> --pr 159
@@ -128,11 +129,16 @@ Deploy points the app at the Git ref via `databricks apps create`/`deploy` (`git
 `git_source`), triggers the server-side build, grants the all-users group `CAN_USE`, and prints the
 URL. The **Git branch** defaults to the PR head for `--pr` (via `gh pr view`), else the current
 checked-out branch; override with `--branch`. The **slug** (app name) comes from `--pr`, `--slug`,
-or a sanitized current branch (`[a-z0-9-]`, start/end alphanumeric, ≤23 chars). The repo URL
-defaults to the `origin` remote (`--git-url` / `--git-provider` to override). This path does NOT
-use `post_deploy.py` or the DABs bundle — there is no preview bundle target, no `app/frontend/dist`
-artifact, and no local build. Destroy deletes the app and prompts for confirmation unless `--yes`
-(alias `--auto-approve`) is passed (required for unattended/agent teardown).
+or a sanitized current branch (`[a-z0-9-]`, start/end alphanumeric, ≤23 chars). The repo URL for
+`--pr` is the PR's head repository (fork PRs deploy from the fork), else the `origin` remote
+(`--git-url` / `--git-provider` override). If `gor-pr-<slug>` already exists, the deploy reads its
+config and reconciles: it redeploys the requested branch when repo/provider/warehouse match, and
+otherwise stops with an actionable error (no git source → legacy bundle preview, or a different
+repo/warehouse → destroy and redeploy) rather than proceeding with stale config or failing
+opaquely. This path does NOT use `post_deploy.py` or the DABs bundle — there is no preview bundle
+target, no `app/frontend/dist` artifact, and no local build. Destroy deletes the app and prompts
+for confirmation unless `--yes` (alias `--auto-approve`) is passed (required for unattended/agent
+teardown).
 
 `--profile` overrides `DATABRICKS_PROFILE`; if both are absent, normal CLI default auth applies,
 including `DATABRICKS_HOST` with credentials. No workspace or profile is built in. Optional env:

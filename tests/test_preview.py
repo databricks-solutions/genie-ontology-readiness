@@ -56,12 +56,26 @@ def test_normalize_git_url_empty_errors():
         preview.normalize_git_url("")
 
 
-def _mock(monkeypatch, env, *, exists=False, auth_ok=True, isatty=True,
-          confirm="y", fail=None, pr_head="pr-head-branch"):
-    """Install a fake subprocess.run + stdin and return the recorded (cmd, kwargs) calls."""
+def _compat_app(env):
+    """A live apps-get JSON whose Git source + warehouse MATCH what a default --pr deploy
+    requests, so reconciliation proceeds to redeploy."""
+    return {"url": "https://preview.example.test",
+            "git_repository": {"url": REPO_GIT_URL, "provider": "gitHub"},
+            "resources": [{"name": "sql-warehouse",
+                           "sql_warehouse": {"id": env.get("WAREHOUSE_ID", ""), "permission": "CAN_USE"}}]}
+
+
+def _mock(monkeypatch, env, *, existing=None, auth_ok=True, isatty=True, confirm="y",
+          fail=None, pr_head="pr-head-branch", pr_owner="databricks-solutions",
+          pr_repo="genie-ontology-readiness"):
+    """Install a fake subprocess.run + stdin and return the recorded (cmd, kwargs) calls.
+
+    existing: None -> the app does not exist (create path); True -> a default compatible
+    app (see _compat_app); a dict -> that exact `apps get` JSON."""
     monkeypatch.setattr(preview.os, "environ", dict(env))
     monkeypatch.setattr(preview.sys.stdin, "isatty", lambda: isatty)
     monkeypatch.setattr("builtins.input", lambda *a: confirm)
+    live = _compat_app(env) if existing is True else existing
     calls = []
     created = {"done": False}
 
@@ -77,11 +91,15 @@ def _mock(monkeypatch, env, *, exists=False, auth_ok=True, isatty=True,
         elif cmd[:4] == ["git", "remote", "get-url", "origin"]:
             out = "git@github.com:databricks-solutions/genie-ontology-readiness.git\n"
         elif cmd[:3] == ["gh", "pr", "view"]:
-            out = pr_head + "\n"
+            out = json.dumps({"headRefName": pr_head,
+                              "headRepositoryOwner": {"login": pr_owner},
+                              "headRepository": {"name": pr_repo}})
         elif cmd[:3] == ["databricks", "current-user", "me"]:
             rc, err = (0, "") if auth_ok else (1, "auth unavailable")
         elif cmd[:3] == ["databricks", "apps", "get"]:
-            if exists or created["done"]:
+            if live is not None:
+                rc, out = 0, json.dumps(live)
+            elif created["done"]:
                 rc, out = 0, json.dumps({"url": "https://preview.example.test"})
             else:
                 rc, out = 1, ""  # not created yet -> create path
@@ -109,7 +127,7 @@ def _json_body(calls):
 
 
 def test_deploy_creates_git_app_built_server_side(monkeypatch, capsys):
-    calls = _mock(monkeypatch, {"WAREHOUSE_ID": "wh-123"}, exists=False)
+    calls = _mock(monkeypatch, {"WAREHOUSE_ID": "wh-123"}, existing=None)
     preview.main(["deploy", "--pr", "159", "--profile", "contributor"])
     cmds = _cmds(calls)
     # No local build, no bundle, no post_deploy — the platform builds the frontend server-side.
@@ -118,8 +136,10 @@ def test_deploy_creates_git_app_built_server_side(monkeypatch, capsys):
     assert all(not (c[:2] == ["databricks", "bundle"]) for c in cmds)
     # Orchestration: auth -> existence check -> create -> deploy(from git) -> share -> url.
     assert cmds[0] == ["databricks", "current-user", "me", "--profile", "contributor", "--output", "json"]
-    assert ["databricks", "apps", "create", "gor-pr-159", "--no-compute", "--json",
+    # BLOCKING 1: no positional app name with --json (name is in the body). BLOCKING 2: --no-wait.
+    assert ["databricks", "apps", "create", "--no-compute", "--no-wait", "--json",
             json.dumps(_json_body(calls)), "--profile", "contributor"] in [list(c) for c in cmds]
+    assert all("gor-pr-159" not in c for c in cmds if c[:3] == ["databricks", "apps", "create"])
     deploy = next(c for c in cmds if c[:3] == ["databricks", "apps", "deploy"])
     assert deploy == ["databricks", "apps", "deploy", "gor-pr-159", "--git-branch", "pr-head-branch",
                       "--git-source-code-path", "app", "--profile", "contributor"]
@@ -136,16 +156,63 @@ def test_deploy_creates_git_app_built_server_side(monkeypatch, capsys):
 
 
 def test_deploy_existing_app_redeploys_without_create(monkeypatch):
-    calls = _mock(monkeypatch, {"WAREHOUSE_ID": "wh"}, exists=True)
+    calls = _mock(monkeypatch, {"WAREHOUSE_ID": "wh"}, existing=True)
     preview.main(["deploy", "--pr", "159"])
     cmds = _cmds(calls)
     assert all(c[:3] != ["databricks", "apps", "create"] for c in cmds)
     assert any(c[:3] == ["databricks", "apps", "deploy"] for c in cmds)
 
 
+def test_deploy_existing_without_git_source_stops(monkeypatch, capsys):
+    """A legacy bundle-created preview has no git_repository — stop, don't git-deploy opaquely."""
+    legacy = {"url": "https://preview.example.test",
+              "resources": [{"name": "sql-warehouse", "sql_warehouse": {"id": "wh"}}]}
+    calls = _mock(monkeypatch, {"WAREHOUSE_ID": "wh"}, existing=legacy)
+    with pytest.raises(SystemExit) as exc:
+        preview.main(["deploy", "--pr", "159"])
+    assert exc.value.code != 0
+    assert "NO Git source" in capsys.readouterr().err
+    assert all(c[:3] != ["databricks", "apps", "deploy"] and c[:3] != ["databricks", "apps", "create"]
+               for c in _cmds(calls))
+
+
+def test_deploy_existing_with_different_repo_stops(monkeypatch, capsys):
+    other = {"url": "https://preview.example.test",
+             "git_repository": {"url": "https://github.com/someone/other.git", "provider": "gitHub"},
+             "resources": [{"name": "sql-warehouse", "sql_warehouse": {"id": "wh"}}]}
+    calls = _mock(monkeypatch, {"WAREHOUSE_ID": "wh"}, existing=other)
+    with pytest.raises(SystemExit) as exc:
+        preview.main(["deploy", "--pr", "159"])
+    assert exc.value.code != 0
+    assert "different Git repo" in capsys.readouterr().err
+    assert all(c[:3] != ["databricks", "apps", "deploy"] for c in _cmds(calls))
+
+
+def test_deploy_existing_with_different_warehouse_stops(monkeypatch, capsys):
+    other = {"url": "https://preview.example.test",
+             "git_repository": {"url": REPO_GIT_URL, "provider": "gitHub"},
+             "resources": [{"name": "sql-warehouse", "sql_warehouse": {"id": "other-wh"}}]}
+    calls = _mock(monkeypatch, {"WAREHOUSE_ID": "wh"}, existing=other)
+    with pytest.raises(SystemExit) as exc:
+        preview.main(["deploy", "--pr", "159"])
+    assert exc.value.code != 0
+    assert "already uses SQL warehouse" in capsys.readouterr().err
+    assert all(c[:3] != ["databricks", "apps", "deploy"] for c in _cmds(calls))
+
+
+def test_deploy_fork_pr_uses_fork_repo(monkeypatch):
+    """A PR opened from a fork deploys the fork's branch from the fork's repo URL."""
+    calls = _mock(monkeypatch, {"WAREHOUSE_ID": "wh"}, existing=None,
+                  pr_owner="forkuser", pr_repo="genie-ontology-readiness", pr_head="feat/x")
+    preview.main(["deploy", "--pr", "7"])
+    body = _json_body(calls)
+    assert body["git_repository"]["url"] == "https://github.com/forkuser/genie-ontology-readiness.git"
+    assert body["git_source"]["branch"] == "feat/x"
+
+
 def test_deploy_branch_override_and_credential(monkeypatch):
     calls = _mock(monkeypatch, {"WAREHOUSE_ID": "wh", "GIT_CREDENTIAL_ID": "42",
-                                "GIT_URL": "ignored"}, exists=False)
+                                "GIT_URL": "ignored"}, existing=None)
     preview.main(["deploy", "--slug", "my-preview", "--branch", "topic/x",
                   "--git-url", "https://github.com/me/fork", "--git-provider", "gitLab"])
     body = _json_body(calls)
@@ -155,22 +222,24 @@ def test_deploy_branch_override_and_credential(monkeypatch):
     assert body["git_repository"]["caller_credential_id"] == 42
     deploy = next(c for c in _cmds(calls) if c[:3] == ["databricks", "apps", "deploy"])
     assert "topic/x" in deploy
+    # --branch skips gh entirely.
+    assert all(c[:3] != ["gh", "pr", "view"] for c in _cmds(calls))
 
 
 def test_deploy_defaults_branch_to_current_checkout_for_slug(monkeypatch):
-    calls = _mock(monkeypatch, {"WAREHOUSE_ID": "wh"}, exists=False)
+    calls = _mock(monkeypatch, {"WAREHOUSE_ID": "wh"}, existing=None)
     preview.main(["deploy", "--slug", "feat"])
     assert _json_body(calls)["git_source"]["branch"] == "feature/My_PR"
 
 
 def test_share_group_override_and_skip(monkeypatch):
-    calls = _mock(monkeypatch, {"WAREHOUSE_ID": "wh", "SHARE_GROUP": ""}, exists=True)
+    calls = _mock(monkeypatch, {"WAREHOUSE_ID": "wh", "SHARE_GROUP": ""}, existing=True)
     preview.main(["deploy", "--pr", "159"])
     assert all(c[:3] != ["databricks", "apps", "update-permissions"] for c in _cmds(calls))
 
 
 def test_destroy_deletes_app_with_yes(monkeypatch):
-    calls = _mock(monkeypatch, {}, exists=True)
+    calls = _mock(monkeypatch, {}, existing=True)
     preview.main(["destroy", "--pr", "159", "--yes", "--profile", "contributor"])
     cmds = _cmds(calls)
     assert cmds[-1] == ["databricks", "apps", "delete", "gor-pr-159", "--profile", "contributor"]
@@ -179,13 +248,13 @@ def test_destroy_deletes_app_with_yes(monkeypatch):
 
 
 def test_destroy_prompts_and_aborts_on_no(monkeypatch):
-    calls = _mock(monkeypatch, {}, exists=True, isatty=True, confirm="n")
+    calls = _mock(monkeypatch, {}, existing=True, isatty=True, confirm="n")
     preview.main(["destroy", "--pr", "159"])
     assert all(c[:3] != ["databricks", "apps", "delete"] for c in _cmds(calls))
 
 
 def test_destroy_refuses_without_yes_when_non_interactive(monkeypatch, capsys):
-    calls = _mock(monkeypatch, {}, exists=True, isatty=False)
+    calls = _mock(monkeypatch, {}, existing=True, isatty=False)
     with pytest.raises(SystemExit) as exc:
         preview.main(["destroy", "--pr", "159"])
     assert exc.value.code != 0
@@ -209,7 +278,7 @@ def test_missing_inputs_stop_before_mutations(monkeypatch, capsys, args, env, au
 
 
 def test_failed_create_does_not_report_success_url(monkeypatch, capsys):
-    calls = _mock(monkeypatch, {"WAREHOUSE_ID": "wh"}, exists=False,
+    calls = _mock(monkeypatch, {"WAREHOUSE_ID": "wh"}, existing=None,
                   fail=lambda cmd: cmd[:3] == ["databricks", "apps", "create"])
     with pytest.raises(SystemExit) as exc:
         preview.main(["deploy", "--pr", "159"])

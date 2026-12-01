@@ -97,26 +97,45 @@ def _origin_url(env):
     return r.stdout.strip() if r.returncode == 0 else ""
 
 
-def resolve_branch(args, env):
-    """The Git branch Databricks checks out and builds. It MUST be pushed to the repo.
+def resolve_ref_and_url(args, env):
+    """Return (git_branch, git_url) to deploy. The branch MUST be pushed to the repo.
 
-    Precedence: --branch; else the head branch of --pr (via `gh pr view`); else the current
-    checked-out branch (for --slug or a bare invocation)."""
+    Precedence for the branch: --branch; else the head branch of --pr (via `gh pr view`);
+    else the current checked-out branch (for --slug or a bare invocation).
+
+    The repo URL is `--git-url` when given, otherwise the `origin` remote — EXCEPT for --pr,
+    where (fork-aware) it resolves the PR's head repository too, so a PR opened from a fork
+    deploys the fork's branch from the fork's repo rather than the fork's branch name against
+    the upstream repo. An explicit --git-url always wins."""
+    explicit_url = (args.git_url or "").strip()
     if args.branch and args.branch.strip():
-        return args.branch.strip()
+        return args.branch.strip(), normalize_git_url(explicit_url or _origin_url(env))
     if args.pr:
-        r = _run(["gh", "pr", "view", str(int(args.pr)), "--json", "headRefName",
-                  "-q", ".headRefName"], env, capture=True)
-        head = r.stdout.strip()
-        if r.returncode == 0 and head:
-            return head
-        raise ValueError(f"Could not resolve the head branch of PR #{args.pr} via `gh pr view` "
-                         f"({r.stderr.strip()[:120]}). Pass --branch <git-branch> explicitly.")
+        r = _run(["gh", "pr", "view", str(int(args.pr)), "--json",
+                  "headRefName,headRepositoryOwner,headRepository"], env, capture=True)
+        if r.returncode != 0 or not r.stdout.strip():
+            raise ValueError(f"Could not resolve PR #{args.pr} via `gh pr view` "
+                             f"({r.stderr.strip()[:120]}). Install/authenticate `gh`, or pass "
+                             "--branch <git-branch> (and --git-url for a fork).")
+        try:
+            info = json.loads(r.stdout)
+            branch = info["headRefName"]
+        except (ValueError, KeyError) as exc:
+            raise ValueError(f"Unexpected `gh pr view` output for PR #{args.pr}: {exc}. "
+                             "Pass --branch <git-branch> explicitly.") from exc
+        if explicit_url:
+            url = explicit_url
+        else:
+            owner = (info.get("headRepositoryOwner") or {}).get("login")
+            repo = (info.get("headRepository") or {}).get("name")
+            # Fork-aware: build the head-repo URL; fall back to origin for the base-repo case.
+            url = f"https://github.com/{owner}/{repo}.git" if owner and repo else _origin_url(env)
+        return branch, normalize_git_url(url)
     r = _run(["git", "branch", "--show-current"], env, capture=True, check=True)
     branch = r.stdout.strip()
     if not branch:
         raise ValueError("Detached HEAD: pass --branch <git-branch> (or --pr / --slug on a branch).")
-    return branch
+    return branch, normalize_git_url(explicit_url or _origin_url(env))
 
 
 def _share(app_name, env, auth_args):
@@ -136,10 +155,25 @@ def _share(app_name, env, auth_args):
         print(f"  (warning) could not share with '{group}': {r.stderr.strip()[:140]}")
 
 
-def _app_exists(app_name, env, auth_args):
+def _get_app(app_name, env, auth_args):
+    """The app's `apps get` JSON dict, or None if it does not exist / can't be parsed."""
     r = _run(["databricks", "apps", "get", app_name, *auth_args, "--output", "json"],
              env, capture=True)
-    return r.returncode == 0
+    if r.returncode != 0:
+        return None
+    try:
+        parsed = json.loads(r.stdout)
+    except ValueError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _warehouse_id(app):
+    """The id of the app's attached sql-warehouse resource, or "" if none."""
+    for res in (app.get("resources") or []):
+        if res.get("name") == "sql-warehouse":
+            return ((res.get("sql_warehouse") or {}).get("id") or "")
+    return ""
 
 
 def main(argv=None):
@@ -212,8 +246,7 @@ def main(argv=None):
             return
 
         # Deploy: configure the app to build server-side from the Git ref, then deploy from Git.
-        git_url = normalize_git_url(args.git_url or _origin_url(env))
-        git_branch = resolve_branch(args, env)
+        git_branch, git_url = resolve_ref_and_url(args, env)
         body = {
             "name": app_name,
             "description": f"Genie Ontology Readiness — contributor preview ({slug})",
@@ -230,18 +263,47 @@ def main(argv=None):
                 raise ValueError("GIT_CREDENTIAL_ID must be a numeric Databricks Git-credential id.")
             body["git_repository"]["caller_credential_id"] = int(cred)
 
-        if _app_exists(app_name, env, auth_args):
-            print(f"{app_name} exists; redeploying Git ref {git_branch} (server-side build)")
+        existing = _get_app(app_name, env, auth_args)
+        if existing is not None:
+            # Validate the live config before redeploying, so we never (a) run a Git deploy against
+            # an app that has no Git source (e.g. a legacy bundle-created preview) and fail opaquely,
+            # or (b) silently keep stale repo/warehouse config. A changed BRANCH is fine — the deploy
+            # below checks out the requested ref — so only repo/provider/warehouse mismatches stop.
+            repo_url = (existing.get("git_repository") or {}).get("url", "").strip()
+            if not repo_url:
+                raise ValueError(
+                    f"{app_name} already exists but has NO Git source (e.g. a legacy bundle-created "
+                    f"preview, or a workspace-source app). Delete it and redeploy: "
+                    f"`scripts/preview.sh destroy --slug {slug} --yes`.")
+            if normalize_git_url(repo_url) != git_url:
+                raise ValueError(
+                    f"{app_name} already deploys from a different Git repo ({repo_url}), not {git_url}. "
+                    f"Destroy it and redeploy (`scripts/preview.sh destroy --slug {slug} --yes`), or "
+                    f"pass --git-url to match the existing repo.")
+            prov = (existing.get("git_repository") or {}).get("provider", "").lower()
+            if prov and prov != args.git_provider.lower():
+                raise ValueError(
+                    f"{app_name} already uses Git provider '{existing['git_repository']['provider']}', "
+                    f"not '{args.git_provider}'. Destroy it and redeploy, or pass --git-provider to match.")
+            have_wh = _warehouse_id(existing)
+            if have_wh and have_wh != warehouse:
+                raise ValueError(
+                    f"{app_name} already uses SQL warehouse '{have_wh}', not '{warehouse}'. Destroy it "
+                    f"and redeploy, or set WAREHOUSE_ID={have_wh} to reuse the existing warehouse.")
+            print(f"{app_name} exists with a matching Git source; redeploying branch {git_branch} "
+                  "(server-side build)")
         else:
-            # --no-compute: create the app config + service principal WITHOUT starting it, so the
-            # single authoritative git build+start is the explicit `apps deploy` below (no ambiguity
-            # about whether create also deploys, and no second-deploy lock contention).
+            # No positional app-name with --json (the CLI rejects it — `name` is in the body).
+            # --no-compute creates the app config + service principal WITHOUT starting compute;
+            # --no-wait so create does not block waiting for an ACTIVE compute state (the app is
+            # deliberately left stopped). The single authoritative Git build+start is the explicit
+            # `apps deploy` below (no ambiguity about whether create deploys, no lock contention).
             print(f"Creating {app_name} from {git_url}@{git_branch} (source path '{APP_SOURCE_PATH}'); "
                   "the Databricks Apps platform builds the frontend server-side")
-            _run(["databricks", "apps", "create", app_name, "--no-compute", "--json", json.dumps(body),
+            _run(["databricks", "apps", "create", "--no-compute", "--no-wait", "--json", json.dumps(body),
                   *auth_args], env, check=True)
-        # Deploy from the Git ref — this is where Databricks checks out the branch and runs the
-        # package.json build server-side. Passing APP_NAME forces an API deploy (no local project build).
+        # Deploy from the Git ref — this checks out the branch and runs the package.json build
+        # server-side, then starts the (stopped) app. Passing APP_NAME forces an API deploy.
         _run(["databricks", "apps", "deploy", app_name, "--git-branch", git_branch,
               "--git-source-code-path", APP_SOURCE_PATH, *auth_args], env, check=True)
 

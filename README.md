@@ -243,7 +243,8 @@ you need **no local Node/npm, no local `app/frontend/dist`, and no Python depend
 are per-slug isolated (the app name `gor-pr-<slug>` cannot affect dev/stg/prod) and stateless (only
 a SQL warehouse resource; no Lakebase). You need permission to deploy Databricks Apps, CLI
 authentication, a SQL warehouse you can use in that same workspace, and the branch pushed to the
-repo (Databricks clones it to build):
+repo (Databricks clones it to build). Resolving the branch from `--pr` needs the GitHub CLI (`gh`)
+installed and authenticated; otherwise pass `--branch <git-branch>` (and `--git-url` for a fork):
 
 ```bash
 WAREHOUSE_ID=<your-warehouse-id> bash scripts/preview.sh deploy --profile <your-profile> --pr 159
@@ -256,9 +257,13 @@ group `CAN_USE` (shareable org-wide), and prints the app URL. The **Git branch**
 PR head for `--pr` (resolved via `gh`), otherwise the current checked-out branch; override it with
 `--branch <git-branch>`. The **slug** (app name) comes from `--pr` (preferred), `--slug`, or a
 sanitized current branch; it must be `[a-z0-9-]`, start/end with a letter or digit, and fit 23
-characters. The repo URL defaults to your `origin` remote (`--git-url` / `--git-provider` to
-override). Destroy needs no warehouse and prompts for confirmation unless `--yes`
-(alias `--auto-approve`) is passed (required for unattended/agent teardown).
+characters. The repo URL for `--pr` is the PR's **head repository** (so a PR from a fork deploys
+from the fork); otherwise it defaults to your `origin` remote. `--git-url` / `--git-provider`
+override. If `gor-pr-<slug>` already exists, the deploy reconciles it: it redeploys the requested
+branch when the repo/provider/warehouse match, and otherwise stops with an actionable message
+(e.g. a legacy bundle-created preview with no Git source — destroy and redeploy). Destroy needs no
+warehouse and prompts for confirmation unless `--yes` (alias `--auto-approve`) is passed (required
+for unattended/agent teardown).
 
 `--profile` overrides `DATABRICKS_PROFILE`; if both are absent, normal CLI default auth applies,
 including `DATABRICKS_HOST` with credentials. No workspace or profile is built in. Optional env:
