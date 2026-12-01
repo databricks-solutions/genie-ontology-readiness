@@ -194,18 +194,37 @@ def _deployment_state(app):
     return (((app.get("active_deployment") or {}).get("status") or {}).get("state") or "").upper()
 
 
-def _ensure_running(app_name, env, auth_args):
-    """Start the app if its compute is not ACTIVE, then wait (bounded) until it is.
+def _benign_start_error(stderr):
+    """True when `apps start` failed only because the app is NOT in a startable state (already
+    STARTING/UPDATING/RUNNING) — a benign race we recover from by polling, not a real failure.
+    A fresh `apps create --no-compute --no-wait` brings compute up in STARTING on its own, so a
+    start issued then is rejected ("... as its compute is in STARTING state. App compute needs
+    to be STOPPED to start.") and must be tolerated."""
+    s = (stderr or "").lower()
+    return ("needs to be stopped to start" in s
+            or "as its compute is in" in s
+            or "already running" in s
+            or "already started" in s
+            or "already starting" in s)
 
-    `apps deploy` is rejected while the app is not RUNNING ("Cannot deploy app ... as it is not
-    in RUNNING state"), so a freshly created (STOPPED) app — and any stopped existing preview —
-    must be started and reach compute ACTIVE first. Idempotent: an already-ACTIVE app is not
-    restarted, so the reconcile path re-runs cleanly. Bounded by COMPUTE_READY_TIMEOUT so a stuck
-    start fails with a clear error instead of hanging."""
-    if _compute_state(_get_app(app_name, env, auth_args) or {}) != "ACTIVE":
-        print(f"  starting {app_name} (compute must be ACTIVE before deploy)")
-        _run(["databricks", "apps", "start", app_name, *auth_args], env, check=True)
+
+def _ensure_running(app_name, env, auth_args):
+    """Start the app if needed, then poll (bounded) until compute is ACTIVE, so the subsequent
+    `apps deploy` is accepted (the CLI refuses to deploy a non-RUNNING app).
+
+    State-aware and race-tolerant:
+      * ACTIVE   -> done (idempotent: an already-running existing preview is not restarted).
+      * STOPPED  -> issue `apps start --no-wait`, then poll.
+      * STARTING / any other transitional state -> do NOT start (the CLI rejects starting a
+        non-STOPPED app); just poll. A fresh `apps create --no-compute --no-wait` comes up in
+        STARTING on its own, so this is the common path.
+      * A start that fails only because the app is not in a startable state is benign (keep
+        polling); any other start failure, a compute ERROR, or the timeout errors out.
+
+    `--no-wait` stops the CLI from running its own ~20-min blocking waiter, so THIS loop is the
+    single authority bounded by COMPUTE_READY_TIMEOUT — a stuck start can't exceed the budget."""
     deadline = time.monotonic() + COMPUTE_READY_TIMEOUT
+    started = False
     while True:
         state = _compute_state(_get_app(app_name, env, auth_args) or {})
         if state == "ACTIVE":
@@ -213,6 +232,14 @@ def _ensure_running(app_name, env, auth_args):
         if state == "ERROR":
             raise ValueError(f"{app_name} compute entered ERROR while starting; not deploying. "
                              f"Inspect: databricks apps get {app_name}.")
+        if state == "STOPPED" and not started:
+            started = True
+            print(f"  starting {app_name} (compute STOPPED -> ACTIVE)")
+            r = _run(["databricks", "apps", "start", app_name, "--no-wait", *auth_args],
+                     env, capture=True)
+            if r.returncode and not _benign_start_error(r.stderr):
+                raise ValueError(f"Could not start {app_name}: "
+                                 f"{r.stderr.strip() or 'apps start failed'}")
         if time.monotonic() >= deadline:
             raise ValueError(f"{app_name} did not reach compute ACTIVE within {COMPUTE_READY_TIMEOUT}s "
                              f"(last state: {state or 'unknown'}); not deploying. "
@@ -223,8 +250,9 @@ def _ensure_running(app_name, env, auth_args):
 def _wait_for_deployment(app_name, env, auth_args):
     """Poll the active deployment to a terminal state and fail loudly on FAILED/CANCELLED.
 
-    `apps deploy` already waits, but confirm the build actually succeeded before sharing/printing
-    a URL, so a broken build never looks like a healthy preview. Bounded by DEPLOY_TIMEOUT."""
+    The deploy ran with --no-wait, so this bounded loop (DEPLOY_TIMEOUT) is the sole authority
+    that waits for the server-side build: SUCCEEDED returns; FAILED/CANCELLED raises; a build
+    that never finishes raises on the wall-clock timeout instead of hanging."""
     deadline = time.monotonic() + DEPLOY_TIMEOUT
     while True:
         state = _deployment_state(_get_app(app_name, env, auth_args) or {})
@@ -381,11 +409,14 @@ def main(argv=None):
         _ensure_running(app_name, env, auth_args)
         # Deploy from the Git ref — Databricks checks out the branch and runs the package.json
         # build server-side. Passing APP_NAME forces an API deploy (no local project build).
+        # --no-wait: do not let the CLI run its own ~20-min blocking waiter; _wait_for_deployment
+        # below is the single authority bounded by DEPLOY_TIMEOUT.
         print(f"  deploying {app_name} from branch {git_branch} (server-side build)")
         _run(["databricks", "apps", "deploy", app_name, "--git-branch", git_branch,
-              "--git-source-code-path", APP_SOURCE_PATH, *auth_args], env, check=True)
-        # Confirm the server-side build actually succeeded before sharing / printing a URL, so a
-        # FAILED/CANCELLED build fails loudly instead of advertising a broken preview.
+              "--git-source-code-path", APP_SOURCE_PATH, "--no-wait", *auth_args], env, check=True)
+        # Poll the deployment to a terminal state and confirm the server-side build succeeded
+        # before sharing / printing a URL, so a FAILED/CANCELLED build fails loudly (and a hung
+        # build is bounded by DEPLOY_TIMEOUT) instead of advertising a broken preview.
         _wait_for_deployment(app_name, env, auth_args)
 
         _share(app_name, env, auth_args)
