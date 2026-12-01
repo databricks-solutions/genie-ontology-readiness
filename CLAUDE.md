@@ -207,12 +207,12 @@ the app.
 catalog-metadata pillars *try* to auto-scope to the catalogs *bound* to those workspaces —
 READ/READ_WRITE bindings plus OPEN catalogs — and the pre-run catalog filter shows an
 access badge (RW / R / open) per catalog. This resolution runs through the Unity Catalog
-catalog/bindings REST APIs (`GET /api/2.1/unity-catalog/catalogs` and
-`/bindings/catalog/{name}`, in `app/server/bindings.py`). `accessible_catalogs()` calls
-`get_auth_headers()` with **no `force_sp` and no SP retry**, so it uses whatever identity
-the app already has — the forwarded viewer (OBO) token when present, otherwise the app SP —
-and that identity must itself be **authorized for the UC catalog/bindings APIs**. Neither
-path is a guaranteed fix:
+catalog/bindings APIs via the Databricks SDK (`WorkspaceClient.catalogs.list()` and
+`workspace_bindings.get_bindings("catalog", …)`, in `app/server/bindings.py`).
+`accessible_catalogs()` builds its client through `server.sdk_client.workspace_client()` with
+**no `force_sp` and no SP retry**, so it uses whatever identity the app already has — the
+forwarded viewer (OBO) token when present, otherwise the app SP — and that identity must
+itself be **authorized for the UC catalog/bindings APIs**. Neither path is a guaranteed fix:
 
 - **OBO** authorizes these reads only if the app carries a user scope that covers UC
   catalog/bindings **and** the viewer has metastore/catalog read. The app declares only
