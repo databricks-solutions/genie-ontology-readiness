@@ -70,9 +70,11 @@ def test_deploy_auth_and_stateless_environment(monkeypatch, capsys, profile_args
     preview.main(["deploy", "--pr", "159", *profile_args])
     cmds = [cmd for cmd, kwargs in calls]
     assert cmds[0] == ["databricks", "current-user", "me", *expected, "--output", "json"]
-    assert cmds[1:3] == [["npm", "ci"], ["npm", "run", "build"]]
-    assert cmds[3] == [sys.executable, str(preview.ROOT / "scripts" / "post_deploy.py")]
-    deployed = calls[3][1]["env"]
+    # Deploy no longer shells out to a local npm build: the frontend is built server-side by
+    # the Databricks Apps platform. post_deploy.py runs straight after the auth check.
+    assert all(cmd[0] != "npm" for cmd in cmds)
+    assert cmds[1] == [sys.executable, str(preview.ROOT / "scripts" / "post_deploy.py")]
+    deployed = calls[1][1]["env"]
     assert deployed["TARGET"] == "preview"
     assert deployed["PREVIEW_SLUG"] == "159"
     assert deployed["WAREHOUSE_ID"] == "wh-in-chosen-workspace"
@@ -90,7 +92,7 @@ def test_deploy_auth_and_stateless_environment(monkeypatch, capsys, profile_args
 def test_deploy_preserves_optional_inputs(monkeypatch):
     calls = _commands(monkeypatch, {"WAREHOUSE_ID": "wh", "ASSESS_CATALOGS": "my-catalog", "GENIE_SPACE_ID": "space"})
     preview.main(["deploy", "--slug", "my-preview"])
-    deployed = calls[3][1]["env"]
+    deployed = calls[1][1]["env"]
     assert deployed["ASSESS_CATALOGS"] == "my-catalog"
     assert deployed["GENIE_SPACE_ID"] == "space"
 

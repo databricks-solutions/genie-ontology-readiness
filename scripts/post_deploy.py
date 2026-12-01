@@ -42,10 +42,12 @@ setting that you do not set is reused from the deployed app. To change one
 setting, export just that variable. To ignore the deployed settings, set
 RESET_SETTINGS=true. Set INFRA=true only when the release changed databricks.yml.
 
-For contributor previews, prefer scripts/preview.sh: it builds the frontend, forces
-stateless settings, and uses your CLI auth (a named profile is optional for preview).
-Preview skips automatic catalog/system grants; an admin can grant additional reads
-separately using /api/setup/grants.
+For contributor previews, prefer scripts/preview.sh: it forces stateless settings and
+uses your CLI auth (a named profile is optional for preview). A preview is a full Apps
+deploy whose frontend is built server-side by the Databricks Apps platform (from the
+committed app/package.json), so it needs no local Node/npm and no pre-built
+app/frontend/dist. Preview skips automatic catalog/system grants; an admin can grant
+additional reads separately using /api/setup/grants.
 
 Python 3.9+. Requires databricks-sdk>=0.36.0 (the SP-grant step,
 setup_app_permissions.py, resolves the app SP via the SDK). The Lakebase
@@ -330,7 +332,10 @@ def resolve_settings(live):
     if not values["WAREHOUSE_ID"].value:
         problems.insert(0, "No SQL warehouse id. Set WAREHOUSE_ID to a SQL warehouse you can use. "
                            "List warehouses with: databricks warehouses list.")
-    if not (APP_DIR / "frontend" / "dist").is_dir():
+    # The CLI path syncs a locally-built dist, so a non-preview run requires it. Preview is a
+    # full Apps deploy whose frontend the Databricks Apps platform builds server-side (from the
+    # committed app/package.json) during `apps deploy`, so it must NOT require a local build.
+    if TARGET != "preview" and not (APP_DIR / "frontend" / "dist").is_dir():
         problems.insert(0, "The frontend is not built. Run: cd app/frontend && npm install && "
                            "npm run build && cd ../.. — then run this script again.")
     if reset:

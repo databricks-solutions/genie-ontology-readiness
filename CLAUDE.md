@@ -111,8 +111,11 @@ Use `scripts/preview.sh` to test your checked-out PR branch in **any workspace y
 This is the sanctioned exception to the “never deploy by hand” rule for the shared dev/stg/prod
 apps and to the no-destroy rule for their history. The script selects only the `preview` target:
 `gor-pr-<slug>` and per-slug bundle state cannot affect dev/stg/prod. Previews are stateless
-(no Lakebase). You need permission to deploy Databricks Apps, CLI authentication, a SQL warehouse
-you can use in that same workspace, Node/npm, and Python dependencies:
+(no Lakebase). A preview is a full Databricks Apps deploy whose frontend the Apps platform builds
+server-side (from `app/package.json`) — exactly like the standard Git-based Apps deploy — so you
+need **no local Node/npm** and no pre-built `app/frontend/dist`. You need permission to deploy
+Databricks Apps, CLI authentication, a SQL warehouse you can use in that same workspace, and
+Python dependencies:
 
 ```bash
 python3 -m venv .venv
@@ -122,7 +125,8 @@ PYTHON=.venv/bin/python WAREHOUSE_ID=<your-warehouse-id> bash scripts/preview.sh
 PYTHON=.venv/bin/python bash scripts/preview.sh destroy --profile <your-profile> --pr 159
 ```
 
-Deploy builds the frontend, publishes the local checkout, and prints the app URL. `--pr` takes
+Deploy publishes the local checkout (the Apps platform builds the frontend server-side) and prints
+the app URL. `--pr` takes
 precedence over `--slug`; with neither, the script lowercases the current git branch and replaces
 invalid characters with hyphens. Slugs must contain only `[a-z0-9-]`, start/end with a letter or digit, and fit 23 characters; use
 `--pr` or a shorter `--slug` for a long branch. Destroy needs no warehouse and prompts for confirmation by default.

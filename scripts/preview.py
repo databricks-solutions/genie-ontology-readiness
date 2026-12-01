@@ -55,8 +55,9 @@ def main(argv=None):
         prog="scripts/preview.sh",
         description="Deploy or destroy a stateless gor-pr-<slug> app in your chosen workspace.",
         epilog="Auth: --profile, DATABRICKS_PROFILE, or normal CLI defaults (including "
-               "DATABRICKS_HOST + token). Deploy requires WAREHOUSE_ID in that workspace, "
-               "Node/npm and Python dependencies (requirements-dev.txt). Optional: "
+               "DATABRICKS_HOST + token). Deploy requires WAREHOUSE_ID in that workspace and "
+               "Python dependencies (requirements-dev.txt); the Databricks Apps platform builds "
+               "the frontend server-side on deploy, so no local Node/npm is needed. Optional: "
                "ASSESS_CATALOGS and GENIE_SPACE_ID, default empty. No automatic catalog/system grants; "
                "unavailable data degrades gracefully. Destroy needs no warehouse and asks for confirmation "
                "unless --yes / --auto-approve is passed (required for unattended teardown). "
@@ -102,10 +103,12 @@ def main(argv=None):
             subprocess.run(["databricks", "bundle", "destroy", "-t", "preview",
                             "--var", f"preview_slug={slug}", *auth_args, *approval_args], cwd=ROOT, env=env, check=True)
             return
-        # Build from this checkout so a contributor needs no pre-existing artifacts.
-        frontend = ROOT / "app" / "frontend"
-        subprocess.run(["npm", "ci"], cwd=frontend, check=True, env=env)
-        subprocess.run(["npm", "run", "build"], cwd=frontend, check=True, env=env)
+        # No local frontend build: this is a full Databricks Apps deploy, and the Apps
+        # platform builds the frontend server-side from the committed app/package.json
+        # ("build": "cd frontend && npm ci --no-audit --no-fund && npm run build") during
+        # `apps deploy` — the same server-side build the standard Git-based Apps deploy uses.
+        # So a contributor needs no local Node/npm and no pre-built app/frontend/dist, and
+        # previews work in environments that cannot reach the npm registry locally.
         env.update(TARGET="preview", PREVIEW_SLUG=slug, WAREHOUSE_ID=warehouse,
                    INFRA="true", RESET_SETTINGS="true", USE_LAKEBASE="false",
                    LAKEBASE_INSTANCE_NAME="", LAKEBASE_ENDPOINT_NAME="", LAKEBASE_DATABASE="",
