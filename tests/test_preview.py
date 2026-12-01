@@ -95,6 +95,7 @@ def _compat_app(env):
     """A live apps-get JSON whose Git source + warehouse MATCH what a default --pr deploy
     requests, so reconciliation proceeds to redeploy."""
     return {"url": "https://preview.example.test",
+            "service_principal_client_id": "sp-abc-123",
             "git_repository": {"url": REPO_GIT_URL, "provider": "gitHub"},
             "resources": [{"name": "sql-warehouse",
                            "sql_warehouse": {"id": env.get("WAREHOUSE_ID", ""), "permission": "CAN_USE"}}]}
@@ -106,7 +107,8 @@ def _mock(monkeypatch, env, *, existing=None, auth_ok=True, isatty=True, confirm
           start_rc=0, start_stderr="", deploy_rc=0, deploy_stderr="", new_deploy_id="dep-new",
           active_deploy_id=None, active_deploy_state="SUCCEEDED", deployment_states=None,
           pre_deploy_ids=(), deploy_emits_id=True, reveal_new=True, snapshot_bad=None,
-          hang=None):
+          hang=None, sp_client_id="sp-abc-123", lb_existing=(), pg_db_name=None,
+          attached_branch=None, pg_fail=None, branch_missing=False):
     """Install a fake subprocess.run + stdin and return the recorded (cmd, kwargs) calls.
 
     existing: None -> the app does not exist (create path); True -> a default compatible
@@ -181,7 +183,8 @@ def _mock(monkeypatch, env, *, existing=None, auth_ok=True, isatty=True, confirm
             if live is not None:
                 base = dict(live)
             elif created["done"]:
-                base = {"url": "https://preview.example.test"}
+                base = {"url": "https://preview.example.test",
+                        "service_principal_client_id": sp_client_id}
             else:
                 base = None  # not created yet -> create path (404)
             if base is None:
@@ -190,7 +193,29 @@ def _mock(monkeypatch, env, *, existing=None, auth_ok=True, isatty=True, confirm
                 base["compute_status"] = {"state": next_compute()}
                 base["active_deployment"] = {"deployment_id": active_id,
                                              "status": {"state": active_deploy_state}}
+                if attached_branch is not None:
+                    res = [r for r in (base.get("resources") or []) if r.get("name") != "lakebase-db"]
+                    res.append({"name": "lakebase-db", "postgres": {
+                        "branch": attached_branch,
+                        "database": f"{attached_branch}/databases/x",
+                        "permission": "CAN_CONNECT_AND_CREATE"}})
+                    base["resources"] = res
                 rc, out = 0, json.dumps(base)
+        elif cmd[:2] == ["databricks", "postgres"]:
+            verb = cmd[2]
+            name = cmd[3] if len(cmd) > 3 else ""
+            if pg_fail and pg_fail(cmd):
+                rc, err = 1, "postgres command failed"
+            elif verb == "delete-branch" and branch_missing:
+                rc, err = 1, "RESOURCE_DOES_NOT_EXIST: branch does not exist"
+            elif verb == "get-database" and pg_db_name:
+                rc, out = 0, json.dumps({"name": name, "status": {"postgres_database": pg_db_name}})
+            elif verb.startswith("get-"):
+                if verb in lb_existing:
+                    rc, out = 0, json.dumps({"name": name})
+                else:
+                    rc = 1  # absent -> create-or-reuse will create it
+            # create-*/delete-branch: fall through to success (rc=0, out="")
         elif cmd[:3] == ["databricks", "apps", "list-deployments"]:
             first = not snapshotted["done"]  # the first call is the pre-deploy snapshot
             snapshotted["done"] = True
@@ -261,8 +286,9 @@ def _json_body(calls):
 
 def test_deploy_creates_git_app_built_server_side(monkeypatch, capsys):
     # A fresh `apps create --no-compute --no-wait` brings compute up in STARTING on its own.
+    # Lakebase is ON by default; the branch is attached via the postgres resource in the body.
     calls = _mock(monkeypatch, {"WAREHOUSE_ID": "wh-123"}, existing=None,
-                  compute_states=["STARTING", "ACTIVE"])
+                  compute_states=["STARTING", "ACTIVE"], pg_db_name="gor_pr_159")
     preview.main(["deploy", "--pr", "159", "--profile", "contributor"])
     cmds = _cmds(calls)
     # No local build, no bundle, no post_deploy — the platform builds the frontend server-side.
@@ -292,10 +318,30 @@ def test_deploy_creates_git_app_built_server_side(monkeypatch, capsys):
     assert body["name"] == "gor-pr-159"
     assert body["git_repository"] == {"url": REPO_GIT_URL, "provider": "gitHub", "auto_deploy": False}
     assert body["git_source"] == {"branch": "pr-head-branch", "source_code_path": "app"}
-    assert body["resources"] == [{"name": "sql-warehouse",
-                                  "sql_warehouse": {"id": "wh-123", "permission": "CAN_USE"}}]
+    # The warehouse is first; Lakebase-on appends the postgres lakebase-db resource. `database` is
+    # the database RESOURCE PATH (never a Postgres name) — the running app resolves the underscore
+    # name itself, so the databricks-postgres trap is never hit by a rendered value here.
+    assert body["resources"][0] == {"name": "sql-warehouse",
+                                     "sql_warehouse": {"id": "wh-123", "permission": "CAN_USE"}}
+    assert body["resources"][1] == {
+        "name": "lakebase-db",
+        "postgres": {"branch": "projects/gor-previews/branches/gor-pr-159",
+                     "database": "projects/gor-previews/branches/gor-pr-159/databases/gor-pr-159",
+                     "permission": "CAN_CONNECT_AND_CREATE"}}
     assert body["user_api_scopes"] == ["sql"]
     assert "caller_credential_id" not in body["git_repository"]
+    # The dedicated project is created-or-reused, a per-PR branch/endpoint/database created off it,
+    # and the SP's Postgres role (gor-<sp>, postgres_role = the SP UUID) created before deploy.
+    assert ["databricks", "postgres", "create-project", "gor-previews"] in [c[:4] for c in cmds]
+    assert any(c[:3] == ["databricks", "postgres", "create-branch"]
+               and c[3] == "projects/gor-previews" and c[4] == "gor-pr-159" for c in cmds)
+    role = next(c for c in cmds if c[:3] == ["databricks", "postgres", "create-role"])
+    assert role[3] == "projects/gor-previews/branches/gor-pr-159"
+    assert "gor-sp-abc-123" in role and json.dumps(
+        {"spec": {"identity_type": "SERVICE_PRINCIPAL", "postgres_role": "sp-abc-123",
+                  "auth_method": "LAKEBASE_OAUTH_V1"}}) in role
+    # No app.yaml rendering and no Postgres database NAME passed to the attach (resource path only).
+    assert all("LAKEBASE_DATABASE" not in " ".join(c) for c in cmds)
     assert capsys.readouterr().out.rstrip().endswith("https://preview.example.test")
 
 
@@ -697,13 +743,162 @@ def test_share_group_override_and_skip(monkeypatch):
     assert all(c[:3] != ["databricks", "apps", "update-permissions"] for c in _cmds(calls))
 
 
-def test_destroy_deletes_app_with_yes(monkeypatch):
+def test_destroy_deletes_app_and_derived_branch_with_yes(monkeypatch):
+    # The live app has no lakebase-db resource, so destroy falls back to the DERIVED per-PR branch
+    # (covers an orphan branch left by a degraded deploy). App deleted first, then the branch.
     calls = _mock(monkeypatch, {}, existing=True)
     preview.main(["destroy", "--pr", "159", "--yes", "--profile", "contributor"])
     cmds = _cmds(calls)
-    assert cmds[-1] == ["databricks", "apps", "delete", "gor-pr-159", "--profile", "contributor"]
+    assert ["databricks", "apps", "delete", "gor-pr-159", "--profile", "contributor"] in cmds
+    assert cmds[-1] == ["databricks", "postgres", "delete-branch",
+                        "projects/gor-previews/branches/gor-pr-159", "--purge",
+                        "--profile", "contributor"]
+    i_app = next(i for i, c in enumerate(cmds) if c[:3] == ["databricks", "apps", "delete"])
+    i_branch = next(i for i, c in enumerate(cmds) if c[:3] == ["databricks", "postgres", "delete-branch"])
+    assert i_app < i_branch  # discover branch -> delete app -> delete branch
+    # NEVER delete the shared project.
+    assert all(c[:3] != ["databricks", "postgres", "delete-project"] for c in cmds)
     assert all(c[0] != "npm" and c[:3] != ["databricks", "apps", "create"]
                and c[:3] != ["databricks", "apps", "deploy"] for c in cmds)
+
+
+def test_destroy_uses_attached_branch_over_derived(monkeypatch):
+    """When the live app HAS a lakebase-db resource, destroy deletes THAT branch (authoritative),
+    not the derived name — important when the project was overridden at deploy time."""
+    calls = _mock(monkeypatch, {}, existing=True, attached_branch="projects/custom-proj/branches/gor-pr-159")
+    preview.main(["destroy", "--pr", "159", "--yes"])
+    delb = next(c for c in _cmds(calls) if c[:3] == ["databricks", "postgres", "delete-branch"])
+    assert delb[3] == "projects/custom-proj/branches/gor-pr-159"
+
+
+def test_destroy_no_lakebase_skips_branch_deletion(monkeypatch):
+    """--no-lakebase destroy deletes only the app; no branch is derived or deleted."""
+    calls = _mock(monkeypatch, {}, existing=None)  # app already gone
+    preview.main(["destroy", "--pr", "159", "--yes", "--no-lakebase"])
+    cmds = _cmds(calls)
+    assert all(c[:3] != ["databricks", "postgres", "delete-branch"] for c in cmds)
+
+
+def test_destroy_tolerates_already_gone_branch(monkeypatch, capsys):
+    """Idempotent teardown (an external sweeper may call destroy twice for the same closed PR): a
+    delete-branch that reports the branch is already gone exits 0 without raising."""
+    calls = _mock(monkeypatch, {}, existing=True, branch_missing=True)
+    preview.main(["destroy", "--pr", "159", "--yes"])
+    assert any(c[:3] == ["databricks", "postgres", "delete-branch"] for c in _cmds(calls))
+    assert "already gone" in capsys.readouterr().out
+
+
+def test_destroy_branch_guard_refuses_non_preview_branch(monkeypatch):
+    """The teardown guard never deletes a branch that is not gor-pr-<slug> (e.g. a misconfigured
+    resource pointing at 'production') — protects the shared project's source branch."""
+    calls = _mock(monkeypatch, {}, existing=True,
+                  attached_branch="projects/gor-previews/branches/production")
+    preview.main(["destroy", "--pr", "159", "--yes"])
+    assert all(c[:3] != ["databricks", "postgres", "delete-branch"] for c in _cmds(calls))
+
+
+def test_deploy_reuses_existing_project_and_branch(monkeypatch, capsys):
+    """When the dedicated project and per-PR branch already exist, they are REUSED (no create),
+    but a fresh create-or-reuse still runs for each — idempotent re-deploy of the same slug."""
+    existing_lb = ("get-project", "get-branch", "get-endpoint", "get-database", "get-role")
+    calls = _mock(monkeypatch, {"WAREHOUSE_ID": "wh"}, existing=None,
+                  compute_states=["STARTING", "ACTIVE"], lb_existing=existing_lb)
+    preview.main(["deploy", "--pr", "159"])
+    cmds = _cmds(calls)
+    # Every resource was READ (get-*) and NONE created, because all already existed.
+    assert ["databricks", "postgres", "get-project", "projects/gor-previews"] in [c[:4] for c in cmds]
+    assert all(c[:3] != ["databricks", "postgres", "create-project"] for c in cmds)
+    assert all(c[:3] != ["databricks", "postgres", "create-branch"] for c in cmds)
+    assert all(c[:3] != ["databricks", "postgres", "create-role"] for c in cmds)
+    out = capsys.readouterr().out
+    assert "reuse Lakebase project" in out and "reuse Lakebase branch" in out
+
+
+def test_deploy_custom_project_name(monkeypatch):
+    """--lakebase-project overrides the dedicated project the per-PR branch is created off."""
+    calls = _mock(monkeypatch, {"WAREHOUSE_ID": "wh"}, existing=None,
+                  compute_states=["STARTING", "ACTIVE"])
+    preview.main(["deploy", "--pr", "159", "--lakebase-project", "my-gor-previews"])
+    body = _json_body(calls)
+    assert body["resources"][1]["postgres"]["branch"] == "projects/my-gor-previews/branches/gor-pr-159"
+
+
+def test_deploy_opt_out_is_stateless(monkeypatch):
+    """--no-lakebase yields a pure-stateless preview: only the sql-warehouse resource, and NO
+    Lakebase provisioning calls at all."""
+    calls = _mock(monkeypatch, {"WAREHOUSE_ID": "wh"}, existing=None,
+                  compute_states=["STARTING", "ACTIVE"])
+    preview.main(["deploy", "--pr", "159", "--no-lakebase"])
+    body = _json_body(calls)
+    assert body["resources"] == [{"name": "sql-warehouse",
+                                  "sql_warehouse": {"id": "wh", "permission": "CAN_USE"}}]
+    assert all(c[:2] != ["databricks", "postgres"] for c in _cmds(calls))
+
+
+def test_deploy_opt_out_via_env_is_stateless(monkeypatch):
+    """PREVIEW_LAKEBASE=off is equivalent to --no-lakebase."""
+    calls = _mock(monkeypatch, {"WAREHOUSE_ID": "wh", "PREVIEW_LAKEBASE": "off"}, existing=None,
+                  compute_states=["STARTING", "ACTIVE"])
+    preview.main(["deploy", "--pr", "159"])
+    body = _json_body(calls)
+    assert len(body["resources"]) == 1
+    assert all(c[:2] != ["databricks", "postgres"] for c in _cmds(calls))
+
+
+def test_deploy_lakebase_provisioning_failure_degrades_to_stateless(monkeypatch, capsys):
+    """A Lakebase provisioning error (e.g. create-branch fails) degrades to a STATELESS preview:
+    the app is still created (warehouse only) and deployed, no lakebase-db resource, exit 0."""
+    calls = _mock(monkeypatch, {"WAREHOUSE_ID": "wh"}, existing=None,
+                  compute_states=["STARTING", "ACTIVE"],
+                  pg_fail=lambda c: c[:3] == ["databricks", "postgres", "create-branch"])
+    preview.main(["deploy", "--pr", "159"])
+    body = _json_body(calls)
+    assert body["resources"] == [{"name": "sql-warehouse",
+                                  "sql_warehouse": {"id": "wh", "permission": "CAN_USE"}}]
+    out = capsys.readouterr().out
+    assert "Lakebase provisioning failed" in out
+    assert out.rstrip().endswith("https://preview.example.test")  # deploy still succeeded
+    assert any(c[:3] == ["databricks", "apps", "deploy"] for c in _cmds(calls))
+
+
+def test_deploy_existing_app_attaches_lakebase_resource(monkeypatch):
+    """Redeploy of an existing preview attaches the lakebase-db resource via `apps update` (merge),
+    ensures the SP Postgres role, and still redeploys from Git without a create."""
+    calls = _mock(monkeypatch, {"WAREHOUSE_ID": "wh"}, existing=True)
+    preview.main(["deploy", "--pr", "159"])
+    cmds = _cmds(calls)
+    assert all(c[:3] != ["databricks", "apps", "create"] for c in cmds)
+    update = next(c for c in cmds if c[:3] == ["databricks", "apps", "update"])
+    payload = json.loads(update[update.index("--json") + 1])
+    names = [r["name"] for r in payload["resources"]]
+    assert "sql-warehouse" in names and "lakebase-db" in names  # merged, warehouse kept
+    lb = next(r for r in payload["resources"] if r["name"] == "lakebase-db")
+    assert lb["postgres"]["branch"] == "projects/gor-previews/branches/gor-pr-159"
+    assert any(c[:3] == ["databricks", "postgres", "create-role"] for c in cmds)
+    assert any(c[:3] == ["databricks", "apps", "deploy"] for c in cmds)
+
+
+def test_deploy_reports_history_enabled_when_resource_survives(monkeypatch, capsys):
+    """When the final apps-get shows the lakebase-db resource attached, the deploy reports history
+    enabled (the committed app.yaml's USE_LAKEBASE=auto + valueFrom turn it on at runtime)."""
+    calls = _mock(monkeypatch, {"WAREHOUSE_ID": "wh"}, existing=None,
+                  compute_states=["STARTING", "ACTIVE"],
+                  attached_branch="projects/gor-previews/branches/gor-pr-159")
+    preview.main(["deploy", "--pr", "159"])
+    out = capsys.readouterr().out
+    assert "Lakebase history enabled (branch projects/gor-previews/branches/gor-pr-159)" in out
+    assert any(c[:3] == ["databricks", "apps", "deploy"] for c in _cmds(calls))
+
+
+def test_deploy_warns_when_resource_stripped_after_deploy(monkeypatch, capsys):
+    """If the lakebase-db resource is NOT present after deploy (hypothetically stripped), the
+    deploy does not abort — it warns and still prints the URL (preview runs stateless)."""
+    _mock(monkeypatch, {"WAREHOUSE_ID": "wh"}, existing=None,
+          compute_states=["STARTING", "ACTIVE"], attached_branch=None)
+    preview.main(["deploy", "--pr", "159"])
+    out = capsys.readouterr().out
+    assert "not attached after deploy" in out
+    assert out.rstrip().endswith("https://preview.example.test")
 
 
 def test_destroy_prompts_and_aborts_on_no(monkeypatch):
