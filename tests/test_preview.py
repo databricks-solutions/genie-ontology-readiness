@@ -148,7 +148,7 @@ def _mock(monkeypatch, env, *, existing=None, auth_ok=True, isatty=True, confirm
     seqd = list(deployment_states) if deployment_states is not None else ["SUCCEEDED"]
     active_id = new_deploy_id if active_deploy_id is None else active_deploy_id
     calls = []
-    created = {"done": False}
+    created = {"done": False, "resources": []}
     started = {"done": False}
     snapshotted = {"done": False}
 
@@ -186,7 +186,9 @@ def _mock(monkeypatch, env, *, existing=None, auth_ok=True, isatty=True, confirm
                 base = dict(live)
             elif created["done"]:
                 base = {"url": "https://preview.example.test",
-                        "service_principal_client_id": sp_client_id}
+                        "service_principal_client_id": sp_client_id,
+                        "git_repository": {"url": REPO_GIT_URL, "provider": "gitHub"},
+                        "resources": [dict(r) for r in created["resources"]]}
             else:
                 base = None  # not created yet -> create path (404)
             if base is None:
@@ -255,6 +257,7 @@ def _mock(monkeypatch, env, *, existing=None, auth_ok=True, isatty=True, confirm
                 created_body = json.loads(cmd[cmd.index("--json") + 1])
             except (ValueError, IndexError):
                 created_body = {}
+            created["resources"] = created_body.get("resources", [])
             # The create RESPONSE carries the resources just sent. A fresh `--no-wait` create
             # often omits the SP client id (assigned slightly later); create_sp_empty models that,
             # so the deploy must poll `apps get` (which DOES return it) to resolve it.
@@ -1075,10 +1078,11 @@ def test_deploy_sp_id_never_resolves_degrades_to_stateless(monkeypatch, capsys):
     assert any(c[:3] == ["databricks", "apps", "deploy"] for c in _cmds(calls))
 
 
-def test_provisioning_failure_recovery_survives_refresh_timeout(monkeypatch, capsys):
-    """codex #3: if the recovery refresh (`apps get`) TIMES OUT after a provisioning failure, the
-    handler must NOT escape/abort — it falls back to the in-memory snapshot, still detaches any
-    prior lakebase-db, and the git deploy completes (exit 0)."""
+def test_provisioning_failure_recovery_refresh_unreadable_warns_uncertain(monkeypatch, capsys):
+    """codex: if the recovery refresh (`apps get`) can't be read after a provisioning failure, the
+    handler must NOT escape/abort AND must NOT over-claim stateless — it can't confirm the server's
+    resource state, so it warns UNCERTAIN (no detach, no false stateless), and the deploy still
+    completes (exit 0)."""
     state = {"branch_seen": False, "hung": False}
 
     def hang(cmd):
@@ -1096,9 +1100,42 @@ def test_provisioning_failure_recovery_survives_refresh_timeout(monkeypatch, cap
     preview.main(["deploy", "--pr", "159"])
     out = capsys.readouterr().out
     assert "Lakebase setup failed" in out
+    assert "UNCERTAIN" in out                         # could not confirm server state
+    assert "STATELESS (history off)" not in out       # NEVER a false stateless claim
     assert out.rstrip().endswith("https://preview.example.test")  # did NOT abort
-    # Recovery fell back to the in-memory snapshot and still attempted the detach (apps update).
-    assert any(c[:3] == ["databricks", "apps", "update"] for c in _cmds(calls))
+    # Could not read server truth -> did NOT send a (possibly wrong) detach.
+    assert all(c[:3] != ["databricks", "apps", "update"] for c in _cmds(calls))
+
+
+def test_recovery_detaches_server_applied_attach_despite_client_timeout(monkeypatch, capsys):
+    """codex (the FALSE-stateless edge): the attach `apps update` TIMES OUT client-side but the
+    SERVER actually APPLIED it. Recovery reads the REFRESHED app (shows lakebase-db attached) and
+    MUST detach it — using the refreshed resource state (server truth), not the stale warehouse-only
+    in-memory snapshot — then (and only then) claim stateless. git preserved, git_source omitted,
+    resources = refreshed MINUS lakebase-db."""
+    state = {"hung": False}
+
+    def hang(cmd):
+        if cmd[:3] == ["databricks", "apps", "update"] and not state["hung"]:
+            state["hung"] = True
+            return True   # hang ONLY the first apps update (the attach); the detach then succeeds
+        return False
+
+    calls = _mock(monkeypatch, {"WAREHOUSE_ID": "wh"}, existing=None, compute_states=["STARTING", "ACTIVE"],
+                  attached_branch="projects/gor-previews/branches/gor-pr-159", hang=hang)
+    preview.main(["deploy", "--pr", "159"])
+    cmds = _cmds(calls)
+    updates = [c for c in cmds if c[:3] == ["databricks", "apps", "update"]]
+    assert len(updates) >= 2  # the hung attach, then the recovery detach
+    detach = updates[-1]
+    payload = json.loads(detach[detach.index("--json") + 1])
+    assert all(r["name"] != "lakebase-db" for r in payload["resources"])  # detached (server truth)
+    assert any(r["name"] == "sql-warehouse" for r in payload["resources"])  # refreshed resources kept
+    assert payload["git_repository"]["url"]           # git preserved
+    assert "git_source" not in payload                # git_source omitted
+    out = capsys.readouterr().out
+    assert "detached" in out
+    assert out.rstrip().endswith("https://preview.example.test")
 
 
 def test_git_source_app_precedence():

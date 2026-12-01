@@ -743,17 +743,26 @@ def _attach_lakebase(app_name, app, resource, env, auth_args):
     print("  attached the lakebase-db resource (Autoscaling postgres shape)")
 
 
-def _ensure_lakebase_detached(app_name, app, env, auth_args):
+def _ensure_lakebase_detached(app_name, resource_app, git_app, env, auth_args):
     """Make the app genuinely stateless: if a ``lakebase-db`` resource is attached, remove it (so
-    opt-out and failed-provisioning redeploys never leave history silently ON), preserving the
-    app's git config and every other resource. NEVER raises.
+    opt-out and failed-provisioning redeploys never leave history silently ON), preserving the git
+    config and every other resource. NEVER raises.
+
+    Two decoupled inputs:
+      * ``resource_app`` — the CURRENT resource state (whether lakebase-db is attached, and the
+        resource list to rebuild the detach body from). On the recovery path this is the REFRESHED
+        ``apps get`` (server truth), so a server-side attach the in-memory snapshot missed (e.g. a
+        client-timed-out ``apps update`` the server actually applied) is still detected + detached.
+      * ``git_app`` — the source of git_repository to preserve (prefer the complete in-memory
+        snapshot). Usually the same object as ``resource_app``.
 
     Returns True when the app ends up with no lakebase-db (already none, or detached now), and
-    False when a detach was needed but FAILED — the caller must then warn loudly (history state is
-    uncertain) rather than claim stateless."""
-    if not _attached_lakebase_branch(app):
+    False when a detach was needed but FAILED or was REFUSED (git_repository unresolvable) — the
+    caller must then warn loudly (history state uncertain) rather than claim stateless."""
+    if not _attached_lakebase_branch(resource_app):
         return True
-    if _apps_update_resources(app_name, app, _resources_without_lakebase(app), env, auth_args):
+    if _apps_update_resources(app_name, git_app, _resources_without_lakebase(resource_app),
+                              env, auth_args):
         print("  detached the lakebase-db resource (stateless)")
         return True
     return False
@@ -775,8 +784,9 @@ def _reconcile_preview_lakebase(app_name, app, project_id, slug, lakebase_on, en
         print("[Lakebase] disabled for this preview (--no-lakebase / PREVIEW_LAKEBASE=off); "
               "ensuring the app is stateless")
         # Detach INSIDE the isolation: _ensure_lakebase_detached never raises, so even an
-        # apps-update timeout here cannot abort the deploy; a failed detach warns loudly.
-        if not _ensure_lakebase_detached(app_name, app, env, auth_args):
+        # apps-update timeout here cannot abort the deploy; a failed detach warns loudly. No
+        # provisioning ran, so the in-memory snapshot IS the current server state (both inputs).
+        if not _ensure_lakebase_detached(app_name, app, app, env, auth_args):
             print("  (warning) could NOT detach the existing lakebase-db resource; the preview may "
                   "STILL HAVE HISTORY ON (Lakebase state uncertain). Continuing with the deploy.")
         return False
@@ -794,23 +804,29 @@ def _reconcile_preview_lakebase(app_name, app, project_id, slug, lakebase_on, en
         return True
     except (ValueError, OSError) as exc:
         print(f"  (warning) Lakebase setup failed ({exc}).")
-        # Recovery must NEVER escape/abort: protect the refresh (fall back to the in-memory
-        # snapshot if it times out) and detach any existing lakebase-db so a prior attachment can't
-        # leave history silently ON. Only claim STATELESS after a confirmed clean detach (or when
-        # there was no prior attachment); otherwise warn LOUDLY that history state is uncertain.
+        # Recovery must NEVER escape/abort AND must never over-claim stateless. Decouple the two
+        # uses of the snapshot:
+        #   * resource state (is lakebase-db attached? which resources?) = the REFRESHED `apps get`
+        #     (SERVER TRUTH) — so a client-timed-out attach the server actually APPLIED is still
+        #     detected and detached, instead of trusting the stale warehouse-only in-memory snapshot.
+        #   * git_repository (for the full-replace preservation body) = a snapshot that HAS it,
+        #     preferring the complete in-memory one.
+        # If the server state can't be read, do NOT claim stateless — warn UNCERTAIN.
         try:
             refreshed = _get_app(app_name, env, auth_args)
         except (ValueError, OSError):
             refreshed = None
-        # Build the detach body from a source that HAS git_repository — prefer the complete
-        # in-memory snapshot, use the refresh only if IT carries git (a refreshed snapshot that
-        # lacks git must not trigger a git-clearing PUT; the refuse-rule catches the else case).
-        detach_app = _git_source_app(app, refreshed) or refreshed or app
-        if _ensure_lakebase_detached(app_name, detach_app, env, auth_args):
+        if refreshed is None:
+            print("  (warning) could not re-read the app to confirm its Lakebase state after the "
+                  "failure; history state is UNCERTAIN (a server-side attachment may remain). "
+                  "Continuing with the deploy.")
+            return False
+        git_app = _git_source_app(app, refreshed) or refreshed  # prefer in-memory git; refuse-rule covers no-git
+        if _ensure_lakebase_detached(app_name, refreshed, git_app, env, auth_args):
             print("  the preview will run STATELESS (history off). The app itself is unaffected.")
         else:
-            print("  (warning) could NOT detach a prior lakebase-db resource after the failure; the "
-                  "app MAY RETAIN its previous Lakebase attachment (history state UNCERTAIN). "
+            print("  (warning) could NOT detach a server-side lakebase-db resource after the "
+                  "failure; the app MAY RETAIN a Lakebase attachment (history state UNCERTAIN). "
                   "Continuing with the deploy.")
         return False
 
