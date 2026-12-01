@@ -68,19 +68,26 @@ def _compat_app(env):
 def _mock(monkeypatch, env, *, existing=None, auth_ok=True, isatty=True, confirm="y",
           fail=None, pr_head="pr-head-branch", pr_owner="databricks-solutions",
           pr_repo="genie-ontology-readiness", already_active=None, compute_states=None,
-          deploy_state="SUCCEEDED", start_rc=0, start_stderr=""):
+          start_rc=0, start_stderr="", deploy_rc=0, deploy_stderr="", new_deploy_id="dep-new",
+          active_deploy_id=None, active_deploy_state="SUCCEEDED", deployment_states=None,
+          hang=None):
     """Install a fake subprocess.run + stdin and return the recorded (cmd, kwargs) calls.
 
     existing: None -> the app does not exist (create path); True -> a default compatible
     app (see _compat_app); a dict -> that exact `apps get` JSON.
 
     Compute model: each app-returning `apps get` reports the next state from compute_states
-    (the last entry repeats), so a test can drive STARTING->ACTIVE, STOPPED->ACTIVE, or a stuck
-    state for the bounded timeout poll. When compute_states is None the default is "ACTIVE" if
-    the app is already active (existing is True), else "STOPPED" until `apps start` then
-    "ACTIVE". `apps get` also reports active_deployment.status.state = deploy_state. `apps start`
-    returns start_rc / start_stderr (use a benign wrong-state stderr to exercise the
-    race-tolerant path)."""
+    (last repeats), so a test can drive STARTING->ACTIVE, STOPPED->ACTIVE, or a stuck state for
+    the bounded timeout poll. Default: "ACTIVE" if already active (existing is True), else
+    "STOPPED" until `apps start` then "ACTIVE".
+
+    Deployment model: `apps deploy` returns deploy_rc/deploy_stderr; on success its stdout JSON
+    carries deployment_id = new_deploy_id. `apps get` reports active_deployment with
+    deployment_id = active_deploy_id (defaults to new_deploy_id) and status.state =
+    active_deploy_state. `apps get-deployment <app> <id>` reports the next state from
+    deployment_states (default ["SUCCEEDED"], last repeats) — this models the SPECIFIC tracked
+    deployment, independent of the (possibly stale) active_deployment. `apps start` returns
+    start_rc/start_stderr. hang(cmd) -> raise TimeoutExpired to simulate a hung CLI call."""
     monkeypatch.setattr(preview.os, "environ", dict(env))
     monkeypatch.setattr(preview.sys.stdin, "isatty", lambda: isatty)
     monkeypatch.setattr("builtins.input", lambda *a: confirm)
@@ -89,6 +96,8 @@ def _mock(monkeypatch, env, *, existing=None, auth_ok=True, isatty=True, confirm
     if already_active is None:
         already_active = existing is True
     seq = list(compute_states) if compute_states is not None else None
+    seqd = list(deployment_states) if deployment_states is not None else ["SUCCEEDED"]
+    active_id = new_deploy_id if active_deploy_id is None else active_deploy_id
     calls = []
     created = {"done": False}
     started = {"done": False}
@@ -100,8 +109,13 @@ def _mock(monkeypatch, env, *, existing=None, auth_ok=True, isatty=True, confirm
             return "ACTIVE" if started["done"] else "STOPPED"
         return seq.pop(0) if len(seq) > 1 else seq[0]
 
+    def next_deploy():
+        return seqd.pop(0) if len(seqd) > 1 else seqd[0]
+
     def run(cmd, **kwargs):
         calls.append((cmd, kwargs))
+        if hang and hang(cmd):
+            raise subprocess.TimeoutExpired(cmd, 1)
         if fail and fail(cmd):
             if kwargs.get("check"):
                 raise subprocess.CalledProcessError(1, cmd)
@@ -128,8 +142,15 @@ def _mock(monkeypatch, env, *, existing=None, auth_ok=True, isatty=True, confirm
                 rc, out = 1, ""
             else:
                 base["compute_status"] = {"state": next_compute()}
-                base["active_deployment"] = {"status": {"state": deploy_state}}
+                base["active_deployment"] = {"deployment_id": active_id,
+                                             "status": {"state": active_deploy_state}}
                 rc, out = 0, json.dumps(base)
+        elif cmd[:3] == ["databricks", "apps", "get-deployment"]:
+            rc, out = 0, json.dumps({"deployment_id": cmd[4], "status": {"state": next_deploy()}})
+        elif cmd[:3] == ["databricks", "apps", "deploy"]:
+            rc, err = deploy_rc, deploy_stderr
+            if rc == 0:
+                out = json.dumps({"deployment_id": new_deploy_id, "status": {"state": "IN_PROGRESS"}})
         elif cmd[:3] == ["databricks", "apps", "create"]:
             created["done"] = True
         elif cmd[:3] == ["databricks", "apps", "start"]:
@@ -188,7 +209,8 @@ def test_deploy_creates_git_app_built_server_side(monkeypatch, capsys):
     deploy = next(c for c in cmds if c[:3] == ["databricks", "apps", "deploy"])
     # --no-wait: the CLI must not run its own blocking waiter; our bounded poll is the authority.
     assert deploy == ["databricks", "apps", "deploy", "gor-pr-159", "--git-branch", "pr-head-branch",
-                      "--git-source-code-path", "app", "--no-wait", "--profile", "contributor"]
+                      "--git-source-code-path", "app", "--no-wait", "--output", "json",
+                      "--profile", "contributor"]
     # A fresh create is already STARTING, so the app is NOT started again; the deploy path just
     # polls compute to ACTIVE (a readiness `apps get`) before the deploy.
     assert all(c[:3] != ["databricks", "apps", "start"] for c in cmds)
@@ -268,8 +290,9 @@ def test_deploy_existing_without_sql_warehouse_stops(monkeypatch, capsys):
 
 
 def test_deploy_polls_deployment_and_fails_on_failed_build(monkeypatch, capsys):
-    """A deployment that reaches FAILED exits nonzero and never shares or prints a URL."""
-    calls = _mock(monkeypatch, {"WAREHOUSE_ID": "wh"}, existing=None, deploy_state="FAILED")
+    """The tracked deployment reaching FAILED exits nonzero and never shares or prints a URL."""
+    calls = _mock(monkeypatch, {"WAREHOUSE_ID": "wh"}, existing=None,
+                  deployment_states=["FAILED"])
     with pytest.raises(SystemExit) as exc:
         preview.main(["deploy", "--pr", "159"])
     assert exc.value.code != 0
@@ -285,9 +308,9 @@ def test_deploy_readiness_timeout_raises_before_deploy(monkeypatch, capsys):
     """Compute stuck in STARTING is bounded by COMPUTE_READY_TIMEOUT: the readiness poll raises a
     clear error after the wall-clock budget and never calls apps deploy. Exercises the real poll
     loop (several apps get) via a fake clock, not an instant-return mock."""
-    monkeypatch.setattr(preview, "COMPUTE_READY_TIMEOUT", 12)
+    monkeypatch.setattr(preview, "COMPUTE_READY_TIMEOUT", 5)
     calls = _mock(monkeypatch, {"WAREHOUSE_ID": "wh"}, existing=None, compute_states=["STARTING"])
-    _fake_clock(monkeypatch, step=5.0)
+    _fake_clock(monkeypatch, step=1.0)
     with pytest.raises(SystemExit) as exc:
         preview.main(["deploy", "--pr", "159"])
     assert exc.value.code != 0
@@ -341,10 +364,10 @@ def test_deploy_genuine_start_failure_aborts(monkeypatch, capsys):
 def test_deploy_times_out_waiting_for_deployment(monkeypatch, capsys):
     """A build that never reaches a terminal state is bounded by DEPLOY_TIMEOUT (not the CLI
     waiter): after the wall-clock budget the deployment poll raises a clear error, with no URL."""
-    monkeypatch.setattr(preview, "DEPLOY_TIMEOUT", 12)
+    monkeypatch.setattr(preview, "DEPLOY_TIMEOUT", 5)
     calls = _mock(monkeypatch, {"WAREHOUSE_ID": "wh"}, existing=None,
-                  compute_states=["ACTIVE"], deploy_state="IN_PROGRESS")
-    _fake_clock(monkeypatch, step=5.0)
+                  compute_states=["ACTIVE"], deployment_states=["IN_PROGRESS"])
+    _fake_clock(monkeypatch, step=1.0)
     with pytest.raises(SystemExit) as exc:
         preview.main(["deploy", "--pr", "159"])
     assert exc.value.code != 0
@@ -354,7 +377,82 @@ def test_deploy_times_out_waiting_for_deployment(monkeypatch, capsys):
     deploy = next(c for c in _cmds(calls) if c[:3] == ["databricks", "apps", "deploy"])
     assert "--no-wait" in deploy
     assert all(c[:3] != ["databricks", "apps", "update-permissions"] for c in _cmds(calls))
-    assert sum(1 for c in _cmds(calls) if c[:3] == ["databricks", "apps", "get"]) >= 2
+    # Proof it polled the specific deployment (get-deployment) repeatedly within the budget.
+    assert sum(1 for c in _cmds(calls) if c[:3] == ["databricks", "apps", "get-deployment"]) >= 2
+
+
+def test_deploy_tolerates_active_deployment_in_progress(monkeypatch, capsys):
+    """Fresh create+start auto-triggers a git deployment, so our explicit `apps deploy` races it
+    and errors "active deployment in progress". Benign: track that in-flight deployment to
+    SUCCEEDED, then share + print the URL (exit 0)."""
+    calls = _mock(monkeypatch, {"WAREHOUSE_ID": "wh"}, existing=None,
+                  compute_states=["STARTING", "ACTIVE"], deploy_rc=1,
+                  deploy_stderr=("Cannot deploy app gor-pr-159 as there is an active deployment "
+                                 "in progress."),
+                  active_deploy_id="dep-auto", deployment_states=["IN_PROGRESS", "SUCCEEDED"])
+    preview.main(["deploy", "--pr", "159"])
+    cmds = _cmds(calls)
+    assert any(c[:3] == ["databricks", "apps", "deploy"] for c in cmds)
+    gd = [c for c in cmds if c[:3] == ["databricks", "apps", "get-deployment"]]
+    assert gd and all(c[4] == "dep-auto" for c in gd)  # tracked the in-flight auto-deploy id
+    assert any(c[:3] == ["databricks", "apps", "update-permissions"] for c in cmds)
+    assert capsys.readouterr().out.rstrip().endswith("https://preview.example.test")
+
+
+def test_deploy_other_deploy_error_aborts(monkeypatch, capsys):
+    """A non-'in progress' deploy error is NOT masked: abort nonzero with no share/URL."""
+    calls = _mock(monkeypatch, {"WAREHOUSE_ID": "wh"}, existing=True,
+                  deploy_rc=1, deploy_stderr="INVALID_PARAMETER: bad --git-branch")
+    with pytest.raises(SystemExit) as exc:
+        preview.main(["deploy", "--pr", "159"])
+    assert exc.value.code != 0
+    assert "Could not deploy" in capsys.readouterr().err
+    assert all(c[:3] != ["databricks", "apps", "get-deployment"] for c in _cmds(calls))
+    assert all(c[:3] != ["databricks", "apps", "update-permissions"] for c in _cmds(calls))
+
+
+def test_deploy_tracks_new_deployment_not_stale_active(monkeypatch, capsys):
+    """Redeploy of a running app: the PREVIOUS deployment still reads SUCCEEDED (active_deployment
+    = dep-old) while the NEW one we submitted (dep-new) is pending then FAILS. The script must
+    track dep-new and exit nonzero — never report the stale dep-old SUCCEEDED."""
+    calls = _mock(monkeypatch, {"WAREHOUSE_ID": "wh"}, existing=True,
+                  new_deploy_id="dep-new", active_deploy_id="dep-old",
+                  active_deploy_state="SUCCEEDED", deployment_states=["IN_PROGRESS", "FAILED"])
+    with pytest.raises(SystemExit) as exc:
+        preview.main(["deploy", "--pr", "159"])
+    assert exc.value.code != 0
+    err = capsys.readouterr()
+    assert "dep-new" in err.err and "FAILED" in err.err
+    assert "https://preview.example.test" not in err.out
+    gd = [c for c in _cmds(calls) if c[:3] == ["databricks", "apps", "get-deployment"]]
+    assert gd and all(c[4] == "dep-new" for c in gd)  # polled the submitted id, not the stale active
+    assert all(c[:3] != ["databricks", "apps", "update-permissions"] for c in _cmds(calls))
+
+
+def test_deploy_new_deployment_succeeds_prints_url(monkeypatch, capsys):
+    """Redeploy of a running app: the NEW deployment (dep-new) goes pending -> SUCCEEDED; the
+    stale active (dep-old) is ignored; share + URL happen, exit 0."""
+    calls = _mock(monkeypatch, {"WAREHOUSE_ID": "wh"}, existing=True,
+                  new_deploy_id="dep-new", active_deploy_id="dep-old",
+                  active_deploy_state="SUCCEEDED", deployment_states=["IN_PROGRESS", "SUCCEEDED"])
+    preview.main(["deploy", "--pr", "159"])
+    cmds = _cmds(calls)
+    assert all(c[:3] != ["databricks", "apps", "start"] for c in cmds)  # already RUNNING
+    gd = [c for c in cmds if c[:3] == ["databricks", "apps", "get-deployment"]]
+    assert gd and all(c[4] == "dep-new" for c in gd)
+    assert capsys.readouterr().out.rstrip().endswith("https://preview.example.test")
+
+
+def test_hung_cli_call_is_bounded(monkeypatch, capsys):
+    """A CLI call that hangs (TimeoutExpired) becomes a clear bounded error, not an infinite
+    block — so the wall-clock deadlines hold even if an individual call never returns."""
+    calls = _mock(monkeypatch, {"WAREHOUSE_ID": "wh"}, existing=True,
+                  hang=lambda c: c[:3] == ["databricks", "apps", "get-deployment"])
+    with pytest.raises(SystemExit) as exc:
+        preview.main(["deploy", "--pr", "159"])
+    assert exc.value.code != 0
+    assert "hung" in capsys.readouterr().err
+    assert all(c[:3] != ["databricks", "apps", "update-permissions"] for c in _cmds(calls))
 
 
 def test_deploy_existing_running_app_is_not_restarted(monkeypatch):
