@@ -500,15 +500,32 @@ def _postgres_database_name(database_resource, env, auth_args):
     return ""
 
 
+# The real CLI/API conflict signals for an already-existing resource (create-or-reuse tolerates
+# them as "reuse"); get-first is the primary reuse path, this is the race/already-present fallback.
+_PG_ALREADY_EXISTS = ("already exists", "already_exists", "alreadyexists", "resource_already_exists",
+                      "resource_conflict", "resourceconflict", " conflict")
+
+
+def _pg_db_name(slug):
+    """The Postgres database NAME (not the resource id) for a per-PR database: an underscore
+    identifier ``gor_pr_<slug>`` (Postgres names use underscores, not hyphens). Set explicitly at
+    create time as spec.postgres_database; the resource id keeps hyphens (``gor-pr-<slug>``)."""
+    name = re.sub(r"[^a-z0-9_]", "_", f"gor_pr_{slug}".lower()).strip("_") or "gor_pr"
+    if not name[0].isalpha():
+        name = "gor_" + name
+    return name[:63]
+
+
 def _provision_preview_lakebase(project_id, slug, env, auth_args, *, source_branch_id, ttl):
     """Create-or-reuse the dedicated project, the per-PR branch (copy-on-write off the source
     branch), its read-write endpoint, and its database. Returns the attach destination
-    ``{"branch", "database", "endpoint"}``; raises ValueError on a hard provisioning failure.
+    ``{"branch", "database", "endpoint"}``; raises ValueError on a hard provisioning failure (the
+    caller isolates that into a stateless deploy).
 
     The dedicated project is SHARED and long-lived (reused across previews); only the branch +
     database are per-PR. The database is created fresh in the branch, so the app's SP creates and
     OWNS its history schema there (no cross-user grant needed; the SP's Postgres role, created by
-    the caller after the app exists, is the only DB-level prerequisite)."""
+    the caller before compute starts, is the only DB-level prerequisite)."""
     pid = _pg_id(project_id)
     project = f"projects/{pid}"
     branch_id = _preview_branch_id(slug)
@@ -527,8 +544,15 @@ def _provision_preview_lakebase(project_id, slug, env, auth_args, *, source_bran
     # 3. Read-write compute endpoint on the branch (history writes need one).
     _pg_ensure("get-endpoint", endpoint, ["create-endpoint", branch, LAKEBASE_ENDPOINT_ID],
                env, auth_args, "Lakebase endpoint")
-    # 4. Fresh per-PR database (the app creates + owns its history schema on it).
-    _pg_ensure("get-database", database, ["create-database", branch, "--database-id", branch_id],
+    # 4. Fresh per-PR database. create-database REQUIRES the `database` body object to carry a
+    #    non-default subfield: pass spec.postgres_database = the underscore Postgres NAME (the
+    #    hyphenated --database-id alone leaves the `database` message empty -> "Field 'database' is
+    #    required and must contain at least one subfield with a non-default value!"). The resource
+    #    id stays hyphenated (gor-pr-<slug>); the Postgres name is gor_pr_<slug>. The app resolves
+    #    the underscore name from the resource at runtime (databricks-postgres trap handled there).
+    db_body = json.dumps({"spec": {"postgres_database": _pg_db_name(slug)}})
+    _pg_ensure("get-database", database,
+               ["create-database", branch, "--database-id", branch_id, "--json", db_body],
                env, auth_args, "Lakebase database")
     # Diagnostic ONLY (never rendered): surface the resolved underscore Postgres name so the
     # live operator can see the databricks-postgres trap is handled by runtime resolution.
@@ -547,18 +571,18 @@ def _lakebase_postgres_resource(prov):
 
 
 def _sp_client_id(app):
-    """The app's service-principal client id, or "" (known right after ``apps create``)."""
+    """The app's service-principal client id, or "" (in the ``apps create`` response / ``apps get``)."""
     return (app or {}).get("service_principal_client_id", "") or ""
 
 
 def _ensure_sp_postgres_role(branch, sp_client_id, env, auth_args):
     """Create-or-reuse the app SP's Postgres role on the branch (``role_id = gor-<sp>``,
-    ``postgres_role`` = the SP client-id UUID). Best-effort: a failure is a warning, not an abort
-    — without the role the app's history simply stays off at runtime (start_history fails safe)."""
+    ``postgres_role`` = the SP client-id UUID). Raises ValueError on a hard failure (missing SP id,
+    or a non-conflict create error) so the caller can isolate it and fall back to a truly stateless
+    app; an already-existing role is reuse, not failure."""
     if not sp_client_id:
-        print("  (warning) the app's service-principal id is not known yet; the Postgres role "
-              "was not created, so this preview may run stateless")
-        return
+        raise ValueError("the app's service-principal id is not known, so the Postgres role "
+                         "cannot be created")
     role_id = _pg_role_id(sp_client_id)
     name = f"{branch}/roles/{role_id}"
     if _pg_get_json("get-role", name, env, auth_args) is not None:
@@ -569,9 +593,9 @@ def _ensure_sp_postgres_role(branch, sp_client_id, env, auth_args):
     print(f"  create SP Postgres role {name}")
     r = _run(["databricks", "postgres", "create-role", branch, "--role-id", role_id, "--json", body,
               *auth_args], env, capture=True, timeout=LAKEBASE_CALL_TIMEOUT)
-    if r.returncode and "already exists" not in (r.stdout + r.stderr).lower():
-        print(f"  (warning) could not create the SP Postgres role: "
-              f"{(r.stderr or r.stdout).strip()[:160]}; the preview may run stateless until it exists")
+    if r.returncode and not any(s in (r.stdout + r.stderr).lower() for s in _PG_ALREADY_EXISTS):
+        raise ValueError(f"could not create the SP Postgres role: "
+                         f"{(r.stderr or r.stdout).strip()[:160] or 'create-role failed'}")
 
 
 def _attached_lakebase_branch(app):
@@ -582,29 +606,93 @@ def _attached_lakebase_branch(app):
     return ""
 
 
-def _attach_lakebase_to_existing(app_name, existing_app, resource, env, auth_args):
-    """Merge the ``lakebase-db`` resource into an existing app's resources (keeping the rest) via
-    ``apps update``. Returns True on success. Best-effort: a failure warns and returns False (the
-    preview then runs stateless). Mirrors post_deploy._update_resources' merge."""
-    resources = []
-    for res in (existing_app.get("resources") or []):
+def _resources_without_lakebase(app):
+    """The app's resources with any ``lakebase-db`` removed, shaped for an ``apps update`` body
+    (so every OTHER resource — notably sql-warehouse — is preserved on attach/detach)."""
+    out = []
+    for res in ((app or {}).get("resources") or []):
         if res.get("name") == "lakebase-db":
             continue
         item = {"name": res["name"]}
         for key in ("sql_warehouse", "database", "postgres", "secret", "serving_endpoint", "job"):
             if res.get(key) is not None:
                 item[key] = res[key]
-        resources.append(item)
-    resources.append(resource)
+        out.append(item)
+    return out
+
+
+def _apps_update_resources(app_name, resources, env, auth_args):
+    """Set the app's resources via ``apps update`` (also re-asserts user_api_scopes). Returns True
+    on success. Mirrors post_deploy._update_resources' merge (update_mask replaces the array)."""
     payload = json.dumps({"resources": resources, "user_api_scopes": ["sql"]})
     r = _run(["databricks", "apps", "update", app_name, "--json", payload, *auth_args],
              env, capture=True)
     if r.returncode:
-        print(f"  (warning) could not attach the lakebase-db resource: "
-              f"{(r.stderr or r.stdout).strip()[:160]}; the preview will run stateless")
+        print(f"  (warning) apps update (resources) failed: {(r.stderr or r.stdout).strip()[:160]}")
         return False
-    print("  attached the lakebase-db resource (Autoscaling postgres shape)")
     return True
+
+
+def _attach_lakebase(app_name, app, resource, env, auth_args):
+    """Merge the ``lakebase-db`` resource into the app's resources (keeping the rest). Raises
+    ValueError on failure so the caller isolates it and detaches to a stateless app."""
+    if not _apps_update_resources(app_name, _resources_without_lakebase(app) + [resource],
+                                  env, auth_args):
+        raise ValueError("could not attach the lakebase-db resource")
+    print("  attached the lakebase-db resource (Autoscaling postgres shape)")
+
+
+def _ensure_lakebase_detached(app_name, app, env, auth_args):
+    """Make the app genuinely stateless: if a ``lakebase-db`` resource is attached, remove it (so
+    opt-out and failed-provisioning redeploys never leave history silently ON). No-op when none is
+    attached. Best-effort (warns on failure); never raises."""
+    if not _attached_lakebase_branch(app):
+        return
+    if _apps_update_resources(app_name, _resources_without_lakebase(app), env, auth_args):
+        print("  detached the lakebase-db resource (stateless)")
+    else:
+        print("  (warning) could not detach the existing lakebase-db resource; history may remain on")
+
+
+def _reconcile_preview_lakebase(app_name, app, project_id, slug, lakebase_on, env, auth_args):
+    """Bring the app to the intended history state, FAILURE-ISOLATED (never raises) so the git
+    deploy always runs and the app always reaches RUNNING.
+
+    Returns True when the lakebase-db resource is attached (history on), False when the app is left
+    stateless. Runs BEFORE compute starts, so the SP's Postgres role and the attached resource are
+    both in place before the start-time git auto-deploy.
+
+    - Opt-out (lakebase_on False): ensure NO lakebase-db remains (detach if present) -> stateless.
+    - On: provision project/branch/endpoint/database, create the SP role, attach the resource. ANY
+      error -> warn, detach any lakebase-db (so a failed provision never leaves history silently
+      on), and return False (stateless). The deploy continues regardless."""
+    if not lakebase_on:
+        print("[Lakebase] disabled for this preview (--no-lakebase / PREVIEW_LAKEBASE=off); "
+              "ensuring the app is stateless")
+        _ensure_lakebase_detached(app_name, app, env, auth_args)
+        return False
+    source_branch = (env.get("PREVIEW_LAKEBASE_SOURCE_BRANCH") or DEFAULT_LAKEBASE_SOURCE_BRANCH).strip()
+    ttl = (env.get("PREVIEW_LAKEBASE_BRANCH_TTL") or "").strip()
+    try:
+        prov = _provision_preview_lakebase(project_id, slug, env, auth_args,
+                                           source_branch_id=source_branch, ttl=ttl)
+        # Role BEFORE compute start (before the git auto-deploy) so the first container can log in.
+        # Prefer the SP id already in hand (the create response / live app); only if it is missing
+        # re-read it (a last resort — some CLI `--no-wait` create outputs may omit it).
+        sp = _sp_client_id(app) or _sp_client_id(_get_app(app_name, env, auth_args))
+        _ensure_sp_postgres_role(prov["branch"], sp, env, auth_args)
+        _attach_lakebase(app_name, app, _lakebase_postgres_resource(prov), env, auth_args)
+        return True
+    except (ValueError, OSError) as exc:
+        print(f"  (warning) Lakebase setup failed ({exc}); the preview will run STATELESS "
+              "(history off). The app itself is unaffected.")
+        # Never leave a half-attached resource: detach so the app is genuinely stateless.
+        try:
+            _ensure_lakebase_detached(app_name, _get_app(app_name, env, auth_args) or app,
+                                      env, auth_args)
+        except (ValueError, OSError):
+            pass
+        return False
 
 
 def _is_safe_preview_branch(branch, slug):
@@ -648,20 +736,6 @@ def _resolve_lakebase_project(args, env):
     chosen = (getattr(args, "lakebase_project", None) or env.get("PREVIEW_LAKEBASE_PROJECT")
               or DEFAULT_LAKEBASE_PROJECT)
     return _pg_id(chosen.strip() or DEFAULT_LAKEBASE_PROJECT)
-
-
-def _try_provision_preview_lakebase(project_id, slug, env, auth_args):
-    """Provision per-PR Lakebase, degrading to stateless (return None) on any provisioning error
-    rather than aborting the deploy."""
-    source_branch = (env.get("PREVIEW_LAKEBASE_SOURCE_BRANCH") or DEFAULT_LAKEBASE_SOURCE_BRANCH).strip()
-    ttl = (env.get("PREVIEW_LAKEBASE_BRANCH_TTL") or "").strip()
-    try:
-        return _provision_preview_lakebase(project_id, slug, env, auth_args,
-                                           source_branch_id=source_branch, ttl=ttl)
-    except (ValueError, OSError) as exc:
-        print(f"  (warning) Lakebase provisioning failed ({exc}); the preview will run STATELESS "
-              "(history off). The app itself is unaffected.")
-        return None
 
 
 def main(argv=None):
@@ -736,14 +810,15 @@ def main(argv=None):
         project_id = _resolve_lakebase_project(args, env)
 
         if args.action == "destroy":
-            # Discover the per-PR Lakebase branch to delete BEFORE deleting the app (the app's
-            # lakebase-db resource names it authoritatively). Fall back to the derived name when
-            # the app is already gone / stateless, so teardown still cleans a branch left by a
-            # degraded deploy. Never derive when Lakebase is opted out for this invocation.
+            # Teardown ALWAYS reaps the per-PR branch, so branches never leak (the sweeper and
+            # manual teardown both depend on this) — --no-lakebase is a DEPLOY-only concept.
+            # Discover the branch from the app's lakebase-db resource (authoritative) BEFORE
+            # deleting the app; fall back to the derived name when the app is gone / stateless /
+            # left a branch from a degraded deploy. The guard below ensures only a gor-pr-<slug>
+            # branch is ever deleted, never the shared project.
             existing = _get_app(app_name, env, auth_args)
-            branch_to_delete = _attached_lakebase_branch(existing) if existing else ""
-            if not branch_to_delete and lakebase_on:
-                branch_to_delete = _preview_branch_name(project_id, slug)
+            branch_to_delete = (_attached_lakebase_branch(existing) if existing else "") \
+                or _preview_branch_name(project_id, slug)
             if not args.yes:
                 if not sys.stdin.isatty():
                     parser.error("Refusing to delete without confirmation in a non-interactive shell; "
@@ -789,8 +864,9 @@ def main(argv=None):
                 raise ValueError("GIT_CREDENTIAL_ID must be a numeric Databricks Git-credential id.")
             body["git_repository"]["caller_credential_id"] = int(cred)
 
-        lakebase_prov = None
-        role_pending = False  # new-app SP role is created after create (SP id known only then)
+        # `app_for_reconcile` is the app object the Lakebase reconcile reads (its SP id + current
+        # resources): the live app for a redeploy, or the `apps create` response for a new app.
+        app_for_reconcile = None
         existing = _get_app(app_name, env, auth_args)
         if existing is not None:
             # Validate the live config before redeploying, so we never (a) run a Git deploy against
@@ -828,35 +904,32 @@ def main(argv=None):
                     f"and redeploy, or set WAREHOUSE_ID={have_wh} to reuse the existing warehouse.")
             print(f"{app_name} exists with a matching Git source; redeploying branch {git_branch} "
                   "(server-side build)")
-            # Per-PR Lakebase (best-effort): provision the branch, merge the lakebase-db resource
-            # into the existing app, and ensure the SP's Postgres role — all BEFORE the git deploy,
-            # so the (single) server-side build+start comes up with history on. The app's SP id is
-            # already in `existing`. A failure anywhere degrades to stateless (never aborts).
-            lakebase_prov = _try_provision_preview_lakebase(project_id, slug, env, auth_args) if lakebase_on else None
-            if lakebase_prov:
-                _attach_lakebase_to_existing(app_name, existing,
-                                             _lakebase_postgres_resource(lakebase_prov), env, auth_args)
-                _ensure_sp_postgres_role(lakebase_prov["branch"], _sp_client_id(existing), env, auth_args)
+            app_for_reconcile = existing  # has the SP id + current resources already
         else:
-            # Per-PR Lakebase (best-effort): provision BEFORE create so the lakebase-db resource is
-            # part of the create body (git `apps deploy` only triggers a code build, so a resource
-            # set at create persists through it — unlike `bundle deploy`, which reconciles from
-            # databricks.yml; a post-deploy confirm below warns if it is ever stripped). A failure
-            # degrades to stateless. The SP's Postgres role is created AFTER create (the SP id is
-            # known only then) but BEFORE the deploy, so the app can log in on its first start.
-            lakebase_prov = _try_provision_preview_lakebase(project_id, slug, env, auth_args) if lakebase_on else None
-            if lakebase_prov:
-                body["resources"].append(_lakebase_postgres_resource(lakebase_prov))
-                role_pending = True  # the SP id is known only after create (see below)
-            # No positional app-name with --json (the CLI rejects it — `name` is in the body).
+            # The create body carries only the SQL warehouse; the lakebase-db resource is attached
+            # (or any stale one detached) by the reconcile below, uniformly for new and existing
+            # apps. No positional app-name with --json (the CLI rejects it — `name` is in the body).
             # --no-compute creates the app config + service principal WITHOUT starting compute;
-            # --no-wait so create does not block waiting for an ACTIVE compute state (the app is
-            # deliberately left stopped). The single authoritative Git build+start is the explicit
-            # `apps deploy` below (no ambiguity about whether create deploys, no lock contention).
+            # --no-wait so create does not block waiting for an ACTIVE compute state. --output json
+            # so the create RESPONSE gives the SP client id for the role step (no extra apps get).
             print(f"Creating {app_name} from {git_url}@{git_branch} (source path '{APP_SOURCE_PATH}'); "
                   "the Databricks Apps platform builds the frontend server-side")
-            _run(["databricks", "apps", "create", "--no-compute", "--no-wait", "--json", json.dumps(body),
-                  *auth_args], env, check=True)
+            cr = _run(["databricks", "apps", "create", "--no-compute", "--no-wait", "--json",
+                       json.dumps(body), "--output", "json", *auth_args], env, capture=True, check=True)
+            try:
+                created = json.loads(cr.stdout) if cr.stdout.strip() else {}
+            except (ValueError, TypeError):
+                created = {}
+            # The new app currently has exactly the resources we just sent (warehouse only).
+            app_for_reconcile = {"service_principal_client_id": _sp_client_id(created),
+                                 "resources": body["resources"]}
+
+        # Reconcile per-PR Lakebase BEFORE compute starts, so the SP's Postgres role and the
+        # attached (or detached) resource are both in place before the start-time git auto-deploy.
+        # Fully failure-isolated: ANY error (provision/attach/role) degrades to a stateless app and
+        # the deploy still runs; opt-out or a failed provision leaves NO lakebase-db attached.
+        history_attached = _reconcile_preview_lakebase(app_name, app_for_reconcile, project_id, slug,
+                                                       lakebase_on, env, auth_args)
         # The app must be RUNNING before `apps deploy` (the CLI refuses otherwise, "Cannot deploy
         # app ... as it is not in RUNNING state"): start it and wait for compute ACTIVE. Idempotent
         # for an already-running existing preview (reconcile path).
@@ -866,11 +939,6 @@ def main(argv=None):
         # a stale prior SUCCEEDED while the new build is only pending).
         pre_ids = _deployment_ids(app_name, env, auth_args)
         _ensure_running(app_name, env, auth_args)
-        # New app: now that it exists (and the SP id is resolvable), create the SP's Postgres role
-        # BEFORE the tracked git deploy, so the deployed container can log in to Lakebase on start.
-        if role_pending and lakebase_prov:
-            _ensure_sp_postgres_role(lakebase_prov["branch"],
-                                     _sp_client_id(_get_app(app_name, env, auth_args)), env, auth_args)
         # Deploy from the Git ref — Databricks checks out the branch and runs the package.json
         # build server-side. Passing APP_NAME forces an API deploy (no local project build).
         # --no-wait: do not let the CLI run its own ~20-min blocking waiter; _wait_for_deployment
@@ -914,13 +982,13 @@ def main(argv=None):
         # Confirm the lakebase-db resource survived the deploy (git `apps deploy` should not strip
         # resources set at create/update). A mismatch does NOT abort — the preview still runs,
         # just stateless — but it surfaces the condition loudly for the operator to investigate.
-        if lakebase_on and lakebase_prov:
+        if history_attached:
             try:
                 attached = _attached_lakebase_branch(json.loads(app.stdout))
             except (ValueError, TypeError):
                 attached = ""
-            if attached == lakebase_prov["branch"]:
-                print(f"  Lakebase history enabled (branch {lakebase_prov['branch']})")
+            if attached:
+                print(f"  Lakebase history enabled (branch {attached})")
             else:
                 print("  (warning) the lakebase-db resource is not attached after deploy; the "
                       "preview is running STATELESS (history off). Inspect the app's resources.")

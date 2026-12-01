@@ -245,8 +245,10 @@ history is on by default**: a single dedicated, long-lived Lakebase Autoscaling 
 (`--lakebase-project` / `PREVIEW_LAKEBASE_PROJECT`, default `gor-previews`) is created-or-reused,
 and each preview gets its own cheap copy-on-write **branch** off it (`gor-pr-<slug>`) with its own
 database — so a preview exercises the app's per-user assessment/plan history. Pass `--no-lakebase`
-(or `PREVIEW_LAKEBASE=off`) for a pure-stateless preview (only a SQL warehouse resource). Lakebase
-provisioning is best-effort: if it fails the deploy still succeeds, running stateless. You need
+(or `PREVIEW_LAKEBASE=off`) for a pure-stateless **deploy** (only a SQL warehouse resource; any
+already-attached `lakebase-db` is detached). Lakebase provisioning is best-effort and
+**failure-isolated**: if anything fails (provision, attach, or role) the git deploy still runs and
+the app still reaches RUNNING — just stateless, with no `lakebase-db` left attached. You need
 permission to deploy Databricks Apps (and, for history, to create Lakebase projects/branches), CLI
 authentication, a SQL warehouse you can use in that same workspace, and the branch pushed to the
 repo (Databricks clones it to build). Resolving the branch from `--pr` needs the GitHub CLI (`gh`)
@@ -268,11 +270,13 @@ from the fork); otherwise it defaults to your `origin` remote. `--git-url` / `--
 override. If `gor-pr-<slug>` already exists, the deploy reconciles it: it redeploys the requested
 branch when the repo/provider/warehouse match, and otherwise stops with an actionable message
 (e.g. a legacy bundle-created preview with no Git source — destroy and redeploy). Destroy deletes
-the app **and the per-PR Lakebase branch + its database** (discovered from the app's `lakebase-db`
-resource, else derived from the slug) — but **never the shared project**, which other previews
-branch off. It is idempotent (tolerates an already-gone app or branch) and guarded so it can only
-ever delete a `gor-pr-<slug>` branch. Destroy needs no warehouse and prompts for confirmation unless
-`--yes` (alias `--auto-approve`) is passed (required for unattended/agent teardown).
+the app **and always reaps the per-PR Lakebase branch + its database** (discovered from the app's
+`lakebase-db` resource, else derived from the slug) — but **never the shared project**, which other
+previews branch off. `--no-lakebase` is a **deploy-only** concept: destroy reaps the branch
+regardless, so branches never leak (the sweeper and manual teardown both rely on this). It is
+idempotent (tolerates an already-gone app or branch) and guarded so it can only ever delete a
+`gor-pr-<slug>` branch. Destroy needs no warehouse and prompts for confirmation unless `--yes`
+(alias `--auto-approve`) is passed (required for unattended/agent teardown).
 
 `--profile` overrides `DATABRICKS_PROFILE`; if both are absent, normal CLI default auth applies,
 including `DATABRICKS_HOST` with credentials. No workspace or profile is built in. Optional env:

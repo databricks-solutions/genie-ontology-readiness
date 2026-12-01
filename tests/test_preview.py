@@ -247,6 +247,15 @@ def _mock(monkeypatch, env, *, existing=None, auth_ok=True, isatty=True, confirm
                 out = json.dumps(body)
         elif cmd[:3] == ["databricks", "apps", "create"]:
             created["done"] = True
+            try:
+                created_body = json.loads(cmd[cmd.index("--json") + 1])
+            except (ValueError, IndexError):
+                created_body = {}
+            # The create RESPONSE carries the SP client id and the resources just sent (the deploy
+            # flow reads the SP from here rather than an extra `apps get`).
+            out = json.dumps({"name": created_body.get("name", ""),
+                              "service_principal_client_id": sp_client_id,
+                              "resources": created_body.get("resources", [])})
         elif cmd[:3] == ["databricks", "apps", "start"]:
             started["done"] = True
             rc, err = start_rc, start_stderr
@@ -286,9 +295,9 @@ def _json_body(calls):
 
 def test_deploy_creates_git_app_built_server_side(monkeypatch, capsys):
     # A fresh `apps create --no-compute --no-wait` brings compute up in STARTING on its own.
-    # Lakebase is ON by default; the branch is attached via the postgres resource in the body.
+    # Lakebase is ON by default; the branch is attached via `apps update` before compute start.
     calls = _mock(monkeypatch, {"WAREHOUSE_ID": "wh-123"}, existing=None,
-                  compute_states=["STARTING", "ACTIVE"], pg_db_name="gor_pr_159")
+                  compute_states=["STARTING", "ACTIVE"])
     preview.main(["deploy", "--pr", "159", "--profile", "contributor"])
     cmds = _cmds(calls)
     # No local build, no bundle, no post_deploy — the platform builds the frontend server-side.
@@ -298,49 +307,61 @@ def test_deploy_creates_git_app_built_server_side(monkeypatch, capsys):
     # Orchestration: auth -> existence check -> create -> deploy(from git) -> share -> url.
     assert cmds[0] == ["databricks", "current-user", "me", "--profile", "contributor", "--output", "json"]
     # BLOCKING 1: no positional app name with --json (name is in the body). BLOCKING 2: --no-wait.
+    # --output json so the create response carries the SP client id for the role step.
     assert ["databricks", "apps", "create", "--no-compute", "--no-wait", "--json",
-            json.dumps(_json_body(calls)), "--profile", "contributor"] in [list(c) for c in cmds]
+            json.dumps(_json_body(calls)), "--output", "json", "--profile", "contributor"] in [list(c) for c in cmds]
     assert all("gor-pr-159" not in c for c in cmds if c[:3] == ["databricks", "apps", "create"])
     deploy = next(c for c in cmds if c[:3] == ["databricks", "apps", "deploy"])
     # --no-wait: the CLI must not run its own blocking waiter; our bounded poll is the authority.
     assert deploy == ["databricks", "apps", "deploy", "gor-pr-159", "--git-branch", "pr-head-branch",
                       "--git-source-code-path", "app", "--no-wait", "--output", "json",
                       "--profile", "contributor"]
-    # A fresh create is already STARTING, so the app is NOT started again; the deploy path just
-    # polls compute to ACTIVE (a readiness `apps get`) before the deploy.
+    # A fresh create is already STARTING, so the app is NOT started again.
     assert all(c[:3] != ["databricks", "apps", "start"] for c in cmds)
     i_create = next(i for i, c in enumerate(cmds) if c[:3] == ["databricks", "apps", "create"])
     i_deploy = next(i for i, c in enumerate(cmds) if c[:3] == ["databricks", "apps", "deploy"])
     assert i_create < i_deploy
-    assert any(c[:3] == ["databricks", "apps", "get"] for c in cmds[i_create + 1:i_deploy])
     assert any(c[:3] == ["databricks", "apps", "update-permissions"] for c in cmds)
     body = _json_body(calls)
     assert body["name"] == "gor-pr-159"
     assert body["git_repository"] == {"url": REPO_GIT_URL, "provider": "gitHub", "auto_deploy": False}
     assert body["git_source"] == {"branch": "pr-head-branch", "source_code_path": "app"}
-    # The warehouse is first; Lakebase-on appends the postgres lakebase-db resource. `database` is
-    # the database RESOURCE PATH (never a Postgres name) — the running app resolves the underscore
-    # name itself, so the databricks-postgres trap is never hit by a rendered value here.
-    assert body["resources"][0] == {"name": "sql-warehouse",
-                                     "sql_warehouse": {"id": "wh-123", "permission": "CAN_USE"}}
-    assert body["resources"][1] == {
-        "name": "lakebase-db",
-        "postgres": {"branch": "projects/gor-previews/branches/gor-pr-159",
-                     "database": "projects/gor-previews/branches/gor-pr-159/databases/gor-pr-159",
-                     "permission": "CAN_CONNECT_AND_CREATE"}}
+    # The create body is warehouse-only; the lakebase-db resource is attached afterwards via
+    # `apps update` (uniform for new + existing apps), BEFORE compute starts.
+    assert body["resources"] == [{"name": "sql-warehouse",
+                                  "sql_warehouse": {"id": "wh-123", "permission": "CAN_USE"}}]
     assert body["user_api_scopes"] == ["sql"]
     assert "caller_credential_id" not in body["git_repository"]
-    # The dedicated project is created-or-reused, a per-PR branch/endpoint/database created off it,
-    # and the SP's Postgres role (gor-<sp>, postgres_role = the SP UUID) created before deploy.
+    update = next(c for c in cmds if c[:3] == ["databricks", "apps", "update"])
+    payload = json.loads(update[update.index("--json") + 1])
+    lb = next(r for r in payload["resources"] if r["name"] == "lakebase-db")
+    # `database` is the database RESOURCE PATH (never a Postgres name) — the running app resolves
+    # the underscore name itself, so the databricks-postgres trap is never hit by a rendered value.
+    assert lb["postgres"] == {"branch": "projects/gor-previews/branches/gor-pr-159",
+                              "database": "projects/gor-previews/branches/gor-pr-159/databases/gor-pr-159",
+                              "permission": "CAN_CONNECT_AND_CREATE"}
+    assert any(r["name"] == "sql-warehouse" for r in payload["resources"])  # warehouse preserved
+    # Dedicated project created-or-reused; per-PR branch/endpoint/database created off it.
     assert ["databricks", "postgres", "create-project", "gor-previews"] in [c[:4] for c in cmds]
     assert any(c[:3] == ["databricks", "postgres", "create-branch"]
                and c[3] == "projects/gor-previews" and c[4] == "gor-pr-159" for c in cmds)
+    # create-database carries the required `database` body: spec.postgres_database = the UNDERSCORE
+    # Postgres name (hyphenated --database-id alone is rejected). Resource id stays hyphenated.
+    cdb = next(c for c in cmds if c[:3] == ["databricks", "postgres", "create-database"])
+    assert cdb[3] == "projects/gor-previews/branches/gor-pr-159"
+    assert "--database-id" in cdb and cdb[cdb.index("--database-id") + 1] == "gor-pr-159"
+    assert json.loads(cdb[cdb.index("--json") + 1]) == {"spec": {"postgres_database": "gor_pr_159"}}
+    # SP role (gor-<sp>, postgres_role = the SP UUID) created BEFORE compute start (F): role create
+    # precedes any `apps start` — here there is no start (fresh create is STARTING), but it must
+    # precede the deploy and be on the branch.
     role = next(c for c in cmds if c[:3] == ["databricks", "postgres", "create-role"])
     assert role[3] == "projects/gor-previews/branches/gor-pr-159"
     assert "gor-sp-abc-123" in role and json.dumps(
         {"spec": {"identity_type": "SERVICE_PRINCIPAL", "postgres_role": "sp-abc-123",
                   "auth_method": "LAKEBASE_OAUTH_V1"}}) in role
-    # No app.yaml rendering and no Postgres database NAME passed to the attach (resource path only).
+    i_role = next(i for i, c in enumerate(cmds) if c[:3] == ["databricks", "postgres", "create-role"])
+    assert i_role < i_deploy  # role before the tracked git deploy
+    # No app.yaml rendering and no Postgres database NAME rendered into env anywhere.
     assert all("LAKEBASE_DATABASE" not in " ".join(c) for c in cmds)
     assert capsys.readouterr().out.rstrip().endswith("https://preview.example.test")
 
@@ -771,12 +792,15 @@ def test_destroy_uses_attached_branch_over_derived(monkeypatch):
     assert delb[3] == "projects/custom-proj/branches/gor-pr-159"
 
 
-def test_destroy_no_lakebase_skips_branch_deletion(monkeypatch):
-    """--no-lakebase destroy deletes only the app; no branch is derived or deleted."""
+def test_destroy_always_deletes_branch_even_with_no_lakebase(monkeypatch):
+    """BLOCKING D: --no-lakebase is DEPLOY-only. Destroy ALWAYS reaps the per-PR branch so branches
+    never leak (the sweeper and manual teardown depend on this), even when --no-lakebase is passed
+    and even when the app is already gone (derived branch)."""
     calls = _mock(monkeypatch, {}, existing=None)  # app already gone
     preview.main(["destroy", "--pr", "159", "--yes", "--no-lakebase"])
-    cmds = _cmds(calls)
-    assert all(c[:3] != ["databricks", "postgres", "delete-branch"] for c in cmds)
+    delb = next(c for c in _cmds(calls) if c[:3] == ["databricks", "postgres", "delete-branch"])
+    assert delb[3] == "projects/gor-previews/branches/gor-pr-159"
+    assert all(c[:3] != ["databricks", "postgres", "delete-project"] for c in _cmds(calls))
 
 
 def test_destroy_tolerates_already_gone_branch(monkeypatch, capsys):
@@ -819,13 +843,26 @@ def test_deploy_custom_project_name(monkeypatch):
     calls = _mock(monkeypatch, {"WAREHOUSE_ID": "wh"}, existing=None,
                   compute_states=["STARTING", "ACTIVE"])
     preview.main(["deploy", "--pr", "159", "--lakebase-project", "my-gor-previews"])
-    body = _json_body(calls)
-    assert body["resources"][1]["postgres"]["branch"] == "projects/my-gor-previews/branches/gor-pr-159"
+    update = next(c for c in _cmds(calls) if c[:3] == ["databricks", "apps", "update"])
+    payload = json.loads(update[update.index("--json") + 1])
+    lb = next(r for r in payload["resources"] if r["name"] == "lakebase-db")
+    assert lb["postgres"]["branch"] == "projects/my-gor-previews/branches/gor-pr-159"
+
+
+def test_deploy_role_created_before_compute_start(monkeypatch):
+    """F: the SP Postgres role is created BEFORE the app's compute is started (so the start-time
+    git auto-deploy's container already has a role to log in with)."""
+    calls = _mock(monkeypatch, {"WAREHOUSE_ID": "wh"}, existing=None, compute_states=["STOPPED", "ACTIVE"])
+    preview.main(["deploy", "--pr", "159"])
+    cmds = _cmds(calls)
+    i_role = next(i for i, c in enumerate(cmds) if c[:3] == ["databricks", "postgres", "create-role"])
+    i_start = next(i for i, c in enumerate(cmds) if c[:3] == ["databricks", "apps", "start"])
+    assert i_role < i_start
 
 
 def test_deploy_opt_out_is_stateless(monkeypatch):
-    """--no-lakebase yields a pure-stateless preview: only the sql-warehouse resource, and NO
-    Lakebase provisioning calls at all."""
+    """--no-lakebase yields a pure-stateless preview: warehouse-only create body and NO Lakebase
+    provisioning calls (nothing is attached on a fresh app, so no detach is needed either)."""
     calls = _mock(monkeypatch, {"WAREHOUSE_ID": "wh"}, existing=None,
                   compute_states=["STARTING", "ACTIVE"])
     preview.main(["deploy", "--pr", "159", "--no-lakebase"])
@@ -833,6 +870,7 @@ def test_deploy_opt_out_is_stateless(monkeypatch):
     assert body["resources"] == [{"name": "sql-warehouse",
                                   "sql_warehouse": {"id": "wh", "permission": "CAN_USE"}}]
     assert all(c[:2] != ["databricks", "postgres"] for c in _cmds(calls))
+    assert all(c[:3] != ["databricks", "apps", "update"] for c in _cmds(calls))  # nothing to detach
 
 
 def test_deploy_opt_out_via_env_is_stateless(monkeypatch):
@@ -845,9 +883,25 @@ def test_deploy_opt_out_via_env_is_stateless(monkeypatch):
     assert all(c[:2] != ["databricks", "postgres"] for c in _cmds(calls))
 
 
+def test_deploy_opt_out_detaches_existing_lakebase(monkeypatch, capsys):
+    """BLOCKING C: --no-lakebase on an app that ALREADY has a lakebase-db resource DETACHES it, so
+    the redeployed app is genuinely stateless (history does not silently stay on)."""
+    calls = _mock(monkeypatch, {"WAREHOUSE_ID": "wh"}, existing=True,
+                  attached_branch="projects/gor-previews/branches/gor-pr-159")
+    preview.main(["deploy", "--pr", "159", "--no-lakebase"])
+    cmds = _cmds(calls)
+    update = next(c for c in cmds if c[:3] == ["databricks", "apps", "update"])
+    payload = json.loads(update[update.index("--json") + 1])
+    assert all(r["name"] != "lakebase-db" for r in payload["resources"])  # detached
+    assert any(r["name"] == "sql-warehouse" for r in payload["resources"])  # warehouse kept
+    assert all(c[:2] != ["databricks", "postgres"] for c in cmds)  # no provisioning when off
+    assert "detached" in capsys.readouterr().out
+
+
 def test_deploy_lakebase_provisioning_failure_degrades_to_stateless(monkeypatch, capsys):
-    """A Lakebase provisioning error (e.g. create-branch fails) degrades to a STATELESS preview:
-    the app is still created (warehouse only) and deployed, no lakebase-db resource, exit 0."""
+    """BLOCKING B/C: a Lakebase provisioning error (create-branch fails) degrades to a STATELESS
+    preview — the app is still created (warehouse only) and the git deploy still runs, exit 0, and
+    NO lakebase-db resource is left attached."""
     calls = _mock(monkeypatch, {"WAREHOUSE_ID": "wh"}, existing=None,
                   compute_states=["STARTING", "ACTIVE"],
                   pg_fail=lambda c: c[:3] == ["databricks", "postgres", "create-branch"])
@@ -856,8 +910,37 @@ def test_deploy_lakebase_provisioning_failure_degrades_to_stateless(monkeypatch,
     assert body["resources"] == [{"name": "sql-warehouse",
                                   "sql_warehouse": {"id": "wh", "permission": "CAN_USE"}}]
     out = capsys.readouterr().out
-    assert "Lakebase provisioning failed" in out
+    assert "Lakebase setup failed" in out
     assert out.rstrip().endswith("https://preview.example.test")  # deploy still succeeded
+    assert any(c[:3] == ["databricks", "apps", "deploy"] for c in _cmds(calls))
+
+
+def test_deploy_attach_timeout_degrades_to_stateless(monkeypatch, capsys):
+    """BLOCKING B: a timeout (TimeoutExpired -> ValueError in _run) during the lakebase-db ATTACH
+    (apps update) is isolated — it does NOT abort; the git deploy still runs and the app reaches
+    RUNNING (exit 0, URL printed)."""
+    def hang(cmd):
+        return cmd[:3] == ["databricks", "apps", "update"]
+    calls = _mock(monkeypatch, {"WAREHOUSE_ID": "wh"}, existing=None,
+                  compute_states=["STARTING", "ACTIVE"], hang=hang)
+    preview.main(["deploy", "--pr", "159"])
+    out = capsys.readouterr().out
+    assert "Lakebase setup failed" in out
+    assert out.rstrip().endswith("https://preview.example.test")
+    assert any(c[:3] == ["databricks", "apps", "deploy"] for c in _cmds(calls))
+
+
+def test_deploy_role_timeout_degrades_to_stateless(monkeypatch, capsys):
+    """BLOCKING B: a timeout during SP-role creation is isolated the same way — stateless, exit 0,
+    git deploy still runs."""
+    def hang(cmd):
+        return cmd[:3] == ["databricks", "postgres", "create-role"]
+    calls = _mock(monkeypatch, {"WAREHOUSE_ID": "wh"}, existing=None,
+                  compute_states=["STARTING", "ACTIVE"], hang=hang)
+    preview.main(["deploy", "--pr", "159"])
+    out = capsys.readouterr().out
+    assert "Lakebase setup failed" in out
+    assert out.rstrip().endswith("https://preview.example.test")
     assert any(c[:3] == ["databricks", "apps", "deploy"] for c in _cmds(calls))
 
 

@@ -124,8 +124,12 @@ running app resolves the endpoint, the underscore Postgres database name, and th
 attached resource itself (the `databricks-postgres` underscore-name trap stays a runtime concern,
 never rendered here). The app SP's Postgres role (`gor-<sp>`, `postgres_role` = the SP UUID) is
 created on the branch so the SP can log in and CREATE-and-own its history schema on the fresh
-database. Pass `--no-lakebase` (or `PREVIEW_LAKEBASE=off`) for a stateless preview (only a SQL
-warehouse resource); provisioning is best-effort and degrades to stateless rather than aborting.
+database. Pass `--no-lakebase` (or `PREVIEW_LAKEBASE=off`) for a stateless **deploy** (only a SQL
+warehouse resource; any already-attached `lakebase-db` is detached, so opt-out and failed-provision
+redeploys never leave history silently on). Lakebase setup is **failure-isolated**: any error
+(provision, attach, or role) degrades to a stateless app — the git deploy still runs and the app
+still reaches RUNNING. The resource attach + SP role both happen BEFORE compute starts (so the
+start-time git auto-deploy container already has its role).
 You need permission to deploy Databricks Apps (and, for history, to create Lakebase
 projects/branches), CLI authentication, a SQL warehouse you can use in that same workspace, and
 the branch pushed to the repo (Databricks clones it to build). Resolving the branch from `--pr`
@@ -151,10 +155,11 @@ opaquely. This path does NOT use `post_deploy.py` or the DABs bundle — there i
 target, no `app/frontend/dist` artifact, and no local build (the Lakebase branching helpers mirror
 `post_deploy.py`'s create-or-reuse/role/underscore-name logic natively on preview.py's own `_run`
 seam rather than importing it, so dev/stg/prod behaviour is unchanged). Destroy deletes the app
-**and only the per-PR Lakebase branch + its database** (discovered from the app's `lakebase-db`
-resource, else derived from the slug) — **never the shared project** — idempotently and guarded to a
-`gor-pr-<slug>` branch. It prompts for confirmation unless `--yes` (alias `--auto-approve`) is passed
-(required for unattended/agent teardown).
+**and ALWAYS reaps the per-PR Lakebase branch + its database** (discovered from the app's
+`lakebase-db` resource, else derived from the slug) — **never the shared project** — idempotently
+and guarded to a `gor-pr-<slug>` branch. `--no-lakebase` is deploy-only; destroy reaps the branch
+regardless so branches never leak. It prompts for confirmation unless `--yes` (alias
+`--auto-approve`) is passed (required for unattended/agent teardown).
 
 `--profile` overrides `DATABRICKS_PROFILE`; if both are absent, normal CLI default auth applies,
 including `DATABRICKS_HOST` with credentials. No workspace or profile is built in. Optional env:
