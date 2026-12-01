@@ -4,6 +4,9 @@
   "main": "dist/server.js",
   "type": "module",
   "packageManager": "npm@11.19.1",
+  "engines": {
+    "node": ">=20.19.0"
+  },
   "scripts": {
     "start": "NODE_ENV=production node --env-file-if-exists=./.env ./dist/server.js",
     "dev": "NODE_ENV=development tsx watch --tsconfig ./tsconfig.server.json --env-file-if-exists=./.env ./server/server.ts",

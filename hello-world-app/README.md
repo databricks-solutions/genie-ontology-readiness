@@ -53,7 +53,7 @@ hello-world-app/
 
 ## Prerequisites
 
-- Node.js 18+ and npm
+- Node.js 20.19+ and npm
 - Databricks CLI `>= v1.20.0`, authenticated to the target workspace
 - A running SQL Warehouse
 
