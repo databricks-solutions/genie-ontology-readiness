@@ -106,7 +106,7 @@ def _run(cmd, env, *, capture=False, check=False, timeout=None):
     try:
         return subprocess.run(cmd, cwd=ROOT, env=env, text=True, capture_output=capture,
                               check=check,
-                              timeout=DEFAULT_CALL_TIMEOUT if timeout is None else max(1, int(timeout)))
+                              timeout=DEFAULT_CALL_TIMEOUT if timeout is None else timeout)
     except subprocess.TimeoutExpired as exc:
         raise ValueError(f"'{' '.join(cmd[:3])} …' did not return within {int(exc.timeout)}s "
                          f"(the CLI call hung); aborting.") from exc
@@ -201,14 +201,31 @@ def _compute_state(app):
     return ((app.get("compute_status") or {}).get("state") or "").upper()
 
 
-def _deployment_state(app):
-    """The active deployment's state (e.g. IN_PROGRESS/SUCCEEDED/FAILED/CANCELLED), upper-cased."""
-    return (((app.get("active_deployment") or {}).get("status") or {}).get("state") or "").upper()
+def _deployment_ids(app_name, env, auth_args, *, timeout=None):
+    """Set of existing deployment ids from `apps list-deployments` (empty set on any failure).
+    Used to snapshot before/after a deploy so the NEW deployment can be identified by difference,
+    never by trusting whatever active_deployment happens to be (which may be a stale prior one)."""
+    r = _run(["databricks", "apps", "list-deployments", app_name, *auth_args, "--output", "json"],
+             env, capture=True, timeout=timeout)
+    if r.returncode:
+        return set()
+    try:
+        data = json.loads(r.stdout)
+    except (ValueError, TypeError):
+        return set()
+    items = data if isinstance(data, list) else (
+        data.get("deployments") or data.get("app_deployments") or [])
+    return {d.get("deployment_id") for d in items
+            if isinstance(d, dict) and d.get("deployment_id")}
 
 
-def _active_deployment_id(app):
-    """The id of the app's current active deployment, or "" if none."""
-    return (app.get("active_deployment") or {}).get("deployment_id") or ""
+def _new_deployment_id(app_name, env, auth_args, pre_ids, *, timeout=None):
+    """The id of the deployment that appeared AFTER pre_ids was snapshotted — i.e. the one this
+    deploy (or the start-time auto-deploy) created. Returns "" when it cannot be determined
+    unambiguously (zero or more than one new id), so the caller FAILS CLOSED instead of tracking
+    a possibly-stale deployment."""
+    new = _deployment_ids(app_name, env, auth_args, timeout=timeout) - set(pre_ids)
+    return next(iter(new)) if len(new) == 1 else ""
 
 
 def _deploy_id_from_output(stdout):
@@ -231,6 +248,16 @@ def _deployment_status(app_name, deployment_id, env, auth_args, *, timeout=None)
         return ((json.loads(r.stdout) or {}).get("status") or {}).get("state", "").upper()
     except (ValueError, TypeError):
         return ""
+
+
+def _remaining_or_raise(deadline, message):
+    """Seconds left until deadline, recomputed NOW; raise the bounded-timeout error if none left.
+    Call immediately before each subprocess call and each sleep so a slow earlier call shrinks
+    the budget of the next one and the overall wall-clock deadline is honored exactly."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise ValueError(message)
+    return remaining
 
 
 def _benign_start_error(stderr):
@@ -272,14 +299,14 @@ def _ensure_running(app_name, env, auth_args):
     `--no-wait` stops the CLI from running its own ~20-min blocking waiter, so THIS loop is the
     single authority bounded by COMPUTE_READY_TIMEOUT — a stuck start can't exceed the budget."""
     deadline = time.monotonic() + COMPUTE_READY_TIMEOUT
+    expired = (f"{app_name} did not reach compute ACTIVE within {COMPUTE_READY_TIMEOUT}s; "
+               f"not deploying. Inspect: databricks apps get {app_name}.")
     started = False
     while True:
-        now = time.monotonic()
-        if now >= deadline:
-            raise ValueError(f"{app_name} did not reach compute ACTIVE within {COMPUTE_READY_TIMEOUT}s; "
-                             f"not deploying. Inspect: databricks apps get {app_name}.")
-        budget = max(1.0, min(DEFAULT_CALL_TIMEOUT, deadline - now))
-        state = _compute_state(_get_app(app_name, env, auth_args, timeout=budget) or {})
+        # Recompute the remaining budget immediately before each CLI call and each sleep, so a
+        # slow earlier call shrinks the next one and the total stays within COMPUTE_READY_TIMEOUT.
+        state = _compute_state(
+            _get_app(app_name, env, auth_args, timeout=_remaining_or_raise(deadline, expired)) or {})
         if state == "ACTIVE":
             return
         if state == "ERROR":
@@ -289,11 +316,11 @@ def _ensure_running(app_name, env, auth_args):
             started = True
             print(f"  starting {app_name} (compute STOPPED -> ACTIVE)")
             r = _run(["databricks", "apps", "start", app_name, "--no-wait", *auth_args],
-                     env, capture=True, timeout=budget)
+                     env, capture=True, timeout=_remaining_or_raise(deadline, expired))
             if r.returncode and not _benign_start_error(r.stderr):
                 raise ValueError(f"Could not start {app_name}: "
                                  f"{r.stderr.strip() or 'apps start failed'}")
-        time.sleep(max(0.0, min(POLL_INTERVAL, deadline - time.monotonic())))
+        time.sleep(min(POLL_INTERVAL, _remaining_or_raise(deadline, expired)))
 
 
 def _wait_for_deployment(app_name, deployment_id, env, auth_args):
@@ -304,21 +331,20 @@ def _wait_for_deployment(app_name, deployment_id, env, auth_args):
     SUCCEEDED counts (a stale older SUCCEEDED has a different id and is ignored); FAILED/CANCELLED
     raises; a build that never finishes raises on the wall-clock timeout instead of hanging."""
     deadline = time.monotonic() + DEPLOY_TIMEOUT
+    expired = (f"{app_name} deployment {deployment_id} did not finish within {DEPLOY_TIMEOUT}s. "
+               f"Inspect: databricks apps get-deployment {app_name} {deployment_id}.")
     while True:
-        now = time.monotonic()
-        if now >= deadline:
-            raise ValueError(f"{app_name} deployment {deployment_id} did not finish within "
-                             f"{DEPLOY_TIMEOUT}s. Inspect: databricks apps get-deployment "
-                             f"{app_name} {deployment_id}.")
-        budget = max(1.0, min(DEFAULT_CALL_TIMEOUT, deadline - now))
-        state = _deployment_status(app_name, deployment_id, env, auth_args, timeout=budget)
+        # Recompute the remaining budget immediately before each CLI call and each sleep, so the
+        # total build wait stays within DEPLOY_TIMEOUT inclusive of every poll and sleep.
+        state = _deployment_status(app_name, deployment_id, env, auth_args,
+                                   timeout=_remaining_or_raise(deadline, expired))
         if state == "SUCCEEDED":
             return
         if state in ("FAILED", "CANCELLED", "CANCELED"):
             raise ValueError(f"{app_name} deployment {deployment_id} finished in state {state}; the "
                              f"server-side build did not succeed, so the preview was not updated. "
                              f"Inspect: databricks apps get-deployment {app_name} {deployment_id}.")
-        time.sleep(max(0.0, min(POLL_INTERVAL, deadline - time.monotonic())))
+        time.sleep(min(POLL_INTERVAL, _remaining_or_raise(deadline, expired)))
 
 
 def main(argv=None):
@@ -458,6 +484,11 @@ def main(argv=None):
         # The app must be RUNNING before `apps deploy` (the CLI refuses otherwise, "Cannot deploy
         # app ... as it is not in RUNNING state"): start it and wait for compute ACTIVE. Idempotent
         # for an already-running existing preview (reconcile path).
+        # Snapshot existing deployment ids BEFORE anything that can create a new one (the
+        # start-time auto-deploy, or our explicit deploy), so the NEW deployment can be
+        # identified by difference rather than by trusting active_deployment (which can still be
+        # a stale prior SUCCEEDED while the new build is only pending).
+        pre_ids = _deployment_ids(app_name, env, auth_args)
         _ensure_running(app_name, env, auth_args)
         # Deploy from the Git ref — Databricks checks out the branch and runs the package.json
         # build server-side. Passing APP_NAME forces an API deploy (no local project build).
@@ -469,24 +500,26 @@ def main(argv=None):
                     *auth_args], env, capture=True)
         if dep.returncode:
             # A fresh git-source app auto-deploys on start, so our explicit deploy can race it.
-            # Tolerate ONLY "active deployment in progress" (track that in-flight deployment);
-            # any other error is a real failure and aborts.
+            # Tolerate ONLY "active deployment in progress"; any other error aborts. Track the
+            # genuinely new in-flight deployment (not in pre_ids), or fail closed.
             if not _deploy_already_in_progress(dep.stderr):
                 raise ValueError(f"Could not deploy {app_name}: "
                                  f"{dep.stderr.strip() or 'apps deploy failed'}")
             print("  a git deployment is already in progress (auto-triggered on start); "
-                  "tracking it to completion")
-            target_id = _active_deployment_id(_get_app(app_name, env, auth_args) or {})
+                  "tracking the new in-flight deployment")
+            target_id = _new_deployment_id(app_name, env, auth_args, pre_ids)
         else:
-            # Prefer the id the deploy just returned; fall back to the current active deployment.
+            # Prefer the id the deploy just returned (authoritative); only if absent, identify the
+            # new deployment by pre/post difference. NEVER fall back to a pre-existing id.
             target_id = (_deploy_id_from_output(dep.stdout)
-                         or _active_deployment_id(_get_app(app_name, env, auth_args) or {}))
-        if not target_id:
-            raise ValueError(f"Could not determine the deployment id to track for {app_name}. "
-                             f"Inspect: databricks apps list-deployments {app_name}.")
-        # Poll THAT specific deployment (not whatever active_deployment happens to be — an async
-        # (re)deploy can leave an older SUCCEEDED visible) to a terminal state: SUCCEEDED proceeds
-        # to share + URL; FAILED/CANCELLED fails loudly; a hung build is bounded by DEPLOY_TIMEOUT.
+                         or _new_deployment_id(app_name, env, auth_args, pre_ids))
+        if not target_id or target_id in pre_ids:
+            raise ValueError(f"Could not determine the NEW deployment id to track for {app_name} "
+                             f"(failing closed rather than reporting success for a possibly-stale "
+                             f"deployment). Inspect: databricks apps list-deployments {app_name}.")
+        # Poll THAT specific new deployment (never a stale active_deployment) to a terminal state:
+        # SUCCEEDED proceeds to share + URL; FAILED/CANCELLED fails loudly; a hung build is bounded
+        # by DEPLOY_TIMEOUT.
         _wait_for_deployment(app_name, target_id, env, auth_args)
 
         _share(app_name, env, auth_args)

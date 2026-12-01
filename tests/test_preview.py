@@ -70,7 +70,7 @@ def _mock(monkeypatch, env, *, existing=None, auth_ok=True, isatty=True, confirm
           pr_repo="genie-ontology-readiness", already_active=None, compute_states=None,
           start_rc=0, start_stderr="", deploy_rc=0, deploy_stderr="", new_deploy_id="dep-new",
           active_deploy_id=None, active_deploy_state="SUCCEEDED", deployment_states=None,
-          hang=None):
+          pre_deploy_ids=(), deploy_emits_id=True, reveal_new=True, hang=None):
     """Install a fake subprocess.run + stdin and return the recorded (cmd, kwargs) calls.
 
     existing: None -> the app does not exist (create path); True -> a default compatible
@@ -86,7 +86,12 @@ def _mock(monkeypatch, env, *, existing=None, auth_ok=True, isatty=True, confirm
     deployment_id = active_deploy_id (defaults to new_deploy_id) and status.state =
     active_deploy_state. `apps get-deployment <app> <id>` reports the next state from
     deployment_states (default ["SUCCEEDED"], last repeats) — this models the SPECIFIC tracked
-    deployment, independent of the (possibly stale) active_deployment. `apps start` returns
+    deployment, independent of the (possibly stale) active_deployment.
+
+    Deployment-id discovery: `apps list-deployments` returns pre_deploy_ids on the FIRST call
+    (the pre-deploy snapshot) and, on every later call, pre_deploy_ids + new_deploy_id when
+    reveal_new (modelling the new deployment appearing after the snapshot). `apps deploy` stdout
+    carries deployment_id = new_deploy_id only when deploy_emits_id. `apps start` returns
     start_rc/start_stderr. hang(cmd) -> raise TimeoutExpired to simulate a hung CLI call."""
     monkeypatch.setattr(preview.os, "environ", dict(env))
     monkeypatch.setattr(preview.sys.stdin, "isatty", lambda: isatty)
@@ -101,6 +106,7 @@ def _mock(monkeypatch, env, *, existing=None, auth_ok=True, isatty=True, confirm
     calls = []
     created = {"done": False}
     started = {"done": False}
+    snapshotted = {"done": False}
 
     def next_compute():
         if seq is None:
@@ -145,12 +151,21 @@ def _mock(monkeypatch, env, *, existing=None, auth_ok=True, isatty=True, confirm
                 base["active_deployment"] = {"deployment_id": active_id,
                                              "status": {"state": active_deploy_state}}
                 rc, out = 0, json.dumps(base)
+        elif cmd[:3] == ["databricks", "apps", "list-deployments"]:
+            ids = list(pre_deploy_ids)
+            if snapshotted["done"] and reveal_new:
+                ids = ids + [new_deploy_id]  # the new deployment appears AFTER the first snapshot
+            snapshotted["done"] = True
+            out = json.dumps([{"deployment_id": i} for i in ids])
         elif cmd[:3] == ["databricks", "apps", "get-deployment"]:
             rc, out = 0, json.dumps({"deployment_id": cmd[4], "status": {"state": next_deploy()}})
         elif cmd[:3] == ["databricks", "apps", "deploy"]:
             rc, err = deploy_rc, deploy_stderr
             if rc == 0:
-                out = json.dumps({"deployment_id": new_deploy_id, "status": {"state": "IN_PROGRESS"}})
+                body = {"status": {"state": "IN_PROGRESS"}}
+                if deploy_emits_id:
+                    body["deployment_id"] = new_deploy_id
+                out = json.dumps(body)
         elif cmd[:3] == ["databricks", "apps", "create"]:
             created["done"] = True
         elif cmd[:3] == ["databricks", "apps", "start"]:
@@ -383,20 +398,37 @@ def test_deploy_times_out_waiting_for_deployment(monkeypatch, capsys):
 
 def test_deploy_tolerates_active_deployment_in_progress(monkeypatch, capsys):
     """Fresh create+start auto-triggers a git deployment, so our explicit `apps deploy` races it
-    and errors "active deployment in progress". Benign: track that in-flight deployment to
+    and errors "active deployment in progress". Benign: identify the NEW in-flight deployment by
+    pre/post snapshot diff (a stale dep-old is present and must be ignored), track it to
     SUCCEEDED, then share + print the URL (exit 0)."""
     calls = _mock(monkeypatch, {"WAREHOUSE_ID": "wh"}, existing=None,
                   compute_states=["STARTING", "ACTIVE"], deploy_rc=1,
                   deploy_stderr=("Cannot deploy app gor-pr-159 as there is an active deployment "
                                  "in progress."),
-                  active_deploy_id="dep-auto", deployment_states=["IN_PROGRESS", "SUCCEEDED"])
+                  new_deploy_id="dep-new", pre_deploy_ids=["dep-old"],
+                  deployment_states=["IN_PROGRESS", "SUCCEEDED"])
     preview.main(["deploy", "--pr", "159"])
     cmds = _cmds(calls)
     assert any(c[:3] == ["databricks", "apps", "deploy"] for c in cmds)
     gd = [c for c in cmds if c[:3] == ["databricks", "apps", "get-deployment"]]
-    assert gd and all(c[4] == "dep-auto" for c in gd)  # tracked the in-flight auto-deploy id
+    assert gd and all(c[4] == "dep-new" for c in gd)  # the genuinely new id, never stale dep-old
     assert any(c[:3] == ["databricks", "apps", "update-permissions"] for c in cmds)
     assert capsys.readouterr().out.rstrip().endswith("https://preview.example.test")
+
+
+def test_deploy_in_progress_without_distinguishable_new_fails_closed(monkeypatch, capsys):
+    """Benign in-progress BUT the new in-flight deployment cannot be distinguished from the stale
+    prior one (reveal_new=False) -> FAIL CLOSED: no get-deployment of a stale id, no share/URL."""
+    calls = _mock(monkeypatch, {"WAREHOUSE_ID": "wh"}, existing=None,
+                  compute_states=["STARTING", "ACTIVE"], deploy_rc=1,
+                  deploy_stderr="Cannot deploy app gor-pr-159 as there is an active deployment in progress.",
+                  pre_deploy_ids=["dep-old"], reveal_new=False)
+    with pytest.raises(SystemExit) as exc:
+        preview.main(["deploy", "--pr", "159"])
+    assert exc.value.code != 0
+    assert "failing closed" in capsys.readouterr().err
+    assert all(c[:3] != ["databricks", "apps", "get-deployment"] for c in _cmds(calls))
+    assert all(c[:3] != ["databricks", "apps", "update-permissions"] for c in _cmds(calls))
 
 
 def test_deploy_other_deploy_error_aborts(monkeypatch, capsys):
@@ -427,6 +459,68 @@ def test_deploy_tracks_new_deployment_not_stale_active(monkeypatch, capsys):
     gd = [c for c in _cmds(calls) if c[:3] == ["databricks", "apps", "get-deployment"]]
     assert gd and all(c[4] == "dep-new" for c in gd)  # polled the submitted id, not the stale active
     assert all(c[:3] != ["databricks", "apps", "update-permissions"] for c in _cmds(calls))
+
+
+def test_deploy_success_without_output_id_tracks_new_not_stale(monkeypatch, capsys):
+    """Success path where `apps deploy` emits NO deployment_id and a stale OLD SUCCEEDED (dep-old)
+    is present. The script must NOT report success off the stale id: it identifies the NEW id by
+    pre/post snapshot diff and polls THAT."""
+    calls = _mock(monkeypatch, {"WAREHOUSE_ID": "wh"}, existing=True, deploy_emits_id=False,
+                  new_deploy_id="dep-new", pre_deploy_ids=["dep-old"],
+                  active_deploy_id="dep-old", active_deploy_state="SUCCEEDED",
+                  deployment_states=["IN_PROGRESS", "SUCCEEDED"])
+    preview.main(["deploy", "--pr", "159"])
+    cmds = _cmds(calls)
+    gd = [c for c in cmds if c[:3] == ["databricks", "apps", "get-deployment"]]
+    assert gd and all(c[4] == "dep-new" for c in gd)        # tracked the new id
+    assert all(c[4] != "dep-old" for c in gd)               # never the stale SUCCEEDED id
+    assert capsys.readouterr().out.rstrip().endswith("https://preview.example.test")
+
+
+def test_deploy_success_without_output_id_and_no_new_fails_closed(monkeypatch, capsys):
+    """Success path, no output deployment_id, and the new deployment is indistinguishable from a
+    stale one (reveal_new=False) -> FAIL CLOSED rather than reporting success off a stale id."""
+    calls = _mock(monkeypatch, {"WAREHOUSE_ID": "wh"}, existing=True, deploy_emits_id=False,
+                  new_deploy_id="dep-new", pre_deploy_ids=["dep-old"], reveal_new=False,
+                  active_deploy_id="dep-old", active_deploy_state="SUCCEEDED")
+    with pytest.raises(SystemExit) as exc:
+        preview.main(["deploy", "--pr", "159"])
+    assert exc.value.code != 0
+    assert "failing closed" in capsys.readouterr().err
+    assert all(c[:3] != ["databricks", "apps", "get-deployment"] for c in _cmds(calls))
+    assert all(c[:3] != ["databricks", "apps", "update-permissions"] for c in _cmds(calls))
+
+
+def test_ensure_running_recomputes_budget_per_call(monkeypatch):
+    """BLOCKING 2 (compute loop): the budget is recomputed before EACH call, so `apps start`
+    gets a SMALLER timeout than the `apps get` that preceded it (a slow get shrinks the start
+    budget), and the overall wait stays bounded by COMPUTE_READY_TIMEOUT."""
+    monkeypatch.setattr(preview, "COMPUTE_READY_TIMEOUT", 100)
+    calls = _mock(monkeypatch, {"WAREHOUSE_ID": "wh"}, existing=None,
+                  compute_states=["STOPPED", "ACTIVE"])
+    _fake_clock(monkeypatch, step=5.0)
+    preview.main(["deploy", "--pr", "159"])
+    cmds = [cmd for cmd, _ in calls]
+    i_start = next(i for i, c in enumerate(cmds) if c[:3] == ["databricks", "apps", "start"])
+    i_get = max(i for i, c in enumerate(cmds[:i_start]) if c[:3] == ["databricks", "apps", "get"])
+    start_to = calls[i_start][1]["timeout"]
+    get_to = calls[i_get][1]["timeout"]
+    assert 0 < start_to < get_to <= 100  # recomputed, strictly smaller, within the budget
+
+
+def test_wait_for_deployment_recomputes_budget_per_call(monkeypatch):
+    """BLOCKING 2 (deploy loop): successive get-deployment polls get strictly DECREASING timeouts
+    (remaining budget), and the wait stays bounded by DEPLOY_TIMEOUT."""
+    monkeypatch.setattr(preview, "DEPLOY_TIMEOUT", 100)
+    calls = _mock(monkeypatch, {"WAREHOUSE_ID": "wh"}, existing=True,
+                  deployment_states=["IN_PROGRESS", "IN_PROGRESS", "SUCCEEDED"])
+    _fake_clock(monkeypatch, step=5.0)
+    preview.main(["deploy", "--pr", "159"])
+    timeouts = [kw["timeout"] for cmd, kw in calls
+                if cmd[:3] == ["databricks", "apps", "get-deployment"]]
+    assert len(timeouts) >= 2
+    assert all(a > b for a, b in zip(timeouts, timeouts[1:]))  # strictly decreasing
+    assert all(0 < t <= 100 for t in timeouts)                 # within the budget
 
 
 def test_deploy_new_deployment_succeeds_prints_url(monkeypatch, capsys):
