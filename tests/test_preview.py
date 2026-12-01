@@ -70,7 +70,8 @@ def _mock(monkeypatch, env, *, existing=None, auth_ok=True, isatty=True, confirm
           pr_repo="genie-ontology-readiness", already_active=None, compute_states=None,
           start_rc=0, start_stderr="", deploy_rc=0, deploy_stderr="", new_deploy_id="dep-new",
           active_deploy_id=None, active_deploy_state="SUCCEEDED", deployment_states=None,
-          pre_deploy_ids=(), deploy_emits_id=True, reveal_new=True, hang=None):
+          pre_deploy_ids=(), deploy_emits_id=True, reveal_new=True, snapshot_bad=None,
+          hang=None):
     """Install a fake subprocess.run + stdin and return the recorded (cmd, kwargs) calls.
 
     existing: None -> the app does not exist (create path); True -> a default compatible
@@ -90,8 +91,10 @@ def _mock(monkeypatch, env, *, existing=None, auth_ok=True, isatty=True, confirm
 
     Deployment-id discovery: `apps list-deployments` returns pre_deploy_ids on the FIRST call
     (the pre-deploy snapshot) and, on every later call, pre_deploy_ids + new_deploy_id when
-    reveal_new (modelling the new deployment appearing after the snapshot). `apps deploy` stdout
-    carries deployment_id = new_deploy_id only when deploy_emits_id. `apps start` returns
+    reveal_new (modelling the new deployment appearing after the snapshot). snapshot_bad makes
+    that FIRST (snapshot) call unreliable: "rc" (nonzero), "malformed" (unparseable), or "shape"
+    (unrecognized JSON) — later calls behave normally. `apps deploy` stdout carries
+    deployment_id = new_deploy_id only when deploy_emits_id. `apps start` returns
     start_rc/start_stderr. hang(cmd) -> raise TimeoutExpired to simulate a hung CLI call."""
     monkeypatch.setattr(preview.os, "environ", dict(env))
     monkeypatch.setattr(preview.sys.stdin, "isatty", lambda: isatty)
@@ -152,11 +155,19 @@ def _mock(monkeypatch, env, *, existing=None, auth_ok=True, isatty=True, confirm
                                              "status": {"state": active_deploy_state}}
                 rc, out = 0, json.dumps(base)
         elif cmd[:3] == ["databricks", "apps", "list-deployments"]:
-            ids = list(pre_deploy_ids)
-            if snapshotted["done"] and reveal_new:
-                ids = ids + [new_deploy_id]  # the new deployment appears AFTER the first snapshot
+            first = not snapshotted["done"]  # the first call is the pre-deploy snapshot
             snapshotted["done"] = True
-            out = json.dumps([{"deployment_id": i} for i in ids])
+            if first and snapshot_bad == "rc":
+                rc, out = 1, ""            # command failed -> unavailable snapshot
+            elif first and snapshot_bad == "malformed":
+                out = "this is not json"   # unparseable -> unavailable
+            elif first and snapshot_bad == "shape":
+                out = json.dumps({"unexpected": True})  # unrecognized shape -> unavailable
+            else:
+                ids = list(pre_deploy_ids)
+                if not first and reveal_new:
+                    ids = ids + [new_deploy_id]  # the new deployment appears AFTER the snapshot
+                out = json.dumps([{"deployment_id": i} for i in ids])
         elif cmd[:3] == ["databricks", "apps", "get-deployment"]:
             rc, out = 0, json.dumps({"deployment_id": cmd[4], "status": {"state": next_deploy()}})
         elif cmd[:3] == ["databricks", "apps", "deploy"]:
@@ -459,6 +470,52 @@ def test_deploy_tracks_new_deployment_not_stale_active(monkeypatch, capsys):
     gd = [c for c in _cmds(calls) if c[:3] == ["databricks", "apps", "get-deployment"]]
     assert gd and all(c[4] == "dep-new" for c in gd)  # polled the submitted id, not the stale active
     assert all(c[:3] != ["databricks", "apps", "update-permissions"] for c in _cmds(calls))
+
+
+@pytest.mark.parametrize("snapshot_bad", ["rc", "malformed", "shape"])
+def test_deploy_unreliable_presnapshot_fails_closed_not_stale(monkeypatch, capsys, snapshot_bad):
+    """If the pre-deploy snapshot is UNAVAILABLE (command failed / malformed / unknown shape) it
+    must NOT be treated as empty: difference-based discovery is disabled, so a stale dep-old that
+    is the only listed deployment afterward is NOT mistaken for new. With no authoritative
+    apps-deploy output id (benign in-progress path), the script FAILS CLOSED — no get-deployment
+    of the stale id, no share/URL."""
+    calls = _mock(monkeypatch, {"WAREHOUSE_ID": "wh"}, existing=None,
+                  compute_states=["STARTING", "ACTIVE"], deploy_rc=1,
+                  deploy_stderr="Cannot deploy app gor-pr-159 as there is an active deployment in progress.",
+                  pre_deploy_ids=["dep-old"], reveal_new=False, snapshot_bad=snapshot_bad)
+    with pytest.raises(SystemExit) as exc:
+        preview.main(["deploy", "--pr", "159"])
+    assert exc.value.code != 0
+    assert "failing closed" in capsys.readouterr().err
+    gd = [c for c in _cmds(calls) if c[:3] == ["databricks", "apps", "get-deployment"]]
+    assert all(c[4] != "dep-old" for c in gd)  # never tracked the stale id
+    assert not gd                               # in fact tracked nothing — failed closed
+    assert all(c[:3] != ["databricks", "apps", "update-permissions"] for c in _cmds(calls))
+
+
+def test_deploy_unreliable_presnapshot_still_tracks_authoritative_output_id(monkeypatch, capsys):
+    """An unavailable pre-snapshot is fine IF `apps deploy` returns an authoritative deployment_id
+    (success path): that id is tracked (it did not come from an unreliable diff)."""
+    calls = _mock(monkeypatch, {"WAREHOUSE_ID": "wh"}, existing=True, deploy_emits_id=True,
+                  new_deploy_id="dep-new", pre_deploy_ids=["dep-old"], snapshot_bad="rc",
+                  deployment_states=["IN_PROGRESS", "SUCCEEDED"])
+    preview.main(["deploy", "--pr", "159"])
+    gd = [c for c in _cmds(calls) if c[:3] == ["databricks", "apps", "get-deployment"]]
+    assert gd and all(c[4] == "dep-new" for c in gd)
+    assert capsys.readouterr().out.rstrip().endswith("https://preview.example.test")
+
+
+def test_deploy_valid_empty_presnapshot_still_diffs(monkeypatch, capsys):
+    """A VALID empty snapshot (list succeeded, zero deployments) must still support diff-based
+    discovery: no output id, empty pre, a genuinely new deployment appears -> tracked to
+    SUCCEEDED and URL printed."""
+    calls = _mock(monkeypatch, {"WAREHOUSE_ID": "wh"}, existing=True, deploy_emits_id=False,
+                  new_deploy_id="dep-new", pre_deploy_ids=(), reveal_new=True,
+                  deployment_states=["IN_PROGRESS", "SUCCEEDED"])
+    preview.main(["deploy", "--pr", "159"])
+    gd = [c for c in _cmds(calls) if c[:3] == ["databricks", "apps", "get-deployment"]]
+    assert gd and all(c[4] == "dep-new" for c in gd)
+    assert capsys.readouterr().out.rstrip().endswith("https://preview.example.test")
 
 
 def test_deploy_success_without_output_id_tracks_new_not_stale(monkeypatch, capsys):

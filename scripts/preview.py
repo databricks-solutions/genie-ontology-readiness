@@ -202,29 +202,43 @@ def _compute_state(app):
 
 
 def _deployment_ids(app_name, env, auth_args, *, timeout=None):
-    """Set of existing deployment ids from `apps list-deployments` (empty set on any failure).
-    Used to snapshot before/after a deploy so the NEW deployment can be identified by difference,
-    never by trusting whatever active_deployment happens to be (which may be a stale prior one)."""
+    """A set of existing deployment ids on a SUCCESSFUL `apps list-deployments` (possibly empty),
+    or None when the snapshot is UNAVAILABLE — the command failed/timed out, or returned
+    unparseable or unrecognized output.
+
+    None must never be conflated with set(): an errored snapshot treated as "empty" would make a
+    pre-existing stale deployment look new in a (post - pre) diff. A genuine empty list (the call
+    succeeded, zero deployments) returns set() and is safe to diff against."""
     r = _run(["databricks", "apps", "list-deployments", app_name, *auth_args, "--output", "json"],
              env, capture=True, timeout=timeout)
     if r.returncode:
-        return set()
+        return None
     try:
         data = json.loads(r.stdout)
     except (ValueError, TypeError):
-        return set()
-    items = data if isinstance(data, list) else (
-        data.get("deployments") or data.get("app_deployments") or [])
+        return None
+    if isinstance(data, list):
+        items = data
+    elif isinstance(data, dict) and ("deployments" in data or "app_deployments" in data):
+        items = data.get("deployments") or data.get("app_deployments") or []
+    else:
+        return None  # unrecognized shape -> unavailable, NOT an empty snapshot
     return {d.get("deployment_id") for d in items
             if isinstance(d, dict) and d.get("deployment_id")}
 
 
 def _new_deployment_id(app_name, env, auth_args, pre_ids, *, timeout=None):
     """The id of the deployment that appeared AFTER pre_ids was snapshotted — i.e. the one this
-    deploy (or the start-time auto-deploy) created. Returns "" when it cannot be determined
-    unambiguously (zero or more than one new id), so the caller FAILS CLOSED instead of tracking
-    a possibly-stale deployment."""
-    new = _deployment_ids(app_name, env, auth_args, timeout=timeout) - set(pre_ids)
+    deploy (or the start-time auto-deploy) created. Returns "" (so the caller FAILS CLOSED) when
+    difference-based discovery is not trustworthy: the pre-deploy snapshot was UNAVAILABLE
+    (pre_ids is None), the current list is UNAVAILABLE, or the new deployment is ambiguous (zero
+    or more than one new id). Never diffs against an unreliable snapshot."""
+    if pre_ids is None:
+        return ""
+    now_ids = _deployment_ids(app_name, env, auth_args, timeout=timeout)
+    if now_ids is None:
+        return ""
+    new = now_ids - pre_ids
     return next(iter(new)) if len(new) == 1 else ""
 
 
@@ -513,7 +527,11 @@ def main(argv=None):
             # new deployment by pre/post difference. NEVER fall back to a pre-existing id.
             target_id = (_deploy_id_from_output(dep.stdout)
                          or _new_deployment_id(app_name, env, auth_args, pre_ids))
-        if not target_id or target_id in pre_ids:
+        # Fail closed unless we have a trustworthy new id: present, and — when the pre snapshot
+        # was VALID (a set, not None/unavailable) — genuinely new (not pre-existing). When the
+        # snapshot was unavailable, target_id can ONLY be the authoritative apps-deploy output id
+        # (diff discovery returned "" for a None snapshot), so tracking it is safe.
+        if not target_id or (pre_ids is not None and target_id in pre_ids):
             raise ValueError(f"Could not determine the NEW deployment id to track for {app_name} "
                              f"(failing closed rather than reporting success for a possibly-stale "
                              f"deployment). Inspect: databricks apps list-deployments {app_name}.")
