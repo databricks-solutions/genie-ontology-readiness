@@ -67,17 +67,27 @@ def _compat_app(env):
 
 def _mock(monkeypatch, env, *, existing=None, auth_ok=True, isatty=True, confirm="y",
           fail=None, pr_head="pr-head-branch", pr_owner="databricks-solutions",
-          pr_repo="genie-ontology-readiness"):
+          pr_repo="genie-ontology-readiness", already_active=None, compute_ready=True,
+          compute_pending="STARTING", deploy_state="SUCCEEDED"):
     """Install a fake subprocess.run + stdin and return the recorded (cmd, kwargs) calls.
 
     existing: None -> the app does not exist (create path); True -> a default compatible
-    app (see _compat_app); a dict -> that exact `apps get` JSON."""
+    app (see _compat_app); a dict -> that exact `apps get` JSON.
+
+    Compute model: a create-path app is STOPPED until `apps start`, then ACTIVE (compute_ready)
+    or stuck in compute_pending (compute_ready=False, for the readiness-timeout test). An
+    `existing is True` app is already ACTIVE (already_active defaults True) so the reconcile path
+    does not restart it. `apps get` also reports active_deployment.status.state = deploy_state."""
     monkeypatch.setattr(preview.os, "environ", dict(env))
     monkeypatch.setattr(preview.sys.stdin, "isatty", lambda: isatty)
     monkeypatch.setattr("builtins.input", lambda *a: confirm)
+    monkeypatch.setattr(preview.time, "sleep", lambda *_a: None)
     live = _compat_app(env) if existing is True else existing
+    if already_active is None:
+        already_active = existing is True
     calls = []
     created = {"done": False}
+    started = {"done": False}
 
     def run(cmd, **kwargs):
         calls.append((cmd, kwargs))
@@ -98,13 +108,23 @@ def _mock(monkeypatch, env, *, existing=None, auth_ok=True, isatty=True, confirm
             rc, err = (0, "") if auth_ok else (1, "auth unavailable")
         elif cmd[:3] == ["databricks", "apps", "get"]:
             if live is not None:
-                rc, out = 0, json.dumps(live)
+                base = dict(live)
             elif created["done"]:
-                rc, out = 0, json.dumps({"url": "https://preview.example.test"})
+                base = {"url": "https://preview.example.test"}
             else:
-                rc, out = 1, ""  # not created yet -> create path
+                base = None  # not created yet -> create path (404)
+            if base is None:
+                rc, out = 1, ""
+            else:
+                active = already_active or started["done"]
+                base["compute_status"] = {
+                    "state": ("ACTIVE" if compute_ready else compute_pending) if active else "STOPPED"}
+                base["active_deployment"] = {"status": {"state": deploy_state}}
+                rc, out = 0, json.dumps(base)
         elif cmd[:3] == ["databricks", "apps", "create"]:
             created["done"] = True
+        elif cmd[:3] == ["databricks", "apps", "start"]:
+            started["done"] = True
         cp = subprocess.CompletedProcess(cmd, rc, stdout=out, stderr=err)
         if kwargs.get("check") and rc:
             raise subprocess.CalledProcessError(rc, cmd, output=out, stderr=err)
@@ -143,6 +163,12 @@ def test_deploy_creates_git_app_built_server_side(monkeypatch, capsys):
     deploy = next(c for c in cmds if c[:3] == ["databricks", "apps", "deploy"])
     assert deploy == ["databricks", "apps", "deploy", "gor-pr-159", "--git-branch", "pr-head-branch",
                       "--git-source-code-path", "app", "--profile", "contributor"]
+    # The app must be started and polled to compute-ACTIVE BEFORE deploy (the CLI refuses to
+    # deploy a non-RUNNING app). Assert start precedes deploy with a readiness poll in between.
+    i_start = next(i for i, c in enumerate(cmds) if c[:3] == ["databricks", "apps", "start"])
+    i_deploy = next(i for i, c in enumerate(cmds) if c[:3] == ["databricks", "apps", "deploy"])
+    assert i_start < i_deploy
+    assert any(c[:3] == ["databricks", "apps", "get"] for c in cmds[i_start + 1:i_deploy])
     assert any(c[:3] == ["databricks", "apps", "update-permissions"] for c in cmds)
     body = _json_body(calls)
     assert body["name"] == "gor-pr-159"
@@ -212,6 +238,43 @@ def test_deploy_existing_without_sql_warehouse_stops(monkeypatch, capsys):
     assert exc.value.code != 0
     assert "NO sql-warehouse resource" in capsys.readouterr().err
     assert all(c[:3] != ["databricks", "apps", "deploy"] for c in _cmds(calls))
+
+
+def test_deploy_polls_deployment_and_fails_on_failed_build(monkeypatch, capsys):
+    """A deployment that reaches FAILED exits nonzero and never shares or prints a URL."""
+    calls = _mock(monkeypatch, {"WAREHOUSE_ID": "wh"}, existing=None, deploy_state="FAILED")
+    with pytest.raises(SystemExit) as exc:
+        preview.main(["deploy", "--pr", "159"])
+    assert exc.value.code != 0
+    err = capsys.readouterr()
+    assert "FAILED" in err.err
+    assert "https://preview.example.test" not in err.out
+    # The deploy was attempted, but no share and no success URL for a broken build.
+    assert any(c[:3] == ["databricks", "apps", "deploy"] for c in _cmds(calls))
+    assert all(c[:3] != ["databricks", "apps", "update-permissions"] for c in _cmds(calls))
+
+
+def test_deploy_readiness_timeout_raises_before_deploy(monkeypatch, capsys):
+    """If compute never reaches ACTIVE within the bounded timeout, stop with a clear error and
+    never call apps deploy (don't hang, don't deploy a non-RUNNING app)."""
+    monkeypatch.setattr(preview, "COMPUTE_READY_TIMEOUT", 0)
+    calls = _mock(monkeypatch, {"WAREHOUSE_ID": "wh"}, existing=None,
+                  compute_ready=False, compute_pending="STARTING")
+    with pytest.raises(SystemExit) as exc:
+        preview.main(["deploy", "--pr", "159"])
+    assert exc.value.code != 0
+    assert "did not reach compute ACTIVE" in capsys.readouterr().err
+    assert any(c[:3] == ["databricks", "apps", "start"] for c in _cmds(calls))
+    assert all(c[:3] != ["databricks", "apps", "deploy"] for c in _cmds(calls))
+
+
+def test_deploy_existing_running_app_is_not_restarted(monkeypatch):
+    """Reconcile path: an already-ACTIVE existing preview deploys without a redundant start."""
+    calls = _mock(monkeypatch, {"WAREHOUSE_ID": "wh"}, existing=True)
+    preview.main(["deploy", "--pr", "159"])
+    cmds = _cmds(calls)
+    assert all(c[:3] != ["databricks", "apps", "start"] for c in cmds)
+    assert any(c[:3] == ["databricks", "apps", "deploy"] for c in cmds)
 
 
 def test_deploy_fork_pr_uses_fork_repo(monkeypatch):

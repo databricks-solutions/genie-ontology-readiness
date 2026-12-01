@@ -29,6 +29,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -40,6 +41,13 @@ DEFAULT_GIT_PROVIDER = "gitHub"
 # SHARE_GROUP (set it empty to skip sharing). "account users" is the account-level group;
 # some workspaces use "users" — override if your workspace differs.
 DEFAULT_SHARE_GROUP = "account users"
+# A newly created app is STOPPED; `apps deploy` is rejected unless the app is RUNNING, so the
+# deploy path starts the app and polls compute to ACTIVE first. Both polls are wall-clock bounded
+# so a stuck workspace errors clearly instead of hanging. The server-side npm build can be slow,
+# hence the generous deploy budget. Overridable via env for constrained workspaces.
+COMPUTE_READY_TIMEOUT = int(os.environ.get("PREVIEW_COMPUTE_TIMEOUT", "900"))  # seconds to reach compute ACTIVE
+DEPLOY_TIMEOUT = int(os.environ.get("PREVIEW_DEPLOY_TIMEOUT", "1200"))  # seconds for a deployment to finish
+POLL_INTERVAL = int(os.environ.get("PREVIEW_POLL_INTERVAL", "10"))  # seconds between readiness polls
 
 
 def validate_slug(value):
@@ -176,6 +184,63 @@ def _warehouse_id(app):
     return ""
 
 
+def _compute_state(app):
+    """The app's compute lifecycle state (e.g. ACTIVE/STARTING/STOPPED/ERROR), upper-cased."""
+    return ((app.get("compute_status") or {}).get("state") or "").upper()
+
+
+def _deployment_state(app):
+    """The active deployment's state (e.g. IN_PROGRESS/SUCCEEDED/FAILED/CANCELLED), upper-cased."""
+    return (((app.get("active_deployment") or {}).get("status") or {}).get("state") or "").upper()
+
+
+def _ensure_running(app_name, env, auth_args):
+    """Start the app if its compute is not ACTIVE, then wait (bounded) until it is.
+
+    `apps deploy` is rejected while the app is not RUNNING ("Cannot deploy app ... as it is not
+    in RUNNING state"), so a freshly created (STOPPED) app — and any stopped existing preview —
+    must be started and reach compute ACTIVE first. Idempotent: an already-ACTIVE app is not
+    restarted, so the reconcile path re-runs cleanly. Bounded by COMPUTE_READY_TIMEOUT so a stuck
+    start fails with a clear error instead of hanging."""
+    if _compute_state(_get_app(app_name, env, auth_args) or {}) != "ACTIVE":
+        print(f"  starting {app_name} (compute must be ACTIVE before deploy)")
+        _run(["databricks", "apps", "start", app_name, *auth_args], env, check=True)
+    deadline = time.monotonic() + COMPUTE_READY_TIMEOUT
+    while True:
+        state = _compute_state(_get_app(app_name, env, auth_args) or {})
+        if state == "ACTIVE":
+            return
+        if state == "ERROR":
+            raise ValueError(f"{app_name} compute entered ERROR while starting; not deploying. "
+                             f"Inspect: databricks apps get {app_name}.")
+        if time.monotonic() >= deadline:
+            raise ValueError(f"{app_name} did not reach compute ACTIVE within {COMPUTE_READY_TIMEOUT}s "
+                             f"(last state: {state or 'unknown'}); not deploying. "
+                             f"Inspect: databricks apps get {app_name}.")
+        time.sleep(POLL_INTERVAL)
+
+
+def _wait_for_deployment(app_name, env, auth_args):
+    """Poll the active deployment to a terminal state and fail loudly on FAILED/CANCELLED.
+
+    `apps deploy` already waits, but confirm the build actually succeeded before sharing/printing
+    a URL, so a broken build never looks like a healthy preview. Bounded by DEPLOY_TIMEOUT."""
+    deadline = time.monotonic() + DEPLOY_TIMEOUT
+    while True:
+        state = _deployment_state(_get_app(app_name, env, auth_args) or {})
+        if state == "SUCCEEDED":
+            return
+        if state in ("FAILED", "CANCELLED", "CANCELED"):
+            raise ValueError(f"{app_name} deployment finished in state {state}; the server-side build "
+                             f"did not succeed, so the preview was not updated. "
+                             f"Inspect: databricks apps get {app_name}.")
+        if time.monotonic() >= deadline:
+            raise ValueError(f"{app_name} deployment did not finish within {DEPLOY_TIMEOUT}s "
+                             f"(last state: {state or 'unknown'}). "
+                             f"Inspect: databricks apps get {app_name}.")
+        time.sleep(POLL_INTERVAL)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         prog="scripts/preview.sh",
@@ -310,10 +375,18 @@ def main(argv=None):
                   "the Databricks Apps platform builds the frontend server-side")
             _run(["databricks", "apps", "create", "--no-compute", "--no-wait", "--json", json.dumps(body),
                   *auth_args], env, check=True)
-        # Deploy from the Git ref — this checks out the branch and runs the package.json build
-        # server-side, then starts the (stopped) app. Passing APP_NAME forces an API deploy.
+        # The app must be RUNNING before `apps deploy` (the CLI refuses otherwise, "Cannot deploy
+        # app ... as it is not in RUNNING state"): start it and wait for compute ACTIVE. Idempotent
+        # for an already-running existing preview (reconcile path).
+        _ensure_running(app_name, env, auth_args)
+        # Deploy from the Git ref — Databricks checks out the branch and runs the package.json
+        # build server-side. Passing APP_NAME forces an API deploy (no local project build).
+        print(f"  deploying {app_name} from branch {git_branch} (server-side build)")
         _run(["databricks", "apps", "deploy", app_name, "--git-branch", git_branch,
               "--git-source-code-path", APP_SOURCE_PATH, *auth_args], env, check=True)
+        # Confirm the server-side build actually succeeded before sharing / printing a URL, so a
+        # FAILED/CANCELLED build fails loudly instead of advertising a broken preview.
+        _wait_for_deployment(app_name, env, auth_args)
 
         _share(app_name, env, auth_args)
 
