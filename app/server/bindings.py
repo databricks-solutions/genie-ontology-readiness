@@ -8,9 +8,14 @@ A catalog is accessible from a workspace when it is either:
   * OPEN (``isolation_mode = OPEN``) — reachable from every workspace, or
   * ISOLATED and explicitly bound to that workspace (READ_ONLY or READ_WRITE).
 
-Uses the UC REST API (no system table exposes bindings):
-  GET /api/2.1/unity-catalog/catalogs              → name + isolation_mode
-  GET /api/2.1/unity-catalog/bindings/catalog/{n}  → [{binding_type, workspace_id}]
+Uses the Unity Catalog SDK (no system table exposes bindings):
+  WorkspaceClient.catalogs.list()                          → name + isolation_mode
+  WorkspaceClient.workspace_bindings.get_bindings("catalog", n) → [{binding_type, workspace_id}]
+
+These run through ``server.sdk_client.workspace_client()`` — i.e. on-behalf-of
+the forwarded viewer when a viewer token is present, otherwise as the app SP,
+with **no** ``force_sp`` override and **no** SP retry — so resolution uses
+whatever identity the app already has, exactly as the previous REST path did.
 
 Reading bindings can require elevated privilege; callers treat a ``None`` result
 as "couldn't resolve" and fall back to enumerating SP-visible catalogs.
@@ -20,11 +25,8 @@ import asyncio
 import logging
 from typing import Optional
 
-import aiohttp
-
-from server.config import get_workspace_host, get_auth_headers
+from server.sdk_client import async_call, workspace_client
 from server.sql_client import record_rest_identity, execute_sql
-from server.user_agent import with_ua
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +37,25 @@ _BINDINGS_CONCURRENCY = 8
 
 def _access_from_binding_type(bt: str) -> str:
     return "READ_WRITE" if str(bt).upper().endswith("READ_WRITE") else "READ"
+
+
+def _isolation_str(mode) -> str:
+    """Normalize the SDK ``IsolationMode`` enum (or ``None``) to the short string
+    the REST API returned and the pure decision logic / UI badge expect:
+    ``'OPEN'`` | ``'ISOLATED'``. The SDK enum's value is the long form
+    (``ISOLATION_MODE_ISOLATED``); strip the prefix so callers compare against
+    ``'ISOLATED'`` exactly as before. Defaults to ``'OPEN'`` (the REST default)."""
+    if mode is None:
+        return "OPEN"
+    value = getattr(mode, "value", mode)
+    return str(value).upper().replace("ISOLATION_MODE_", "") or "OPEN"
+
+
+def _binding_type_str(bt) -> str:
+    """The SDK ``WorkspaceBindingBindingType`` enum's string value (or ``bt`` as a
+    string). ``_access_from_binding_type`` matches the ``...READ_WRITE`` suffix, so
+    both the long (``BINDING_TYPE_READ_WRITE``) and bare (``READ_WRITE``) forms work."""
+    return str(getattr(bt, "value", bt) or "")
 
 
 def _select_accessible(
@@ -68,50 +89,69 @@ def _select_accessible(
     return out
 
 
-async def _get_json(session: aiohttp.ClientSession, url: str, headers: dict) -> Optional[dict]:
+async def _list_catalogs_meta(wc) -> Optional[list[dict]]:
+    """``[{name, isolation_mode}]`` for non-internal catalogs read with client
+    ``wc``, or ``None`` if the catalogs API can't be read with that identity.
+
+    Returns ``None`` (not ``[]``) on any failure — the SDK call raising (e.g. a
+    403 for a viewer/SP without metastore read) — so callers fall back to SQL
+    enumeration exactly as before."""
     try:
-        async with session.get(url, headers=headers) as resp:
-            if resp.status != 200:
-                return None
-            return await resp.json()
-    except Exception:
+        catalogs = await async_call(lambda: list(wc.catalogs.list()))
+    except Exception as e:
+        logger.info("catalogs list unavailable (%s); caller falls back", type(e).__name__)
+        return None
+    return [
+        {"name": c.name, "isolation_mode": _isolation_str(c.isolation_mode)}
+        for c in catalogs
+        if c.name and c.name not in _INTERNAL
+    ]
+
+
+def _client_or_none():
+    """Build the request's effective-identity client, or ``None`` when one can't
+    be made (e.g. no workspace host) — caller then falls back to enumeration."""
+    try:
+        return workspace_client()
+    except Exception as e:
+        logger.info("no workspace client for binding resolution (%s); caller falls back", type(e).__name__)
         return None
 
 
 async def accessible_catalogs(workspace_ids: set[str]) -> Optional[list[dict]]:
     """Catalogs accessible from ``workspace_ids`` per UC bindings, or None if the
     catalog/binding APIs can't be read (caller falls back to enumeration)."""
-    host = get_workspace_host()
-    headers = get_auth_headers()
-    if not host or not headers:
+    wc = _client_or_none()
+    if wc is None:
         return None
+    catalogs_meta = await _list_catalogs_meta(wc)
+    if catalogs_meta is None:
+        return None
+    if not catalogs_meta:
+        return []
 
-    async with aiohttp.ClientSession(
-        timeout=aiohttp.ClientTimeout(total=30, connect=10, sock_connect=10, sock_read=20),
-        headers=with_ua(),
-    ) as session:
-        cat_data = await _get_json(session, f"{host}/api/2.1/unity-catalog/catalogs", headers)
-        if not isinstance(cat_data, dict):
-            return None
-        catalogs_meta = [
-            {"name": c.get("name"), "isolation_mode": c.get("isolation_mode")}
-            for c in (cat_data.get("catalogs") or [])
-            if c.get("name") and c.get("name") not in _INTERNAL
-        ]
-        if not catalogs_meta:
-            return []
+    # Only ISOLATED catalogs need a bindings lookup (OPEN is reachable from all).
+    isolated = [c["name"] for c in catalogs_meta if c["isolation_mode"] == "ISOLATED"]
+    sem = asyncio.Semaphore(_BINDINGS_CONCURRENCY)
 
-        # Only ISOLATED catalogs need a bindings lookup (OPEN is reachable from all).
-        isolated = [c["name"] for c in catalogs_meta if (c.get("isolation_mode") or "OPEN").upper() == "ISOLATED"]
-        sem = asyncio.Semaphore(_BINDINGS_CONCURRENCY)
+    async def _bindings(name: str) -> tuple[str, list[dict]]:
+        async with sem:
+            # A failed per-catalog bindings read is swallowed to an empty list (the
+            # affected isolated catalog is then silently omitted from the scoped
+            # list) — the documented, pre-existing degradation for this path.
+            try:
+                rows = await async_call(
+                    lambda: list(wc.workspace_bindings.get_bindings("catalog", name))
+                )
+            except Exception:
+                return name, []
+            return name, [
+                {"binding_type": _binding_type_str(b.binding_type), "workspace_id": b.workspace_id}
+                for b in rows
+            ]
 
-        async def _bindings(name: str) -> tuple[str, list[dict]]:
-            async with sem:
-                d = await _get_json(session, f"{host}/api/2.1/unity-catalog/bindings/catalog/{name}", headers)
-                return name, (d.get("bindings", []) if isinstance(d, dict) else [])
-
-        results = await asyncio.gather(*(_bindings(n) for n in isolated)) if isolated else []
-        bindings_by_catalog = dict(results)
+    results = await asyncio.gather(*(_bindings(n) for n in isolated)) if isolated else []
+    bindings_by_catalog = dict(results)
 
     record_rest_identity()
     return _select_accessible(catalogs_meta, bindings_by_catalog, {str(w) for w in workspace_ids})
@@ -120,22 +160,16 @@ async def accessible_catalogs(workspace_ids: set[str]) -> Optional[list[dict]]:
 async def all_catalogs() -> Optional[list[dict]]:
     """All non-internal catalogs on the metastore (name + isolation), access 'ALL'.
     Used when the workspace filter isn't a specific include selection. None on failure."""
-    host = get_workspace_host()
-    headers = get_auth_headers()
-    if not host or not headers:
+    wc = _client_or_none()
+    if wc is None:
         return None
-    async with aiohttp.ClientSession(
-        timeout=aiohttp.ClientTimeout(total=30, connect=10, sock_connect=10, sock_read=20),
-        headers=with_ua(),
-    ) as session:
-        cat_data = await _get_json(session, f"{host}/api/2.1/unity-catalog/catalogs", headers)
-    if not isinstance(cat_data, dict):
+    catalogs_meta = await _list_catalogs_meta(wc)
+    if catalogs_meta is None:
         return None
     record_rest_identity()
     return [
-        {"name": c.get("name"), "access": "ALL", "isolation": (c.get("isolation_mode") or "OPEN")}
-        for c in (cat_data.get("catalogs") or [])
-        if c.get("name") and c.get("name") not in _INTERNAL
+        {"name": c["name"], "access": "ALL", "isolation": c["isolation_mode"]}
+        for c in catalogs_meta
     ]
 
 
