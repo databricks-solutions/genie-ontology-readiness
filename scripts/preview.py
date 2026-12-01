@@ -1,44 +1,62 @@
-"""Workspace-agnostic contributor previews, invoked through scripts/preview.sh."""
+"""Workspace-agnostic contributor previews via the Databricks Apps GIT-DEPLOY model.
+
+Invoked through scripts/preview.sh.
+
+A preview is a FULL Databricks Apps deploy of ``gor-pr-<slug>`` that points the app at a
+Git ref (the PR branch) with source path ``app``, so the **Databricks Apps platform builds
+the frontend server-side on deploy** — the same server-side build the standard Git-based
+Apps deploy uses (CLAUDE.md: "app/package.json runs the frontend build on deploy"). A
+contributor therefore needs **no local Node/npm** and **no local app/frontend/dist**, and a
+preview never goes through the local-build bundle/sync path — so previews work in
+environments that cannot reach the npm registry locally (the build runs in Databricks cloud).
+
+Properties preserved from the previous bundle-based previews:
+  * Per-slug isolated — isolation is the app NAME ``gor-pr-<slug>`` (no shared bundle/
+    Terraform state to leak across slugs, so no per-slug state cache to manage).
+  * Stateless — only a ``sql-warehouse`` resource is attached; no Lakebase. The app reads
+    its committed app.yaml (the ``lakebase-db`` resource is optional, exactly like a
+    customer who deploys without history), so history stays off.
+  * Workspace-agnostic — uses your CLI auth (``--profile`` / env / default), no workspace
+    or profile is built in.
+
+Automatic catalog/system grants are NOT applied for previews; unavailable data degrades
+gracefully. An admin can apply the app's /api/setup/grants SQL separately if needed.
+"""
 
 import argparse
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+# Relative path to the app source within the repo — matches databricks.yml's
+# source_code_path (./app) and the README's Apps-UI "source code path: app".
+APP_SOURCE_PATH = "app"
+DEFAULT_GIT_PROVIDER = "gitHub"
+# All-users group granted CAN_USE so a preview is shareable org-wide. Overridable via
+# SHARE_GROUP (set it empty to skip sharing). "account users" is the account-level group;
+# some workspaces use "users" — override if your workspace differs.
+DEFAULT_SHARE_GROUP = "account users"
 
 
 def validate_slug(value):
-    """Return the canonical slug shared by summary, deploy, run, and destroy."""
+    """Return the canonical slug used for the app name gor-pr-<slug>."""
     slug = value.strip()
     if not slug:
-        raise ValueError("preview requires a non-empty PREVIEW_SLUG / preview_slug (PR number or branch slug).")
+        raise ValueError("preview requires a non-empty PR number or branch slug.")
     if not re.fullmatch(r"[a-z0-9]([a-z0-9-]*[a-z0-9])?", slug):
-        raise ValueError("PREVIEW_SLUG must contain only lowercase letters, digits, and hyphens, "
+        raise ValueError("A preview slug must contain only lowercase letters, digits, and hyphens, "
                          "and start/end with a letter or digit.")
     if len(f"gor-pr-{slug}") > 30:
-        raise ValueError("PREVIEW_SLUG must be at most 23 characters so the app name is at most 30 characters.")
+        raise ValueError("A preview slug must be at most 23 characters so the app name is at most 30 characters.")
     return slug
 
 
-def clear_local_preview_state(root=None):
-    """Discard target-keyed cache so the CLI loads the selected slug's remote state.
-
-    A new slug may have no remote state yet; retaining another slug's local state
-    would let Terraform reconcile that other app. Never remove other targets.
-    """
-    cache = (ROOT if root is None else root) / ".databricks" / "bundle" / "preview"
-    try:
-        shutil.rmtree(cache)
-    except FileNotFoundError:
-        pass
-
-
 def derive_slug(*, pr=None, slug=None, branch=None):
+    """The app-name slug from --pr (preferred), --slug, or a sanitized branch."""
     if pr is not None:
         if not re.fullmatch(r"[0-9]+", pr) or int(pr) < 1:
             raise ValueError("--pr must be a positive PR number.")
@@ -50,25 +68,106 @@ def derive_slug(*, pr=None, slug=None, branch=None):
     return validate_slug(re.sub(r"[^a-z0-9-]+", "-", branch.lower()).strip("-"))
 
 
+def normalize_git_url(url):
+    """The https ``.git`` form of a remote URL for the Apps git_repository field.
+
+    Accepts https and scp-like SSH (git@github.com:org/repo.git) and ssh:// forms, so a
+    contributor whose ``origin`` is SSH still gets a URL Databricks can clone over https."""
+    u = (url or "").strip()
+    if not u:
+        raise ValueError("Could not determine the Git repository URL; pass --git-url "
+                         "(or set an 'origin' remote).")
+    scp = re.match(r"^git@([^:]+):(.+)$", u)  # git@github.com:org/repo.git
+    if scp:
+        u = f"https://{scp.group(1)}/{scp.group(2)}"
+    u = re.sub(r"^ssh://git@", "https://", u)
+    u = u.rstrip("/")
+    if not u.endswith(".git"):
+        u += ".git"
+    return u
+
+
+def _run(cmd, env, *, capture=False, check=False):
+    return subprocess.run(cmd, cwd=ROOT, env=env, text=True,
+                          capture_output=capture, check=check)
+
+
+def _origin_url(env):
+    r = _run(["git", "remote", "get-url", "origin"], env, capture=True)
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
+def resolve_branch(args, env):
+    """The Git branch Databricks checks out and builds. It MUST be pushed to the repo.
+
+    Precedence: --branch; else the head branch of --pr (via `gh pr view`); else the current
+    checked-out branch (for --slug or a bare invocation)."""
+    if args.branch and args.branch.strip():
+        return args.branch.strip()
+    if args.pr:
+        r = _run(["gh", "pr", "view", str(int(args.pr)), "--json", "headRefName",
+                  "-q", ".headRefName"], env, capture=True)
+        head = r.stdout.strip()
+        if r.returncode == 0 and head:
+            return head
+        raise ValueError(f"Could not resolve the head branch of PR #{args.pr} via `gh pr view` "
+                         f"({r.stderr.strip()[:120]}). Pass --branch <git-branch> explicitly.")
+    r = _run(["git", "branch", "--show-current"], env, capture=True, check=True)
+    branch = r.stdout.strip()
+    if not branch:
+        raise ValueError("Detached HEAD: pass --branch <git-branch> (or --pr / --slug on a branch).")
+    return branch
+
+
+def _share(app_name, env, auth_args):
+    """Best-effort: grant the all-users group CAN_USE so the preview is shareable org-wide.
+
+    Uses update-permissions (additive) so it never removes the deployer's own CAN_MANAGE.
+    Non-fatal: a workspace that disallows the group just logs a warning."""
+    group = env.get("SHARE_GROUP", DEFAULT_SHARE_GROUP).strip()
+    if not group:
+        return
+    acl = {"access_control_list": [{"group_name": group, "permission_level": "CAN_USE"}]}
+    r = _run(["databricks", "apps", "update-permissions", app_name, "--json", json.dumps(acl),
+              *auth_args], env, capture=True)
+    if r.returncode == 0:
+        print(f"  shared with '{group}' (CAN_USE)")
+    else:
+        print(f"  (warning) could not share with '{group}': {r.stderr.strip()[:140]}")
+
+
+def _app_exists(app_name, env, auth_args):
+    r = _run(["databricks", "apps", "get", app_name, *auth_args, "--output", "json"],
+             env, capture=True)
+    return r.returncode == 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         prog="scripts/preview.sh",
-        description="Deploy or destroy a stateless gor-pr-<slug> app in your chosen workspace.",
+        description="Deploy or destroy a stateless gor-pr-<slug> Databricks App in your chosen "
+                    "workspace, built server-side from a Git ref (no local Node/npm).",
         epilog="Auth: --profile, DATABRICKS_PROFILE, or normal CLI defaults (including "
-               "DATABRICKS_HOST + token). Deploy requires WAREHOUSE_ID in that workspace and "
-               "Python dependencies (requirements-dev.txt); the Databricks Apps platform builds "
-               "the frontend server-side on deploy, so no local Node/npm is needed. Optional: "
-               "ASSESS_CATALOGS and GENIE_SPACE_ID, default empty. No automatic catalog/system grants; "
-               "unavailable data degrades gracefully. Destroy needs no warehouse and asks for confirmation "
-               "unless --yes / --auto-approve is passed (required for unattended teardown). "
-               "Use the same workspace, slug and deploying identity for teardown (per-user bundle state).",
+               "DATABRICKS_HOST + token). Deploy requires WAREHOUSE_ID in that workspace and a "
+               "Git branch pushed to the repo; the Databricks Apps platform builds the frontend "
+               "server-side on deploy, so NO local Node/npm and NO app/frontend/dist are needed. "
+               "Optional env: GIT_CREDENTIAL_ID (a Databricks Git-credential id if the repo needs "
+               "auth), SHARE_GROUP (all-users group to grant CAN_USE, default 'account users'; "
+               "empty to skip). No automatic catalog/system grants; unavailable data degrades "
+               "gracefully. Destroy needs no warehouse and asks for confirmation unless --yes / "
+               "--auto-approve is passed (required for unattended teardown). Use the same "
+               "workspace, slug and deploying identity for teardown.",
     )
     parser.add_argument("action", choices=("deploy", "destroy"))
     parser.add_argument("--profile", help="Your Databricks CLI profile; otherwise use normal CLI auth resolution")
-    parser.add_argument("--pr", help="PR number (takes precedence over --slug)")
-    parser.add_argument("--slug", help="Explicit lowercase/digit/hyphen identifier, starting/ending with a letter or digit, "
-                        "at most 23 characters; "
-                        "otherwise sanitize the current branch")
+    parser.add_argument("--pr", help="PR number (takes precedence over --slug; also resolves the Git branch via gh)")
+    parser.add_argument("--slug", help="Explicit lowercase/digit/hyphen app-name identifier, starting/ending "
+                        "with a letter or digit, at most 23 characters; otherwise sanitize the current branch")
+    parser.add_argument("--branch", help="Git branch to deploy (must be pushed to the repo). "
+                        "Default: the PR head for --pr, otherwise the current checked-out branch.")
+    parser.add_argument("--git-url", help="Git repository URL the app deploys from (default: the 'origin' remote)")
+    parser.add_argument("--git-provider", default=DEFAULT_GIT_PROVIDER,
+                        help=f"Git provider (default: {DEFAULT_GIT_PROVIDER})")
     parser.add_argument("--yes", "--auto-approve", action="store_true",
                         help="Skip destroy confirmation (required for unattended/agent teardown)")
     args = parser.parse_args(argv)
@@ -82,41 +181,74 @@ def main(argv=None):
     profile = env.get("DATABRICKS_PROFILE", "")
     auth_args = ["--profile", profile] if profile else []
     try:
-        branch = None
+        branch_for_slug = None
         if args.pr is None and args.slug is None:
-            branch = subprocess.run(["git", "branch", "--show-current"], cwd=ROOT,
-                                    check=True, capture_output=True, text=True).stdout.strip()
-        slug = derive_slug(pr=args.pr, slug=args.slug, branch=branch)
+            branch_for_slug = _run(["git", "branch", "--show-current"], env,
+                                   capture=True, check=True).stdout.strip()
+        slug = derive_slug(pr=args.pr, slug=args.slug, branch=branch_for_slug)
+        app_name = f"gor-pr-{slug}"
         warehouse = env.get("WAREHOUSE_ID", "").strip()
         if args.action == "deploy" and not warehouse:
             parser.error("Set WAREHOUSE_ID to a SQL warehouse in the target workspace.")
-        auth = subprocess.run(["databricks", "current-user", "me", *auth_args, "--output", "json"],
-                              cwd=ROOT, env=env, capture_output=True, text=True)
+        auth = _run(["databricks", "current-user", "me", *auth_args, "--output", "json"],
+                    env, capture=True)
         if auth.returncode:
             parser.error("Cannot authenticate to the target workspace. Pass --profile <name>, set "
                          "DATABRICKS_PROFILE / DATABRICKS_HOST with credentials, or configure CLI default auth. "
                          + auth.stderr.strip())
-        print(f"{args.action.capitalize()} preview gor-pr-{slug} using {profile or 'CLI default auth'}", flush=True)
+        print(f"{args.action.capitalize()} preview {app_name} using {profile or 'CLI default auth'}", flush=True)
+
         if args.action == "destroy":
-            clear_local_preview_state()
-            approval_args = ["--auto-approve"] if args.yes else []
-            subprocess.run(["databricks", "bundle", "destroy", "-t", "preview",
-                            "--var", f"preview_slug={slug}", *auth_args, *approval_args], cwd=ROOT, env=env, check=True)
+            if not args.yes:
+                if not sys.stdin.isatty():
+                    parser.error("Refusing to delete without confirmation in a non-interactive shell; "
+                                 "pass --yes / --auto-approve for unattended teardown.")
+                reply = input(f"Delete preview app {app_name} in {profile or 'the target workspace'}? [y/N] ")
+                if reply.strip().lower() not in ("y", "yes"):
+                    print("Aborted; nothing was deleted.")
+                    return
+            _run(["databricks", "apps", "delete", app_name, *auth_args], env, check=True)
+            print(f"Deleted {app_name}")
             return
-        # No local frontend build: this is a full Databricks Apps deploy, and the Apps
-        # platform builds the frontend server-side from the committed app/package.json
-        # ("build": "cd frontend && npm ci --no-audit --no-fund && npm run build") during
-        # `apps deploy` — the same server-side build the standard Git-based Apps deploy uses.
-        # So a contributor needs no local Node/npm and no pre-built app/frontend/dist, and
-        # previews work in environments that cannot reach the npm registry locally.
-        env.update(TARGET="preview", PREVIEW_SLUG=slug, WAREHOUSE_ID=warehouse,
-                   INFRA="true", RESET_SETTINGS="true", USE_LAKEBASE="false",
-                   LAKEBASE_INSTANCE_NAME="", LAKEBASE_ENDPOINT_NAME="", LAKEBASE_DATABASE="",
-                   ASSESS_CATALOGS=env.get("ASSESS_CATALOGS", ""), GENIE_SPACE_ID=env.get("GENIE_SPACE_ID", ""),
-                   BUNDLE_VAR_lakebase_instance_name="")
-        subprocess.run([sys.executable, str(ROOT / "scripts" / "post_deploy.py")], cwd=ROOT, env=env, check=True)
-        app = subprocess.run(["databricks", "apps", "get", f"gor-pr-{slug}", *auth_args, "--output", "json"],
-                             cwd=ROOT, env=env, check=True, capture_output=True, text=True)
+
+        # Deploy: configure the app to build server-side from the Git ref, then deploy from Git.
+        git_url = normalize_git_url(args.git_url or _origin_url(env))
+        git_branch = resolve_branch(args, env)
+        body = {
+            "name": app_name,
+            "description": f"Genie Ontology Readiness — contributor preview ({slug})",
+            "git_repository": {"url": git_url, "provider": args.git_provider, "auto_deploy": False},
+            "git_source": {"branch": git_branch, "source_code_path": APP_SOURCE_PATH},
+            # Stateless: only the SQL warehouse (no lakebase-db). user_api_scopes enables OBO.
+            "resources": [{"name": "sql-warehouse",
+                           "sql_warehouse": {"id": warehouse, "permission": "CAN_USE"}}],
+            "user_api_scopes": ["sql"],
+        }
+        cred = env.get("GIT_CREDENTIAL_ID", "").strip()
+        if cred:
+            if not re.fullmatch(r"[0-9]+", cred):
+                raise ValueError("GIT_CREDENTIAL_ID must be a numeric Databricks Git-credential id.")
+            body["git_repository"]["caller_credential_id"] = int(cred)
+
+        if _app_exists(app_name, env, auth_args):
+            print(f"{app_name} exists; redeploying Git ref {git_branch} (server-side build)")
+        else:
+            # --no-compute: create the app config + service principal WITHOUT starting it, so the
+            # single authoritative git build+start is the explicit `apps deploy` below (no ambiguity
+            # about whether create also deploys, and no second-deploy lock contention).
+            print(f"Creating {app_name} from {git_url}@{git_branch} (source path '{APP_SOURCE_PATH}'); "
+                  "the Databricks Apps platform builds the frontend server-side")
+            _run(["databricks", "apps", "create", app_name, "--no-compute", "--json", json.dumps(body),
+                  *auth_args], env, check=True)
+        # Deploy from the Git ref — this is where Databricks checks out the branch and runs the
+        # package.json build server-side. Passing APP_NAME forces an API deploy (no local project build).
+        _run(["databricks", "apps", "deploy", app_name, "--git-branch", git_branch,
+              "--git-source-code-path", APP_SOURCE_PATH, *auth_args], env, check=True)
+
+        _share(app_name, env, auth_args)
+
+        app = _run(["databricks", "apps", "get", app_name, *auth_args, "--output", "json"],
+                   env, capture=True, check=True)
         url = json.loads(app.stdout).get("url")
         if not url:
             raise ValueError("The Apps API returned no preview URL; inspect the app with databricks apps get.")

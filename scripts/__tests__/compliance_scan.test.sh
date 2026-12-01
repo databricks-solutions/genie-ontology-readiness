@@ -173,11 +173,13 @@ record_check "personal filesystem path (/Users/allan.cao, /Workspace/Users/allan
 # security-reporting addresses (allowed; bugbounty@ is the databricks-solutions
 # org-standard SECURITY.md contact). example.com / example.org are RFC-2606 doc
 # placeholders (allowed). npm-scoped names like @types, @vitejs etc. are not emails
-# (excluded by leading @). Anything else that looks like a real person@company
-# email is flagged.
+# (excluded by leading @). `git@<host>` is the Git SSH-URL user (e.g.
+# git@github.com:org/repo.git), not a person's email (excluded only when `git` is
+# the whole local part, so a real address ending in "git" is still flagged).
+# Anything else that looks like a real person@company email is flagged.
 record_check "real email address (not owner-contact / example.*)" \
   "$(scan '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}' \
-     | grep -viE 'allan\.cao@databricks\.com|security@databricks\.com|bugbounty@databricks\.com|@example\.(com|org|net)|(^|[^A-Za-z0-9._%+-])@(types|vitejs|tailwindcss|databricks|radix-ui|testing-library|babel|eslint|rollup|vitejs)' )"
+     | grep -viE 'allan\.cao@databricks\.com|security@databricks\.com|bugbounty@databricks\.com|@example\.(com|org|net)|(^|[^A-Za-z0-9._%+-])git@[A-Za-z0-9.-]+\.[A-Za-z]{2,}|(^|[^A-Za-z0-9._%+-])@(types|vitejs|tailwindcss|databricks|radix-ui|testing-library|babel|eslint|rollup|vitejs)' )"
 
 # 2f. Data files that must be inspected for real datasets. This repo ships NO
 # .csv/.parquet/.jsonl data files (it reads the customer's live environment).

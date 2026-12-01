@@ -1,4 +1,9 @@
-"""Offline tests of contributor preview selection and command orchestration."""
+"""Offline tests of contributor preview selection and Git-deploy command orchestration.
+
+A preview is a full Databricks Apps deploy of gor-pr-<slug> from a Git ref, so the Apps
+platform builds the frontend server-side — these tests assert the deploy shells out to the
+Apps CLI (create/deploy/delete) and NEVER to a local npm build, a bundle, or post_deploy.py.
+"""
 
 import json
 import subprocess
@@ -9,6 +14,8 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 import preview  # noqa: E402
+
+REPO_GIT_URL = "https://github.com/databricks-solutions/genie-ontology-readiness.git"
 
 
 @pytest.mark.parametrize("inputs, expected", [
@@ -33,79 +40,157 @@ def test_invalid_slug(inputs):
         preview.derive_slug(**inputs)
 
 
-def _commands(monkeypatch, env, *, fail=None, auth_ok=True):
-    # Orchestration tests never remove the real checkout cache.
-    monkeypatch.setattr(preview, "clear_local_preview_state", lambda: None)
+@pytest.mark.parametrize("raw, expected", [
+    ("https://github.com/org/repo.git", "https://github.com/org/repo.git"),
+    ("https://github.com/org/repo", "https://github.com/org/repo.git"),
+    ("git@github.com:org/repo.git", "https://github.com/org/repo.git"),
+    ("ssh://git@github.com/org/repo.git", "https://github.com/org/repo.git"),
+    ("https://github.com/org/repo/", "https://github.com/org/repo.git"),
+])
+def test_normalize_git_url(raw, expected):
+    assert preview.normalize_git_url(raw) == expected
+
+
+def test_normalize_git_url_empty_errors():
+    with pytest.raises(ValueError):
+        preview.normalize_git_url("")
+
+
+def _mock(monkeypatch, env, *, exists=False, auth_ok=True, isatty=True,
+          confirm="y", fail=None, pr_head="pr-head-branch"):
+    """Install a fake subprocess.run + stdin and return the recorded (cmd, kwargs) calls."""
     monkeypatch.setattr(preview.os, "environ", dict(env))
+    monkeypatch.setattr(preview.sys.stdin, "isatty", lambda: isatty)
+    monkeypatch.setattr("builtins.input", lambda *a: confirm)
     calls = []
+    created = {"done": False}
 
     def run(cmd, **kwargs):
         calls.append((cmd, kwargs))
         if fail and fail(cmd):
-            raise subprocess.CalledProcessError(1, cmd)
-        output = ""
-        rc = 0
-        if cmd[:3] == ["databricks", "current-user", "me"]:
-            rc = 0 if auth_ok else 1
+            if kwargs.get("check"):
+                raise subprocess.CalledProcessError(1, cmd)
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="boom")
+        rc, out, err = 0, "", ""
         if cmd[:3] == ["git", "branch", "--show-current"]:
-            output = "Feature/My_PR\n"
-        if cmd[:3] == ["databricks", "apps", "get"]:
-            output = json.dumps({"url": "https://preview.example.test"})
-        return subprocess.CompletedProcess(cmd, rc, stdout=output, stderr="auth unavailable" if rc else "")
+            out = "feature/My_PR\n"
+        elif cmd[:4] == ["git", "remote", "get-url", "origin"]:
+            out = "git@github.com:databricks-solutions/genie-ontology-readiness.git\n"
+        elif cmd[:3] == ["gh", "pr", "view"]:
+            out = pr_head + "\n"
+        elif cmd[:3] == ["databricks", "current-user", "me"]:
+            rc, err = (0, "") if auth_ok else (1, "auth unavailable")
+        elif cmd[:3] == ["databricks", "apps", "get"]:
+            if exists or created["done"]:
+                rc, out = 0, json.dumps({"url": "https://preview.example.test"})
+            else:
+                rc, out = 1, ""  # not created yet -> create path
+        elif cmd[:3] == ["databricks", "apps", "create"]:
+            created["done"] = True
+        cp = subprocess.CompletedProcess(cmd, rc, stdout=out, stderr=err)
+        if kwargs.get("check") and rc:
+            raise subprocess.CalledProcessError(rc, cmd, output=out, stderr=err)
+        return cp
 
     monkeypatch.setattr(preview.subprocess, "run", run)
     return calls
 
 
-@pytest.mark.parametrize("profile_args, env, expected", [
-    (["--profile", "contributor"], {"DATABRICKS_PROFILE": "other"}, ["--profile", "contributor"]),
-    ([], {"DATABRICKS_PROFILE": "env-profile"}, ["--profile", "env-profile"]),
-    ([], {"DATABRICKS_HOST": "https://workspace.example.test", "DATABRICKS_TOKEN": "test"}, []),
-    ([], {}, []),
-])
-def test_deploy_auth_and_stateless_environment(monkeypatch, capsys, profile_args, env, expected):
-    env.update(WAREHOUSE_ID="wh-in-chosen-workspace", USE_LAKEBASE="true",
-               LAKEBASE_INSTANCE_NAME="stale", LAKEBASE_ENDPOINT_NAME="stale", TARGET="prod")
-    calls = _commands(monkeypatch, env)
-    preview.main(["deploy", "--pr", "159", *profile_args])
-    cmds = [cmd for cmd, kwargs in calls]
-    assert cmds[0] == ["databricks", "current-user", "me", *expected, "--output", "json"]
-    # Deploy no longer shells out to a local npm build: the frontend is built server-side by
-    # the Databricks Apps platform. post_deploy.py runs straight after the auth check.
-    assert all(cmd[0] != "npm" for cmd in cmds)
-    assert cmds[1] == [sys.executable, str(preview.ROOT / "scripts" / "post_deploy.py")]
-    deployed = calls[1][1]["env"]
-    assert deployed["TARGET"] == "preview"
-    assert deployed["PREVIEW_SLUG"] == "159"
-    assert deployed["WAREHOUSE_ID"] == "wh-in-chosen-workspace"
-    assert deployed["USE_LAKEBASE"] == "false"
-    assert deployed["LAKEBASE_INSTANCE_NAME"] == deployed["LAKEBASE_ENDPOINT_NAME"] == ""
-    assert deployed["BUNDLE_VAR_lakebase_instance_name"] == ""
-    assert deployed["ASSESS_CATALOGS"] == deployed["GENIE_SPACE_ID"] == ""
-    assert deployed["INFRA"] == deployed["RESET_SETTINGS"] == "true"
-    assert cmds[-1] == ["databricks", "apps", "get", "gor-pr-159", *expected, "--output", "json"]
+def _cmds(calls):
+    return [cmd for cmd, _ in calls]
+
+
+def _json_body(calls):
+    """The --json body passed to `apps create`."""
+    for cmd, _ in calls:
+        if cmd[:3] == ["databricks", "apps", "create"]:
+            return json.loads(cmd[cmd.index("--json") + 1])
+    raise AssertionError("no apps create call recorded")
+
+
+def test_deploy_creates_git_app_built_server_side(monkeypatch, capsys):
+    calls = _mock(monkeypatch, {"WAREHOUSE_ID": "wh-123"}, exists=False)
+    preview.main(["deploy", "--pr", "159", "--profile", "contributor"])
+    cmds = _cmds(calls)
+    # No local build, no bundle, no post_deploy — the platform builds the frontend server-side.
+    assert all(c[0] != "npm" for c in cmds)
+    assert all("post_deploy.py" not in " ".join(c) for c in cmds)
+    assert all(not (c[:2] == ["databricks", "bundle"]) for c in cmds)
+    # Orchestration: auth -> existence check -> create -> deploy(from git) -> share -> url.
+    assert cmds[0] == ["databricks", "current-user", "me", "--profile", "contributor", "--output", "json"]
+    assert ["databricks", "apps", "create", "gor-pr-159", "--no-compute", "--json",
+            json.dumps(_json_body(calls)), "--profile", "contributor"] in [list(c) for c in cmds]
+    deploy = next(c for c in cmds if c[:3] == ["databricks", "apps", "deploy"])
+    assert deploy == ["databricks", "apps", "deploy", "gor-pr-159", "--git-branch", "pr-head-branch",
+                      "--git-source-code-path", "app", "--profile", "contributor"]
+    assert any(c[:3] == ["databricks", "apps", "update-permissions"] for c in cmds)
+    body = _json_body(calls)
+    assert body["name"] == "gor-pr-159"
+    assert body["git_repository"] == {"url": REPO_GIT_URL, "provider": "gitHub", "auto_deploy": False}
+    assert body["git_source"] == {"branch": "pr-head-branch", "source_code_path": "app"}
+    assert body["resources"] == [{"name": "sql-warehouse",
+                                  "sql_warehouse": {"id": "wh-123", "permission": "CAN_USE"}}]
+    assert body["user_api_scopes"] == ["sql"]
+    assert "caller_credential_id" not in body["git_repository"]
     assert capsys.readouterr().out.rstrip().endswith("https://preview.example.test")
-    if "DATABRICKS_HOST" in env:
-        assert deployed["DATABRICKS_HOST"] == env["DATABRICKS_HOST"]
 
 
-def test_deploy_preserves_optional_inputs(monkeypatch):
-    calls = _commands(monkeypatch, {"WAREHOUSE_ID": "wh", "ASSESS_CATALOGS": "my-catalog", "GENIE_SPACE_ID": "space"})
-    preview.main(["deploy", "--slug", "my-preview"])
-    deployed = calls[1][1]["env"]
-    assert deployed["ASSESS_CATALOGS"] == "my-catalog"
-    assert deployed["GENIE_SPACE_ID"] == "space"
+def test_deploy_existing_app_redeploys_without_create(monkeypatch):
+    calls = _mock(monkeypatch, {"WAREHOUSE_ID": "wh"}, exists=True)
+    preview.main(["deploy", "--pr", "159"])
+    cmds = _cmds(calls)
+    assert all(c[:3] != ["databricks", "apps", "create"] for c in cmds)
+    assert any(c[:3] == ["databricks", "apps", "deploy"] for c in cmds)
 
 
-@pytest.mark.parametrize("args, slug", [(["--pr", "159"], "159"), (["--slug", "feature"], "feature"),
-                                       ([], "feature-my-pr")])
-def test_destroy_selects_only_preview_without_build_or_warehouse(monkeypatch, args, slug):
-    calls = _commands(monkeypatch, {})
-    preview.main(["destroy", *args, "--profile", "contributor"])
-    assert calls[-1][0] == ["databricks", "bundle", "destroy", "-t", "preview", "--var",
-                            f"preview_slug={slug}", "--profile", "contributor"]
-    assert all(cmd[0] != "npm" and "post_deploy.py" not in " ".join(cmd) for cmd, kwargs in calls)
-    assert "--auto-approve" not in calls[-1][0]
+def test_deploy_branch_override_and_credential(monkeypatch):
+    calls = _mock(monkeypatch, {"WAREHOUSE_ID": "wh", "GIT_CREDENTIAL_ID": "42",
+                                "GIT_URL": "ignored"}, exists=False)
+    preview.main(["deploy", "--slug", "my-preview", "--branch", "topic/x",
+                  "--git-url", "https://github.com/me/fork", "--git-provider", "gitLab"])
+    body = _json_body(calls)
+    assert body["git_source"]["branch"] == "topic/x"
+    assert body["git_repository"]["url"] == "https://github.com/me/fork.git"
+    assert body["git_repository"]["provider"] == "gitLab"
+    assert body["git_repository"]["caller_credential_id"] == 42
+    deploy = next(c for c in _cmds(calls) if c[:3] == ["databricks", "apps", "deploy"])
+    assert "topic/x" in deploy
+
+
+def test_deploy_defaults_branch_to_current_checkout_for_slug(monkeypatch):
+    calls = _mock(monkeypatch, {"WAREHOUSE_ID": "wh"}, exists=False)
+    preview.main(["deploy", "--slug", "feat"])
+    assert _json_body(calls)["git_source"]["branch"] == "feature/My_PR"
+
+
+def test_share_group_override_and_skip(monkeypatch):
+    calls = _mock(monkeypatch, {"WAREHOUSE_ID": "wh", "SHARE_GROUP": ""}, exists=True)
+    preview.main(["deploy", "--pr", "159"])
+    assert all(c[:3] != ["databricks", "apps", "update-permissions"] for c in _cmds(calls))
+
+
+def test_destroy_deletes_app_with_yes(monkeypatch):
+    calls = _mock(monkeypatch, {}, exists=True)
+    preview.main(["destroy", "--pr", "159", "--yes", "--profile", "contributor"])
+    cmds = _cmds(calls)
+    assert cmds[-1] == ["databricks", "apps", "delete", "gor-pr-159", "--profile", "contributor"]
+    assert all(c[0] != "npm" and c[:3] != ["databricks", "apps", "create"]
+               and c[:3] != ["databricks", "apps", "deploy"] for c in cmds)
+
+
+def test_destroy_prompts_and_aborts_on_no(monkeypatch):
+    calls = _mock(monkeypatch, {}, exists=True, isatty=True, confirm="n")
+    preview.main(["destroy", "--pr", "159"])
+    assert all(c[:3] != ["databricks", "apps", "delete"] for c in _cmds(calls))
+
+
+def test_destroy_refuses_without_yes_when_non_interactive(monkeypatch, capsys):
+    calls = _mock(monkeypatch, {}, exists=True, isatty=False)
+    with pytest.raises(SystemExit) as exc:
+        preview.main(["destroy", "--pr", "159"])
+    assert exc.value.code != 0
+    assert "Refusing to delete without confirmation" in capsys.readouterr().err
+    assert all(c[:3] != ["databricks", "apps", "delete"] for c in _cmds(calls))
 
 
 @pytest.mark.parametrize("args, env, auth_ok, message", [
@@ -114,21 +199,23 @@ def test_destroy_selects_only_preview_without_build_or_warehouse(monkeypatch, ar
     (["deploy", "--pr", "159"], {"WAREHOUSE_ID": "wh"}, False, "Cannot authenticate"),
 ])
 def test_missing_inputs_stop_before_mutations(monkeypatch, capsys, args, env, auth_ok, message):
-    calls = _commands(monkeypatch, env, auth_ok=auth_ok)
+    calls = _mock(monkeypatch, env, auth_ok=auth_ok)
     with pytest.raises(SystemExit) as exc:
         preview.main(args)
     assert exc.value.code != 0
     assert message in capsys.readouterr().err
-    assert all(cmd[:3] == ["databricks", "current-user", "me"] for cmd, kwargs in calls)
+    # Nothing beyond the auth probe may have run (no create/deploy/delete).
+    assert all(c[:2] != ["databricks", "apps"] or c[2] == "get" for c in _cmds(calls))
 
 
-def test_failed_publish_does_not_report_success_url(monkeypatch, capsys):
-    calls = _commands(monkeypatch, {"WAREHOUSE_ID": "wh"}, fail=lambda cmd: cmd[0] == sys.executable)
+def test_failed_create_does_not_report_success_url(monkeypatch, capsys):
+    calls = _mock(monkeypatch, {"WAREHOUSE_ID": "wh"}, exists=False,
+                  fail=lambda cmd: cmd[:3] == ["databricks", "apps", "create"])
     with pytest.raises(SystemExit) as exc:
         preview.main(["deploy", "--pr", "159"])
     assert exc.value.code == 1
-    assert not any(cmd[:3] == ["databricks", "apps", "get"] for cmd, kwargs in calls)
     assert "https://preview.example.test" not in capsys.readouterr().out
+    assert all(c[:3] != ["databricks", "apps", "deploy"] for c in _cmds(calls))
 
 
 def test_shell_entry_point_help_from_another_directory(tmp_path):
@@ -138,36 +225,6 @@ def test_shell_entry_point_help_from_another_directory(tmp_path):
     assert result.returncode == 0
     assert "scripts/preview.sh" in result.stdout
     assert "--profile" in result.stdout and "WAREHOUSE_ID" in result.stdout
-
-
-@pytest.mark.parametrize("approval", [[], ["--yes"], ["--auto-approve"]])
-def test_destroy_clears_previous_slug_state_before_each_call(monkeypatch, tmp_path, approval):
-    monkeypatch.setattr(preview, "ROOT", tmp_path)
-    monkeypatch.setattr(preview.os, "environ", {})
-    cache = tmp_path / ".databricks" / "bundle" / "preview"
-    other = cache.parent / "dev" / "terraform.tfstate"
-    other.parent.mkdir(parents=True)
-    other.write_text("shared target must survive")
-    calls = []
-
-    def run(cmd, **kwargs):
-        if cmd[:3] == ["databricks", "bundle", "destroy"]:
-            assert not cache.exists(), "Destroy must not load a different slug's cached state"
-            calls.append(cmd)
-        return subprocess.CompletedProcess(cmd, 0, stdout="{}", stderr="")
-
-    monkeypatch.setattr(preview.subprocess, "run", run)
-    for previous, selected in (("old", "159"), ("159", "160")):
-        cache.mkdir(parents=True)
-        (cache / "terraform.tfstate").write_text(f"gor-pr-{previous}")
-        preview.main(["destroy", "--pr", selected, *approval])
-        expected = ["databricks", "bundle", "destroy", "-t", "preview", "--var", f"preview_slug={selected}"]
-        if approval:
-            expected.append("--auto-approve")
-        assert calls[-1] == expected
-        assert other.read_text() == "shared target must survive"
-    # A fresh slug/cache must also work without any prior local directory.
-    preview.main(["destroy", "--pr", "161", *approval])
 
 
 def test_shell_entry_point_forwards_unattended_destroy_flag(tmp_path):
