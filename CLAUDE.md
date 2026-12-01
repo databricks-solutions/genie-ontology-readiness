@@ -107,35 +107,48 @@ need a single, viewer-independent workspace-wide score.
 
 ## Contributor previews (sanctioned isolated path)
 
-Use `scripts/preview.sh` to test your checked-out PR branch in **any workspace you target**.
-This is the sanctioned exception to the “never deploy by hand” rule for the shared dev/stg/prod
-apps and to the no-destroy rule for their history. The script selects only the `preview` target:
-`gor-pr-<slug>` and per-slug bundle state cannot affect dev/stg/prod. Previews are stateless
-(no Lakebase). You need permission to deploy Databricks Apps, CLI authentication, a SQL warehouse
-you can use in that same workspace, Node/npm, and Python dependencies:
+Use `scripts/preview.sh` to test your PR branch in **any workspace you target**. This is the
+sanctioned exception to the “never deploy by hand” rule for the shared dev/stg/prod apps and to the
+no-destroy rule for their history. A preview is a **full Databricks Apps deploy of `gor-pr-<slug>`
+straight from a Git ref** (the PR branch, source path `app`), so the Apps platform builds the
+frontend **server-side** on deploy (CLAUDE.md: "app/package.json runs the frontend build on
+deploy") — **no local Node/npm, no local `app/frontend/dist`, no Python deps, and no bundle**.
+Previews are per-slug isolated (the app NAME `gor-pr-<slug>`; there is no shared bundle/Terraform
+state to leak) and stateless (only a SQL warehouse resource; no Lakebase). You need permission to
+deploy Databricks Apps, CLI authentication, a SQL warehouse you can use in that same workspace, and
+the branch pushed to the repo (Databricks clones it to build). Resolving the branch from `--pr`
+needs `gh` installed + authenticated; otherwise pass `--branch` (and `--git-url` for a fork):
 
 ```bash
-python3 -m venv .venv
-.venv/bin/python -m pip install -r requirements-dev.txt
-PYTHON=.venv/bin/python WAREHOUSE_ID=<your-warehouse-id> bash scripts/preview.sh deploy --profile <your-profile> --pr 159
-# Tear down using the same workspace, slug, and deploying identity:
-PYTHON=.venv/bin/python bash scripts/preview.sh destroy --profile <your-profile> --pr 159
+WAREHOUSE_ID=<your-warehouse-id> bash scripts/preview.sh deploy --profile <your-profile> --pr 159
+# Tear down (same workspace + deploying identity):
+bash scripts/preview.sh destroy --profile <your-profile> --pr 159 --yes
 ```
 
-Deploy builds the frontend, publishes the local checkout, and prints the app URL. `--pr` takes
-precedence over `--slug`; with neither, the script lowercases the current git branch and replaces
-invalid characters with hyphens. Slugs must contain only `[a-z0-9-]`, start/end with a letter or digit, and fit 23 characters; use
-`--pr` or a shorter `--slug` for a long branch. Destroy needs no warehouse and prompts for confirmation by default.
-For unattended/agent teardown, pass `--yes` (alias `--auto-approve`) to skip the prompt.
-Keep the same explicit slug when tearing down after switching branches. The script clears the local
-preview bundle cache before summary/deploy/destroy so sequential slugs cannot reuse stale local state.
+Deploy points the app at the Git ref via `databricks apps create`/`deploy` (`git_repository` +
+`git_source`), triggers the server-side build, grants the all-users group `CAN_USE`, and prints the
+URL. The **Git branch** defaults to the PR head for `--pr` (via `gh pr view`), else the current
+checked-out branch; override with `--branch`. The **slug** (app name) comes from `--pr`, `--slug`,
+or a sanitized current branch (`[a-z0-9-]`, start/end alphanumeric, ≤23 chars). The repo URL for
+`--pr` is the PR's head repository (fork PRs deploy from the fork), else the `origin` remote
+(`--git-url` / `--git-provider` override). If `gor-pr-<slug>` already exists, the deploy reads its
+config and reconciles: it redeploys the requested branch when repo/provider/warehouse match, and
+otherwise stops with an actionable error (no git source → legacy bundle preview, or a different
+repo/warehouse → destroy and redeploy) rather than proceeding with stale config or failing
+opaquely. This path does NOT use `post_deploy.py` or the DABs bundle — there is no preview bundle
+target, no `app/frontend/dist` artifact, and no local build. Destroy deletes the app and prompts
+for confirmation unless `--yes` (alias `--auto-approve`) is passed (required for unattended/agent
+teardown).
 
 `--profile` overrides `DATABRICKS_PROFILE`; if both are absent, normal CLI default auth applies,
-including `DATABRICKS_HOST` with credentials. No workspace or profile is built in. Optional
-`ASSESS_CATALOGS` and `GENIE_SPACE_ID` default to empty. Automatic catalog/system grants are skipped
-for previews, so restricted data is reported as unavailable; an admin can apply the app's
-`/api/setup/grants` SQL separately if needed. Always run `destroy` when finished. See
-`bash scripts/preview.sh --help` for inputs.
+including `DATABRICKS_HOST` with credentials. No workspace or profile is built in. Optional env:
+`GIT_CREDENTIAL_ID` (a Databricks Git-credential id if the repo needs clone auth; a public repo
+usually does not) and `SHARE_GROUP` (all-users group to grant, default `account users`; empty to
+skip). The preview runs the **committed** `app.yaml` (history stays off without a `lakebase-db`
+resource; `ASSESS_CATALOGS` / `GENIE_SPACE_ID` use their committed defaults — commit changes on
+your branch to customize). Automatic catalog/system grants are skipped for previews, so restricted
+data is reported as unavailable; an admin can apply the app's `/api/setup/grants` SQL separately if
+needed. Always run `destroy` when finished. See `bash scripts/preview.sh --help` for inputs.
 
 ## Auth: on-behalf-of-user by default, service-principal fallback
 
