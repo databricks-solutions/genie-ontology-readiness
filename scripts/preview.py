@@ -482,7 +482,10 @@ def _pg_ensure(get_verb, resource_name, create_cmd, env, auth_args, label):
              timeout=LAKEBASE_CALL_TIMEOUT)
     if r.returncode == 0:
         return
-    if "already exists" in (r.stdout + r.stderr).lower():
+    # get-first is the primary reuse path; this covers the get-absent-then-create race, matching
+    # the REAL conflict signals (ALREADY_EXISTS / RESOURCE_CONFLICT), not just a literal string, so
+    # a concurrent create falls back to reuse instead of wrongly degrading the preview to stateless.
+    if any(s in (r.stdout + r.stderr).lower() for s in _PG_ALREADY_EXISTS):
         print(f"  reuse {label} {resource_name} (already exists)")
         return
     raise ValueError(f"could not create {label} {resource_name}: "
@@ -516,16 +519,20 @@ def _pg_db_name(slug):
     return name[:63]
 
 
-def _provision_preview_lakebase(project_id, slug, env, auth_args, *, source_branch_id, ttl):
+def _provision_preview_lakebase(project_id, slug, sp_client_id, env, auth_args, *,
+                                source_branch_id, ttl):
     """Create-or-reuse the dedicated project, the per-PR branch (copy-on-write off the source
-    branch), its read-write endpoint, and its database. Returns the attach destination
-    ``{"branch", "database", "endpoint"}``; raises ValueError on a hard provisioning failure (the
-    caller isolates that into a stateless deploy).
+    branch), its read-write endpoint, the app SP's OWNING Postgres role, and the database. Returns
+    the attach destination ``{"branch", "database", "endpoint"}``; raises ValueError on a hard
+    provisioning failure (the caller isolates that into a stateless deploy).
 
     The dedicated project is SHARED and long-lived (reused across previews); only the branch +
-    database are per-PR. The database is created fresh in the branch, so the app's SP creates and
-    OWNS its history schema there (no cross-user grant needed; the SP's Postgres role, created by
-    the caller before compute starts, is the only DB-level prerequisite)."""
+    role + database are per-PR. The database is created OWNED BY the SP's role, so the SP creates
+    and owns its history schema on it (no cross-user grant needed).
+
+    Ordering is load-bearing: project -> branch -> endpoint -> SP ROLE -> database. create-database
+    REQUIRES spec.role to name an EXISTING role in the SAME branch (the owner), so the role must be
+    created first."""
     pid = _pg_id(project_id)
     project = f"projects/{pid}"
     branch_id = _preview_branch_id(slug)
@@ -544,13 +551,17 @@ def _provision_preview_lakebase(project_id, slug, env, auth_args, *, source_bran
     # 3. Read-write compute endpoint on the branch (history writes need one).
     _pg_ensure("get-endpoint", endpoint, ["create-endpoint", branch, LAKEBASE_ENDPOINT_ID],
                env, auth_args, "Lakebase endpoint")
-    # 4. Fresh per-PR database. create-database REQUIRES the `database` body object to carry a
-    #    non-default subfield: pass spec.postgres_database = the underscore Postgres NAME (the
-    #    hyphenated --database-id alone leaves the `database` message empty -> "Field 'database' is
-    #    required and must contain at least one subfield with a non-default value!"). The resource
-    #    id stays hyphenated (gor-pr-<slug>); the Postgres name is gor_pr_<slug>. The app resolves
-    #    the underscore name from the resource at runtime (databricks-postgres trap handled there).
-    db_body = json.dumps({"spec": {"postgres_database": _pg_db_name(slug)}})
+    # 4. The app SP's Postgres role — created BEFORE the database because the database's owner
+    #    (spec.role) must reference an existing role in the same branch.
+    role_name = _ensure_sp_postgres_role(branch, sp_client_id, env, auth_args)
+    # 5. Fresh per-PR database. create-database REQUIRES the `database` body to carry spec.role (the
+    #    OWNING role's RESOURCE NAME: projects/<p>/branches/<b>/roles/gor-<sp>) AND
+    #    spec.postgres_database (the underscore Postgres NAME). The hyphenated --database-id alone
+    #    leaves the body empty ("Field 'database' is required ...") and omitting role is rejected
+    #    ("Field 'database.spec.role' is required ..."). The resource id stays hyphenated
+    #    (gor-pr-<slug>); the Postgres name is gor_pr_<slug>; the app resolves the underscore name
+    #    from the attached resource at runtime (databricks-postgres trap handled there).
+    db_body = json.dumps({"spec": {"postgres_database": _pg_db_name(slug), "role": role_name}})
     _pg_ensure("get-database", database,
                ["create-database", branch, "--database-id", branch_id, "--json", db_body],
                env, auth_args, "Lakebase database")
@@ -577,9 +588,11 @@ def _sp_client_id(app):
 
 def _ensure_sp_postgres_role(branch, sp_client_id, env, auth_args):
     """Create-or-reuse the app SP's Postgres role on the branch (``role_id = gor-<sp>``,
-    ``postgres_role`` = the SP client-id UUID). Raises ValueError on a hard failure (missing SP id,
-    or a non-conflict create error) so the caller can isolate it and fall back to a truly stateless
-    app; an already-existing role is reuse, not failure."""
+    ``postgres_role`` = the SP client-id UUID) and return its RESOURCE NAME
+    (``projects/<p>/branches/<b>/roles/gor-<sp>``), which create-database uses as the owner
+    (spec.role). Raises ValueError on a hard failure (missing SP id, or a non-conflict create
+    error) so the caller can isolate it and fall back to a truly stateless app; an already-existing
+    role is reuse, not failure."""
     if not sp_client_id:
         raise ValueError("the app's service-principal id is not known, so the Postgres role "
                          "cannot be created")
@@ -587,7 +600,7 @@ def _ensure_sp_postgres_role(branch, sp_client_id, env, auth_args):
     name = f"{branch}/roles/{role_id}"
     if _pg_get_json("get-role", name, env, auth_args) is not None:
         print(f"  reuse SP Postgres role {name}")
-        return
+        return name
     body = json.dumps({"spec": {"identity_type": "SERVICE_PRINCIPAL",
                                 "postgres_role": sp_client_id, "auth_method": "LAKEBASE_OAUTH_V1"}})
     print(f"  create SP Postgres role {name}")
@@ -596,6 +609,7 @@ def _ensure_sp_postgres_role(branch, sp_client_id, env, auth_args):
     if r.returncode and not any(s in (r.stdout + r.stderr).lower() for s in _PG_ALREADY_EXISTS):
         raise ValueError(f"could not create the SP Postgres role: "
                          f"{(r.stderr or r.stdout).strip()[:160] or 'create-role failed'}")
+    return name
 
 
 def _attached_lakebase_branch(app):
@@ -623,10 +637,16 @@ def _resources_without_lakebase(app):
 
 def _apps_update_resources(app_name, resources, env, auth_args):
     """Set the app's resources via ``apps update`` (also re-asserts user_api_scopes). Returns True
-    on success. Mirrors post_deploy._update_resources' merge (update_mask replaces the array)."""
+    on success, False on any failure (non-zero rc OR a hung/timed-out call). NEVER raises, so both
+    attach and detach are fully failure-isolated. Mirrors post_deploy._update_resources' merge
+    (update_mask replaces the array)."""
     payload = json.dumps({"resources": resources, "user_api_scopes": ["sql"]})
-    r = _run(["databricks", "apps", "update", app_name, "--json", payload, *auth_args],
-             env, capture=True)
+    try:
+        r = _run(["databricks", "apps", "update", app_name, "--json", payload, *auth_args],
+                 env, capture=True)
+    except (ValueError, OSError) as exc:  # _run turns a hung/timed-out call into ValueError
+        print(f"  (warning) apps update (resources) failed: {exc}")
+        return False
     if r.returncode:
         print(f"  (warning) apps update (resources) failed: {(r.stderr or r.stdout).strip()[:160]}")
         return False
@@ -644,14 +664,17 @@ def _attach_lakebase(app_name, app, resource, env, auth_args):
 
 def _ensure_lakebase_detached(app_name, app, env, auth_args):
     """Make the app genuinely stateless: if a ``lakebase-db`` resource is attached, remove it (so
-    opt-out and failed-provisioning redeploys never leave history silently ON). No-op when none is
-    attached. Best-effort (warns on failure); never raises."""
+    opt-out and failed-provisioning redeploys never leave history silently ON). NEVER raises.
+
+    Returns True when the app ends up with no lakebase-db (already none, or detached now), and
+    False when a detach was needed but FAILED — the caller must then warn loudly (history state is
+    uncertain) rather than claim stateless."""
     if not _attached_lakebase_branch(app):
-        return
+        return True
     if _apps_update_resources(app_name, _resources_without_lakebase(app), env, auth_args):
         print("  detached the lakebase-db resource (stateless)")
-    else:
-        print("  (warning) could not detach the existing lakebase-db resource; history may remain on")
+        return True
+    return False
 
 
 def _reconcile_preview_lakebase(app_name, app, project_id, slug, lakebase_on, env, auth_args):
@@ -663,35 +686,42 @@ def _reconcile_preview_lakebase(app_name, app, project_id, slug, lakebase_on, en
     both in place before the start-time git auto-deploy.
 
     - Opt-out (lakebase_on False): ensure NO lakebase-db remains (detach if present) -> stateless.
-    - On: provision project/branch/endpoint/database, create the SP role, attach the resource. ANY
+    - On: provision project/branch/endpoint/SP-role/database (that order), attach the resource. ANY
       error -> warn, detach any lakebase-db (so a failed provision never leaves history silently
       on), and return False (stateless). The deploy continues regardless."""
     if not lakebase_on:
         print("[Lakebase] disabled for this preview (--no-lakebase / PREVIEW_LAKEBASE=off); "
               "ensuring the app is stateless")
-        _ensure_lakebase_detached(app_name, app, env, auth_args)
+        # Detach INSIDE the isolation: _ensure_lakebase_detached never raises, so even an
+        # apps-update timeout here cannot abort the deploy; a failed detach warns loudly.
+        if not _ensure_lakebase_detached(app_name, app, env, auth_args):
+            print("  (warning) could NOT detach the existing lakebase-db resource; the preview may "
+                  "STILL HAVE HISTORY ON (Lakebase state uncertain). Continuing with the deploy.")
         return False
     source_branch = (env.get("PREVIEW_LAKEBASE_SOURCE_BRANCH") or DEFAULT_LAKEBASE_SOURCE_BRANCH).strip()
     ttl = (env.get("PREVIEW_LAKEBASE_BRANCH_TTL") or "").strip()
     try:
-        prov = _provision_preview_lakebase(project_id, slug, env, auth_args,
-                                           source_branch_id=source_branch, ttl=ttl)
-        # Role BEFORE compute start (before the git auto-deploy) so the first container can log in.
-        # Prefer the SP id already in hand (the create response / live app); only if it is missing
-        # re-read it (a last resort — some CLI `--no-wait` create outputs may omit it).
+        # SP id first — it owns the Postgres role, which the database references as its owner.
+        # Prefer the id already in hand (the create response / live app); re-read only if missing
+        # (a last resort — some CLI `--no-wait` create outputs may omit it). Provisioning (incl.
+        # the SP role) runs BEFORE compute starts, so the start-time git auto-deploy container
+        # already has both its role and the attached resource.
         sp = _sp_client_id(app) or _sp_client_id(_get_app(app_name, env, auth_args))
-        _ensure_sp_postgres_role(prov["branch"], sp, env, auth_args)
+        prov = _provision_preview_lakebase(project_id, slug, sp, env, auth_args,
+                                           source_branch_id=source_branch, ttl=ttl)
         _attach_lakebase(app_name, app, _lakebase_postgres_resource(prov), env, auth_args)
         return True
     except (ValueError, OSError) as exc:
         print(f"  (warning) Lakebase setup failed ({exc}); the preview will run STATELESS "
               "(history off). The app itself is unaffected.")
-        # Never leave a half-attached resource: detach so the app is genuinely stateless.
-        try:
-            _ensure_lakebase_detached(app_name, _get_app(app_name, env, auth_args) or app,
-                                      env, auth_args)
-        except (ValueError, OSError):
-            pass
+        # Reliably ATTEMPT to detach any existing lakebase-db so a prior attachment can't leave
+        # history silently ON. If the detach itself fails, do NOT claim stateless — warn loudly
+        # that the app may retain its previous Lakebase attachment. Never aborts the deploy.
+        if not _ensure_lakebase_detached(app_name, _get_app(app_name, env, auth_args) or app,
+                                         env, auth_args):
+            print("  (warning) could NOT detach a prior lakebase-db resource after the failure; the "
+                  "app MAY RETAIN its previous Lakebase attachment (history state UNCERTAIN). "
+                  "Continuing with the deploy.")
         return False
 
 

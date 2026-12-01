@@ -108,7 +108,7 @@ def _mock(monkeypatch, env, *, existing=None, auth_ok=True, isatty=True, confirm
           active_deploy_id=None, active_deploy_state="SUCCEEDED", deployment_states=None,
           pre_deploy_ids=(), deploy_emits_id=True, reveal_new=True, snapshot_bad=None,
           hang=None, sp_client_id="sp-abc-123", lb_existing=(), pg_db_name=None,
-          attached_branch=None, pg_fail=None, branch_missing=False):
+          attached_branch=None, pg_fail=None, branch_missing=False, pg_conflict=None):
     """Install a fake subprocess.run + stdin and return the recorded (cmd, kwargs) calls.
 
     existing: None -> the app does not exist (create path); True -> a default compatible
@@ -206,6 +206,8 @@ def _mock(monkeypatch, env, *, existing=None, auth_ok=True, isatty=True, confirm
             name = cmd[3] if len(cmd) > 3 else ""
             if pg_fail and pg_fail(cmd):
                 rc, err = 1, "postgres command failed"
+            elif pg_conflict and pg_conflict(cmd):
+                rc, err = 1, "RESOURCE_ALREADY_EXISTS: resource already exists"
             elif verb == "delete-branch" and branch_missing:
                 rc, err = 1, "RESOURCE_DOES_NOT_EXIST: branch does not exist"
             elif verb == "get-database" and pg_db_name:
@@ -345,21 +347,26 @@ def test_deploy_creates_git_app_built_server_side(monkeypatch, capsys):
     assert ["databricks", "postgres", "create-project", "gor-previews"] in [c[:4] for c in cmds]
     assert any(c[:3] == ["databricks", "postgres", "create-branch"]
                and c[3] == "projects/gor-previews" and c[4] == "gor-pr-159" for c in cmds)
-    # create-database carries the required `database` body: spec.postgres_database = the UNDERSCORE
-    # Postgres name (hyphenated --database-id alone is rejected). Resource id stays hyphenated.
+    # create-database carries the required `database` body: BOTH spec.postgres_database (the
+    # UNDERSCORE Postgres name) AND spec.role (the OWNING role's RESOURCE NAME). The hyphenated
+    # --database-id alone is rejected ("Field 'database' is required ..."), and omitting role is
+    # rejected ("Field 'database.spec.role' is required ..."). Resource id stays hyphenated.
     cdb = next(c for c in cmds if c[:3] == ["databricks", "postgres", "create-database"])
     assert cdb[3] == "projects/gor-previews/branches/gor-pr-159"
     assert "--database-id" in cdb and cdb[cdb.index("--database-id") + 1] == "gor-pr-159"
-    assert json.loads(cdb[cdb.index("--json") + 1]) == {"spec": {"postgres_database": "gor_pr_159"}}
-    # SP role (gor-<sp>, postgres_role = the SP UUID) created BEFORE compute start (F): role create
-    # precedes any `apps start` — here there is no start (fresh create is STARTING), but it must
-    # precede the deploy and be on the branch.
+    assert json.loads(cdb[cdb.index("--json") + 1]) == {"spec": {
+        "postgres_database": "gor_pr_159",
+        "role": "projects/gor-previews/branches/gor-pr-159/roles/gor-sp-abc-123"}}
+    # SP role (gor-<sp>, postgres_role = the SP UUID) on the branch, created BEFORE the database
+    # (its owner) and BEFORE compute start (F).
     role = next(c for c in cmds if c[:3] == ["databricks", "postgres", "create-role"])
     assert role[3] == "projects/gor-previews/branches/gor-pr-159"
     assert "gor-sp-abc-123" in role and json.dumps(
         {"spec": {"identity_type": "SERVICE_PRINCIPAL", "postgres_role": "sp-abc-123",
                   "auth_method": "LAKEBASE_OAUTH_V1"}}) in role
     i_role = next(i for i, c in enumerate(cmds) if c[:3] == ["databricks", "postgres", "create-role"])
+    i_cdb = next(i for i, c in enumerate(cmds) if c[:3] == ["databricks", "postgres", "create-database"])
+    assert i_role < i_cdb  # role before the database (G: database spec.role references it)
     assert i_role < i_deploy  # role before the tracked git deploy
     # No app.yaml rendering and no Postgres database NAME rendered into env anywhere.
     assert all("LAKEBASE_DATABASE" not in " ".join(c) for c in cmds)
@@ -942,6 +949,80 @@ def test_deploy_role_timeout_degrades_to_stateless(monkeypatch, capsys):
     assert "Lakebase setup failed" in out
     assert out.rstrip().endswith("https://preview.example.test")
     assert any(c[:3] == ["databricks", "apps", "deploy"] for c in _cmds(calls))
+
+
+def test_create_database_body_has_nonempty_role_created_first(monkeypatch):
+    """G: create-database carries a NON-EMPTY spec.role (the owning role resource name) AND the SP
+    role is created BEFORE create-database (the database spec references it as owner)."""
+    calls = _mock(monkeypatch, {"WAREHOUSE_ID": "wh"}, existing=None, compute_states=["STARTING", "ACTIVE"])
+    preview.main(["deploy", "--pr", "7"])
+    cmds = _cmds(calls)
+    cdb = next(c for c in cmds if c[:3] == ["databricks", "postgres", "create-database"])
+    spec = json.loads(cdb[cdb.index("--json") + 1])["spec"]
+    assert spec["role"] == "projects/gor-previews/branches/gor-pr-7/roles/gor-sp-abc-123"
+    assert spec["role"]  # non-empty (the live "Field 'database.spec.role' is required" fix)
+    assert spec["postgres_database"] == "gor_pr_7"
+    i_role = next(i for i, c in enumerate(cmds) if c[:3] == ["databricks", "postgres", "create-role"])
+    i_cdb = next(i for i, c in enumerate(cmds) if c[:3] == ["databricks", "postgres", "create-database"])
+    assert i_role < i_cdb
+
+
+def test_opt_out_detach_timeout_still_deploys(monkeypatch, capsys):
+    """codex #2: --no-lakebase with an EXISTING attachment where the detach `apps update` TIMES OUT
+    must NOT abort — the failure is isolated, a loud warning is printed, and the git deploy runs
+    (exit 0, URL printed)."""
+    _mock(monkeypatch, {"WAREHOUSE_ID": "wh"}, existing=True,
+          attached_branch="projects/gor-previews/branches/gor-pr-159",
+          hang=lambda c: c[:3] == ["databricks", "apps", "update"])
+    preview.main(["deploy", "--pr", "159", "--no-lakebase"])
+    out = capsys.readouterr().out
+    assert "STILL HAVE HISTORY ON" in out  # loud uncertain-state warning, not an abort
+    assert out.rstrip().endswith("https://preview.example.test")
+
+
+def test_provisioning_failure_with_existing_attachment_attempts_detach(monkeypatch):
+    """codex #3: an EXISTING lakebase-db + a provisioning failure must ATTEMPT to detach the stale
+    resource (so history can't silently stay on), and still deploy."""
+    calls = _mock(monkeypatch, {"WAREHOUSE_ID": "wh"}, existing=True,
+                  attached_branch="projects/gor-previews/branches/gor-pr-159",
+                  pg_fail=lambda c: c[:3] == ["databricks", "postgres", "create-branch"])
+    preview.main(["deploy", "--pr", "159"])
+    cmds = _cmds(calls)
+    # A detach `apps update` was issued dropping the lakebase-db (warehouse kept).
+    detach = next(c for c in cmds if c[:3] == ["databricks", "apps", "update"])
+    payload = json.loads(detach[detach.index("--json") + 1])
+    assert all(r["name"] != "lakebase-db" for r in payload["resources"])
+    assert any(r["name"] == "sql-warehouse" for r in payload["resources"])
+    assert any(c[:3] == ["databricks", "apps", "deploy"] for c in cmds)  # deploy still ran
+
+
+def test_provisioning_failure_detach_failure_warns_uncertain_not_stateless(monkeypatch, capsys):
+    """codex #3: when BOTH provisioning AND the follow-up detach fail, do NOT claim stateless —
+    warn loudly that history state is UNCERTAIN, and still deploy (exit 0)."""
+    def boom(cmd):
+        return (cmd[:3] == ["databricks", "postgres", "create-branch"]
+                or cmd[:3] == ["databricks", "apps", "update"])
+    _mock(monkeypatch, {"WAREHOUSE_ID": "wh"}, existing=True,
+          attached_branch="projects/gor-previews/branches/gor-pr-159", hang=boom)
+    preview.main(["deploy", "--pr", "159"])
+    out = capsys.readouterr().out
+    assert "history state UNCERTAIN" in out
+    assert out.rstrip().endswith("https://preview.example.test")
+
+
+def test_create_or_reuse_tolerates_conflict_race(monkeypatch, capsys):
+    """codex #5: a get-absent-then-create race where create raises RESOURCE_ALREADY_EXISTS is
+    treated as REUSE (not a hard error that would wrongly degrade to stateless). History stays on."""
+    calls = _mock(monkeypatch, {"WAREHOUSE_ID": "wh"}, existing=None, compute_states=["STARTING", "ACTIVE"],
+                  attached_branch="projects/gor-previews/branches/gor-pr-159",
+                  pg_conflict=lambda c: c[:3] == ["databricks", "postgres", "create-branch"])
+    preview.main(["deploy", "--pr", "159"])
+    out = capsys.readouterr().out
+    assert "already exists" in out  # fell back to reuse
+    assert "Lakebase setup failed" not in out  # NOT treated as a failure
+    # Provisioning continued past the branch to the database + attach.
+    assert any(c[:3] == ["databricks", "postgres", "create-database"] for c in _cmds(calls))
+    assert out.rstrip().endswith("https://preview.example.test")
 
 
 def test_deploy_existing_app_attaches_lakebase_resource(monkeypatch):
