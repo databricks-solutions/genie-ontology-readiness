@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { createElement } from 'react';
 import Scorecard from '../src/components/Scorecard';
 
@@ -358,9 +358,23 @@ describe('Schema request supersede (non-prefill catalog switching)', () => {
     // overwrite 'main'. (Resolving stale-first would pass even without the guard.)
     schemaCalls[1].resolve({ schemas: [{ name: 'events' }], available: true }); // main: 1 schema
     await waitFor(() => expect(schemaTrigger().textContent).toMatch(/All 1 schemas/));
-    schemaCalls[0].resolve(schemaData.sales); // sales: 2 schemas — stale, must be ignored
-    // Give the late resolution a chance to (wrongly) apply, then assert it did not.
-    await Promise.resolve();
+
+    // Resolve the stale 'sales' response and FULLY flush it inside act(): await the
+    // mock promise's adoption, the fetch `.then` handler, and any React state update it
+    // would (wrongly) trigger — so the stale handler definitely RUNS and is rejected by
+    // the generation guard before we assert. A bare `await Promise.resolve()` only ticks
+    // one microtask and could assert before a broken handler applied the stale data.
+    await act(async () => {
+      schemaCalls[0].resolve(schemaData.sales); // sales: 2 schemas — stale, must be ignored
+      await schemaCalls[0].promise; // adoption of the resolved value
+      // A few extra turns to let the apiGet async wrapper's `.then` chain and any
+      // resulting setState settle.
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // The generation guard dropped the stale response: 'main' schemas survive unchanged.
     expect(schemaTrigger().textContent).toMatch(/All 1 schemas/);
     expect(schemaTrigger().textContent).not.toMatch(/All 2 schemas/);
   });
