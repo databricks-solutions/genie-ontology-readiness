@@ -23,9 +23,9 @@ import uuid
 from html.parser import HTMLParser
 from typing import Optional
 
-import aiohttp
+import asyncio
 
-from server.user_agent import with_ua
+from server.sdk_client import async_call, workspace_client_for_token
 
 logger = logging.getLogger(__name__)
 
@@ -346,33 +346,21 @@ async def _identity_from_token(token: str) -> Optional[str]:
         if age < (_IDENTITY_TTL if hit[1] else _IDENTITY_NEGATIVE_TTL):
             return hit[1]
 
-    from server.config import get_workspace_host
+    async def lookup():
+        w = await workspace_client_for_token(token)
+        return await async_call(w.current_user.me)
 
-    host = get_workspace_host()
-    if not host:
-        _remember_identity(fingerprint, None)
-        return None
     try:
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=_IDENTITY_LOOKUP_TIMEOUT), headers=with_ua()) as session:
-            async with session.get(
-                f"{host}/api/2.0/preview/scim/v2/Me",
-                headers={"Authorization": f"Bearer {token}"},
-            ) as response:
-                if response.status != 200:
-                    logger.warning("identity lookup returned %s; falling back to the forwarded header",
-                                   response.status)
-                    _remember_identity(fingerprint, None)
-                    return None
-                data = await response.json()
+        user = await asyncio.wait_for(lookup(), timeout=_IDENTITY_LOOKUP_TIMEOUT)
     except Exception as e:
         logger.warning(f"identity lookup failed ({type(e).__name__}); falling back to the forwarded header")
         _remember_identity(fingerprint, None)
         return None
 
-    identity = (data.get("userName") or "").strip().lower()
+    identity = (user.user_name or "").strip().lower()
     if not identity:
-        emails = data.get("emails") or []
-        identity = next((e.get("value", "") for e in emails if e.get("primary")), "").strip().lower()
+        emails = user.emails or []
+        identity = next(((e.value or "") for e in emails if e.primary), "").strip().lower()
     if not identity:
         _remember_identity(fingerprint, None)
         return None

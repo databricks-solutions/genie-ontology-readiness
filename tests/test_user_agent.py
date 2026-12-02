@@ -110,9 +110,9 @@ class SessionTaggingDriftGuard(unittest.TestCase):
 
     def test_persistent_llm_session_tagged_at_call_sites(self):
         shared = (_SERVER_DIR / "routes" / "_shared.py").read_text()
-        # Both the streaming POST and the serving-endpoints GET must wrap headers.
+        # The streaming POST uses the persistent session; model listing uses the SDK.
         self.assertGreaterEqual(
-            shared.count("with_ua("), 2, "persistent LLM session call sites must use with_ua()"
+            shared.count("with_ua("), 1, "persistent LLM session call sites must use with_ua()"
         )
 
 

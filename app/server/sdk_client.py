@@ -147,6 +147,16 @@ async def workspace_client(force_sp: bool = False) -> WorkspaceClient:
         ) from e
 
 
+async def workspace_client_for_token(token: str) -> WorkspaceClient:
+    """Build a tagged PAT client for an explicit token, regardless of FORCE_SP.
+
+    Discovery runs off the loop; callers can bound construction plus their read.
+    """
+    return await asyncio.wait_for(
+        async_call(_pat_client, token), timeout=CLIENT_BUILD_DEADLINE_SECONDS,
+    )
+
+
 async def async_call(fn: Callable[..., T], *args, **kwargs) -> T:
     """Run one synchronous SDK call on the default executor, off the event loop.
 
