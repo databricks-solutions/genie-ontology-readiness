@@ -5,6 +5,7 @@ import time
 import logging
 import socket
 import ssl
+import threading
 import uuid
 import asyncio
 from contextlib import asynccontextmanager, contextmanager
@@ -32,26 +33,46 @@ _CREDENTIAL_TIMEOUT_SECONDS = 10
 # the mint runs under _suppress_sdk_body_logging to keep the token out of the log.
 _SDK_LOGGER_NAME = "databricks.sdk"
 
+# Reference-counted suppression state, guarded by a lock because credential mints
+# CAN overlap (multiple users, concurrent credential refreshes) and each runs the
+# guard in its own worker thread. The lock serializes the enter/exit bookkeeping so
+# the ``databricks.sdk`` level is lifted exactly once (on the first active mint) and
+# restored exactly once to its ORIGINAL value (after the last concurrent mint
+# exits) — never lifted mid-overlap, never left permanently changed. Without the
+# refcount, one mint restoring on exit would un-suppress the logger while another
+# mint is still in flight (leaking its token) and could strand the level at INFO.
+_sdk_log_lock = threading.Lock()
+_sdk_log_state = {"count": 0, "saved_level": logging.NOTSET}
+
 
 @contextmanager
 def _suppress_sdk_body_logging():
-    """Lift the ``databricks.sdk`` logger above DEBUG for the duration of the block,
-    so the SDK transport cannot DEBUG-log the (unredacted) credential response body.
+    """Keep the ``databricks.sdk`` logger above DEBUG while ANY credential mint is
+    active, so the SDK transport cannot DEBUG-log the (unredacted) credential
+    response body — concurrency-safe across overlapping mints.
 
-    Narrow and reversible: it only raises the level to INFO when DEBUG is currently
-    effective (higher-severity SDK logging keeps flowing), and the prior level is
-    ALWAYS restored in ``finally`` — including on exception — so nothing is muted
-    globally or beyond this call. Applied inside the worker-thread mint (not on the
-    event loop) so that even a mint whose ``asyncio.wait_for`` times out and orphans
-    its worker thread still suppresses a late response-body log."""
+    Reference-counted under ``_sdk_log_lock``: the first concurrent entrant records
+    the current level and (only if DEBUG is effective) raises it to INFO; the last
+    to exit restores that saved level. The restore in ``finally`` runs even on
+    exception. Higher-severity SDK logging keeps flowing and the logger is never
+    muted globally or left modified past the final mint. Applied inside the
+    worker-thread mint (not on the event loop) so that even a mint whose
+    ``asyncio.wait_for`` times out and orphans its worker thread still suppresses a
+    late response-body log."""
     sdk_logger = logging.getLogger(_SDK_LOGGER_NAME)
-    previous_level = sdk_logger.level
+    with _sdk_log_lock:
+        if _sdk_log_state["count"] == 0:
+            _sdk_log_state["saved_level"] = sdk_logger.level
+            if sdk_logger.getEffectiveLevel() < logging.INFO:
+                sdk_logger.setLevel(logging.INFO)
+        _sdk_log_state["count"] += 1
     try:
-        if sdk_logger.getEffectiveLevel() < logging.INFO:
-            sdk_logger.setLevel(logging.INFO)
         yield
     finally:
-        sdk_logger.setLevel(previous_level)
+        with _sdk_log_lock:
+            _sdk_log_state["count"] -= 1
+            if _sdk_log_state["count"] == 0:
+                sdk_logger.setLevel(_sdk_log_state["saved_level"])
 
 
 def _credential_shape(credential) -> str:

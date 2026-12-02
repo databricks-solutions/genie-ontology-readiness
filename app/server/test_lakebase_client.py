@@ -3,6 +3,7 @@ import asyncio
 import logging
 import os
 import ssl
+import threading
 import time
 import types
 import unittest
@@ -562,6 +563,78 @@ class CredentialMintSdkTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(captured, [])   # but the SDK's DEBUG body log was suppressed
         for r in captured:
             self.assertNotIn(SECRET, r.getMessage())
+
+    def test_overlapping_mints_never_leak_and_restore_the_level(self):
+        # Mints CAN overlap (multiple users / credential refreshes), and the guard
+        # mutates the process-wide `databricks.sdk` logger level, so it must be
+        # concurrency-safe. This models two _mint() calls on separate threads whose
+        # guard windows overlap: A enters first (so A is the thread that lifts the
+        # level), B enters while A is still inside, A exits, then B emits its
+        # token-bearing body log while still in-flight. A racy (non-refcounted)
+        # guard both leaks B's token (A's exit restored DEBUG mid-overlap) and
+        # leaves the logger permanently at INFO (A's saved level lost).
+        SECRET = "dapi-overlap-race-token-abc"
+        sdk_logger = logging.getLogger("databricks.sdk")
+
+        append_lock = threading.Lock()
+        captured = []
+
+        class _Capture(logging.Handler):
+            def emit(self, record):
+                with append_lock:
+                    captured.append(record)
+
+        a_entered = threading.Event()
+        b_entered = threading.Event()
+        a_exited = threading.Event()
+        errors = []
+
+        def thread_a():
+            try:
+                with lc._suppress_sdk_body_logging():
+                    a_entered.set()                 # A entered first → A lifts the level
+                    if not b_entered.wait(timeout=5):
+                        errors.append("B never entered its guard")
+                # A's guard has now exited.
+            except Exception as exc:  # pragma: no cover - surfaced via errors
+                errors.append(f"A: {exc!r}")
+            finally:
+                a_exited.set()
+
+        def thread_b():
+            try:
+                if not a_entered.wait(timeout=5):
+                    errors.append("A never entered its guard")
+                with lc._suppress_sdk_body_logging():
+                    b_entered.set()                 # B enters while A is still inside
+                    if not a_exited.wait(timeout=5):
+                        errors.append("A's guard never exited")
+                    # A has exited; a racy guard is back at DEBUG here, so this
+                    # token-bearing body log would leak.
+                    sdk_logger.debug('< {\n<   "token": "%s"\n< }', SECRET)
+            except Exception as exc:  # pragma: no cover - surfaced via errors
+                errors.append(f"B: {exc!r}")
+
+        handler = _Capture()
+        prior_level, prior_propagate = sdk_logger.level, sdk_logger.propagate
+        sdk_logger.addHandler(handler)
+        sdk_logger.setLevel(logging.DEBUG)   # SDK debug logging ENABLED
+        sdk_logger.propagate = False
+        try:
+            ta, tb = threading.Thread(target=thread_a), threading.Thread(target=thread_b)
+            tb.start()
+            ta.start()
+            ta.join(10)
+            tb.join(10)
+            final_level = sdk_logger.level
+        finally:
+            sdk_logger.removeHandler(handler)
+            sdk_logger.setLevel(prior_level)
+            sdk_logger.propagate = prior_propagate
+
+        self.assertEqual(errors, [])
+        self.assertEqual(captured, [], "overlapping mint leaked the token into SDK DEBUG logs")
+        self.assertEqual(final_level, logging.DEBUG, "guard left the databricks.sdk level corrupted")
 
     async def test_the_guard_restores_the_sdk_logger_level_on_exception(self):
         sdk_logger = logging.getLogger("databricks.sdk")
