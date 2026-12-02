@@ -7,7 +7,6 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from server.assessment import probes
-from server.assessment.test_genie_deferred import FakeResponse
 from server.signal_spec import genie_usage_score
 
 
@@ -61,23 +60,26 @@ async def _check_deferred_privacy_and_score(definition, caplog):
     body = copy.deepcopy(definition)
     calls = []
 
-    class Session:
-        async def __aenter__(self):
-            return self
+    from databricks.sdk.errors import PermissionDenied
 
-        async def __aexit__(self, *args):
-            pass
+    def handler(path):
+        calls.append(path)
+        if path.endswith("aaaa"):
+            raise PermissionDenied("no CAN_EDIT")
+        return body
 
-        def get(self, url, **kwargs):
-            calls.append(url)
-            return FakeResponse(403, {}) if url.endswith("aaaa") else FakeResponse(200, body)
+    class _ApiClient:
+        def do(self, method, path, query=None):
+            return handler(path)
+
+    class _WC:
+        api_client = _ApiClient()
 
     audit = {"total": 2, "active_30d": 1, "distinct_users_30d": 5,
              "questions_30d": 40, "recency_days": 3}
     try:
-        with patch.object(probes.aiohttp, "ClientSession", return_value=Session()), \
+        with patch.object(probes, "workspace_client", AsyncMock(return_value=_WC())), \
              patch.object(probes, "get_workspace_host", return_value="https://example.com"), \
-             patch.object(probes, "get_auth_headers", return_value={"Authorization": "synthetic"}), \
              patch.object(probes, "_genie_audit_counts", AsyncMock(return_value=audit)), \
              patch.object(probes, "_genie_audit_rows", AsyncMock(return_value=rows)):
             initial = await probes.probe_genie_agents()

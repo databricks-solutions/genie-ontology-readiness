@@ -210,33 +210,32 @@ class GenieNameRestEnrichmentTest(unittest.IsolatedAsyncioTestCase):
 class ResolveGenieNamesRestTest(unittest.IsolatedAsyncioTestCase):
     async def test_resolves_titles_sp_only_and_skips_non_hex(self):
         titles = {"01f1aaaa": "Sales", "01f1bbbb": None}
-        title = AsyncMock(side_effect=lambda host, headers, sid: titles.get(sid))
-        with patch.object(probes, "get_workspace_host", return_value="https://ws"), \
-             patch.object(probes, "get_auth_headers", return_value={"Authorization": "Bearer sp"}) as gah, \
+        title = AsyncMock(side_effect=lambda sid: titles.get(sid))
+        wc = AsyncMock(return_value=object())
+        with patch.object(probes, "workspace_client", wc), \
              patch.object(probes, "_genie_space_title", title):
             out = await probes._resolve_genie_names_rest(["01f1aaaa", "01f1bbbb", "new", ""])
         self.assertEqual(out, {"01f1aaaa": "Sales"})       # only the one with a title
-        gah.assert_called_once_with(force_sp=True)          # SP-only, never OBO
-        looked_up = {c.args[2] for c in title.await_args_list}
+        # SP-only, never OBO: the Genie REST client is always built force_sp=True.
+        self.assertTrue(wc.await_args_list)
+        self.assertTrue(all(c.kwargs.get("force_sp") is True for c in wc.await_args_list))
+        looked_up = {c.args[0] for c in title.await_args_list}
         self.assertEqual(looked_up, {"01f1aaaa", "01f1bbbb"})  # 'new' / '' are not hex-shaped
 
     async def test_caps_the_number_of_lookups(self):
         ids = [f"01f1{i:04x}" for i in range(probes._GENIE_NAME_REST_MAX + 10)]
         title = AsyncMock(return_value="x")
-        with patch.object(probes, "get_workspace_host", return_value="https://ws"), \
-             patch.object(probes, "get_auth_headers", return_value={"Authorization": "Bearer sp"}), \
+        with patch.object(probes, "workspace_client", AsyncMock(return_value=object())), \
              patch.object(probes, "_genie_space_title", title):
             await probes._resolve_genie_names_rest(ids)
         self.assertEqual(title.await_count, probes._GENIE_NAME_REST_MAX)
 
-    async def test_degrades_when_no_host_or_headers(self):
-        title = AsyncMock(return_value="x")
-        with patch.object(probes, "get_workspace_host", return_value=""), \
-             patch.object(probes, "get_auth_headers", return_value=None), \
-             patch.object(probes, "_genie_space_title", title):
+    async def test_degrades_when_no_client(self):
+        # The SP-only client can't be built (no workspace host): every lookup degrades
+        # to no title, and the map is empty — no name leaks and nothing crashes.
+        with patch.object(probes, "workspace_client", AsyncMock(side_effect=RuntimeError("no host"))):
             out = await probes._resolve_genie_names_rest(["01f1aaaa"])
         self.assertEqual(out, {})
-        title.assert_not_awaited()
 
     async def test_empty_input_makes_no_calls(self):
         title = AsyncMock()

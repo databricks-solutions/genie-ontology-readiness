@@ -39,6 +39,8 @@ import asyncio
 import contextvars
 import logging
 import os
+import threading
+from contextlib import contextmanager
 from typing import Callable, TypeVar
 
 from databricks.sdk import WorkspaceClient
@@ -50,6 +52,61 @@ from server.user_agent import PRODUCT_VERSION, product_name
 logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
+
+# --- CWE-532: keep sensitive SDK response bodies out of the log ---------------
+# The Databricks SDK transport logs full HTTP response bodies at DEBUG on the
+# ``databricks.sdk`` logger (``databricks/sdk/_base_client.py::_record_request_log``),
+# and its redactor (``round_trip_logger.py::_mask``) masks only a fixed set of
+# field names — NOT SQL result rows, Genie answer rows, or a credential-response
+# ``token``. So any SDK call that returns sensitive data would write it verbatim to
+# the app log whenever this logger is at DEBUG (CWE-532). The old raw-aiohttp paths
+# never logged the body. The body log is gated solely by ``logger.isEnabledFor(DEBUG)``
+# and no Config knob disables it, so sensitive SDK calls run under
+# ``_suppress_sdk_body_logging`` (lifted here from ``lakebase_client`` so every new
+# SDK call site — SQL rows, Genie results, credentials — shares one guard).
+_SDK_LOGGER_NAME = "databricks.sdk"
+
+# Reference-counted suppression state, guarded by a lock because sensitive SDK
+# calls CAN overlap (multiple viewers, concurrent probes / credential refreshes)
+# and each runs the guard in its own worker thread. The lock serializes the
+# enter/exit bookkeeping so the ``databricks.sdk`` level is lifted exactly once
+# (on the first active call) and restored exactly once to its ORIGINAL value
+# (after the last concurrent call exits) — never lifted mid-overlap, never left
+# permanently changed. Without the refcount, one call restoring on exit would
+# un-suppress the logger while another is still in flight (leaking its body) and
+# could strand the level.
+_sdk_log_lock = threading.Lock()
+_sdk_log_state = {"count": 0, "saved_level": logging.NOTSET}
+
+
+@contextmanager
+def _suppress_sdk_body_logging():
+    """Keep the ``databricks.sdk`` logger above DEBUG while ANY sensitive SDK call
+    is active, so the SDK transport cannot DEBUG-log the (unredacted) response body
+    — concurrency-safe across overlapping calls.
+
+    Reference-counted under ``_sdk_log_lock``: the first concurrent entrant records
+    the current level and (only if DEBUG is effective) raises it to INFO; the last
+    to exit restores that saved level. The restore in ``finally`` runs even on
+    exception. Higher-severity SDK logging keeps flowing and the logger is never
+    muted globally or left modified past the final call. Applied inside the
+    worker-thread SDK call (not on the event loop) so that even a call whose
+    ``asyncio.wait_for`` times out and orphans its worker thread still suppresses a
+    late response-body log."""
+    sdk_logger = logging.getLogger(_SDK_LOGGER_NAME)
+    with _sdk_log_lock:
+        if _sdk_log_state["count"] == 0:
+            _sdk_log_state["saved_level"] = sdk_logger.level
+            if sdk_logger.getEffectiveLevel() < logging.INFO:
+                sdk_logger.setLevel(logging.INFO)
+        _sdk_log_state["count"] += 1
+    try:
+        yield
+    finally:
+        with _sdk_log_lock:
+            _sdk_log_state["count"] -= 1
+            if _sdk_log_state["count"] == 0:
+                sdk_logger.setLevel(_sdk_log_state["saved_level"])
 
 # Per-socket/retry bounds on a freshly-built client's work (Config discovery AND
 # the actual API calls). The SDK's default retry budget (300 s) would otherwise
@@ -68,13 +125,28 @@ _CLIENT_RETRY_TIMEOUT_SECONDS = 30
 CLIENT_BUILD_DEADLINE_SECONDS = 30
 
 
+# Per-request override of the client HTTP timeout, threaded through the executor
+# via the copied context. The SQL execution path needs a client whose per-socket
+# HTTP timeout outlasts a server-side statement wait (up to 50 s) — the default
+# 30 s would cut a waiting submit short — so it sets this to the old aiohttp
+# ``sock_read=90`` budget. A contextvar (not a parameter) so ``_build_client``,
+# which runs in a worker thread, picks it up without changing its signature.
+_http_timeout_override: contextvars.ContextVar = contextvars.ContextVar(
+    "sdk_http_timeout_override", default=None
+)
+
+
+def _effective_http_timeout() -> int:
+    return _http_timeout_override.get() or _CLIENT_HTTP_TIMEOUT_SECONDS
+
+
 def _bounded_config(**kwargs) -> Config:
     """A ``Config`` tagged with the current phase-qualified product + version and
     the bounded timeouts. Keyword args supply host/token/auth_type."""
     return Config(
         product=product_name(),
         product_version=PRODUCT_VERSION,
-        http_timeout_seconds=_CLIENT_HTTP_TIMEOUT_SECONDS,
+        http_timeout_seconds=_effective_http_timeout(),
         retry_timeout_seconds=_CLIENT_RETRY_TIMEOUT_SECONDS,
         **kwargs,
     )
@@ -127,7 +199,9 @@ def _build_client(force_sp: bool = False) -> WorkspaceClient:
     return _sp_client()
 
 
-async def workspace_client(force_sp: bool = False) -> WorkspaceClient:
+async def workspace_client(
+    force_sp: bool = False, *, http_timeout_seconds: int | None = None
+) -> WorkspaceClient:
     """A ``WorkspaceClient`` bound to this request's effective identity, built off
     the event loop under a hard wall-clock deadline.
 
@@ -135,10 +209,29 @@ async def workspace_client(force_sp: bool = False) -> WorkspaceClient:
     Construction (including ``Config`` network discovery) runs in the executor so
     the loop is never blocked, and ``asyncio.wait_for`` caps the total wait so an
     unreachable/slow host fails fast rather than hanging.
+
+    ``http_timeout_seconds`` overrides the per-socket HTTP timeout for the built
+    client (PAT identities). The SQL execution path passes a larger value so a
+    server-side statement wait isn't cut short by the tight default. The override
+    is applied inside the worker-thread build via the copied context, so it is
+    scoped to this construction and never leaks to other requests.
     """
+
+    def _build() -> WorkspaceClient:
+        token = (
+            _http_timeout_override.set(http_timeout_seconds)
+            if http_timeout_seconds
+            else None
+        )
+        try:
+            return _build_client(force_sp)
+        finally:
+            if token is not None:
+                _http_timeout_override.reset(token)
+
     try:
         return await asyncio.wait_for(
-            async_call(_build_client, force_sp),
+            async_call(_build),
             timeout=CLIENT_BUILD_DEADLINE_SECONDS,
         )
     except asyncio.TimeoutError as e:
@@ -174,3 +267,17 @@ async def async_call(fn: Callable[..., T], *args, **kwargs) -> T:
     loop = asyncio.get_running_loop()
     ctx = contextvars.copy_context()
     return await loop.run_in_executor(None, lambda: ctx.run(fn, *args, **kwargs))
+
+
+async def async_call_protected(fn: Callable[..., T], *args, **kwargs) -> T:
+    """Like ``async_call``, but runs ``fn`` under ``_suppress_sdk_body_logging`` in
+    the worker thread — for SDK calls whose response body is sensitive (SQL result
+    rows, Genie answer rows, credentials). Keeps the CWE-532 guard on the same
+    thread as the SDK HTTP call, so even a call whose caller-side ``asyncio.wait_for``
+    times out and orphans this worker thread still suppresses a late body log.
+    """
+    def _guarded():
+        with _suppress_sdk_body_logging():
+            return fn(*args, **kwargs)
+
+    return await async_call(_guarded)

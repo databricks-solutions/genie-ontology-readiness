@@ -1,18 +1,36 @@
-"""Genie Conversation API client."""
+"""Genie Conversation API client.
 
-import aiohttp
+Phase 4 of the #60 SDK migration. The start-conversation / send-message / poll /
+fetch-result calls used to hand-roll ``aiohttp`` against ``/api/2.0/genie/...``;
+they now go through a ``databricks-sdk`` ``WorkspaceClient`` (built by
+``sdk_client`` for the resolved identity) using its low-level ``api_client.do`` so
+the intricate conversation/attachment/query-result JSON contracts and the poll
+loop are preserved byte-for-byte while auth, retries and user-agent become the
+SDK's. Each read runs off the event loop under ``_suppress_sdk_body_logging``
+(``async_call_protected``) because a Genie answer carries warehouse ROWS back —
+sensitive data the SDK transport would otherwise DEBUG-log (CWE-532).
+
+The OBO-first / SP-fallback *decision* is delegated to the shared
+``identity.run_obo_with_sp_fallback`` helper (reused by the SQL path), parameterized
+for Genie's exact semantics: the SP is a candidate only when
+``GENIE_ALLOW_SP_FALLBACK`` is set, the fallback trigger is a 401/403 (the SDK's
+``Unauthenticated`` / ``PermissionDenied``), and when no identity can serve the
+read the caller gets the actionable ``GenieIdentityUnavailable`` (→ 403 guidance)
+rather than an opaque error — identical to the previous hand-rolled walk.
+"""
+
 import asyncio
 import hashlib
 import logging
 
-from server.user_agent import with_ua
+from databricks.sdk.errors import PermissionDenied, Unauthenticated
+
 from server.config import (
     GENIE_ALLOW_SP_FALLBACK,
     GENIE_SPACE_ID,
-    get_auth_headers,
-    get_user_token,
-    get_workspace_host,
 )
+from server.identity import run_obo_with_sp_fallback
+from server.sdk_client import async_call_protected, workspace_client
 
 logger = logging.getLogger(__name__)
 
@@ -22,15 +40,15 @@ logger = logging.getLogger(__name__)
 # (CWE-532). An audit trail needs to identify the request, not copy its contents.
 _QUESTION_DIGEST_LEN = 12
 
+# How long (wall-clock) to poll one Genie message before giving up. Matches the old
+# aiohttp path's 90 s budget with a 2 s poll interval.
+_GENIE_POLL_TIMEOUT_SECONDS = 90
+_GENIE_POLL_INTERVAL_SECONDS = 2
+
 
 def _question_ref(content: str) -> str:
     """A short, stable, non-reversible reference for one question."""
     return hashlib.sha256((content or "").encode("utf-8")).hexdigest()[:_QUESTION_DIGEST_LEN]
-
-
-# Bound every Genie REST call. Without a timeout a stalled upstream holds the
-# connection and the worker slot open indefinitely (CWE-400).
-_GENIE_TIMEOUT = aiohttp.ClientTimeout(total=None, connect=10, sock_connect=10, sock_read=60)
 
 
 #: Shown to the caller when the Genie test cannot run at all. Fixed text — it
@@ -46,67 +64,54 @@ class GenieIdentityUnavailable(Exception):
     """No identity is available to make a Genie call."""
 
 
-def _genie_identities() -> list[tuple[dict, str]]:
-    """The identities to try for a Genie call, best first.
+def _is_genie_authz_error(exc: BaseException) -> bool:
+    """True for a 401/403 rejection — the only failure the next Genie identity could
+    cover. The SDK raises ``Unauthenticated`` (401) / ``PermissionDenied`` (403) for
+    those; any other error (a 500, a bad request) is NOT retried as another identity,
+    exactly as the old hand-rolled walk only continued on 401/403."""
+    return isinstance(exc, (PermissionDenied, Unauthenticated))
 
-    A Genie answer carries ROWS from the customer's warehouse back to the caller,
-    so the identity it runs as decides what that caller is allowed to see. It used
-    to be hard-wired to the app service principal, which holds SELECT on every
-    assessed catalog, so any viewer could read any table through it (CWE-269).
 
-    The viewer's own token is therefore preferred. But the ``sql`` user API scope
-    does not cover the Genie Conversation API, so a workspace that has not granted
-    a Genie scope will reject that token — which is why the service principal stays
-    in the list behind it. ``_post_with_identity`` walks this list, falling back on
-    an authorization rejection exactly as ``execute_sql`` does for SQL reads.
+async def _genie_do(wc, method: str, path: str, *, body: dict | None = None):
+    """One Genie REST call through the SDK transport, off the event loop and under
+    the CWE-532 body-logging guard (a Genie response carries warehouse rows)."""
+    def _call():
+        return wc.api_client.do(method, path, body=body)
+    return await async_call_protected(_call)
+
+
+async def _post_with_identity(path: str, payload: dict) -> tuple[dict, object, str]:
+    """POST to the Genie API as the best identity the workspace accepts, via the SDK.
+
+    Returns ``(response_json, workspace_client, identity)`` — the caller reuses the
+    SAME client for polling so the whole exchange runs as one identity. ``identity``
+    is ``"obo"`` or ``"service_principal"``.
+
+    Identity policy (OBO-first, SP only if ``GENIE_ALLOW_SP_FALLBACK``, fall back on
+    a 401/403, else ``GenieIdentityUnavailable``) is the shared helper's — the Genie
+    path only supplies its knobs and captures which identity actually served the POST.
     """
-    attempts: list[tuple[dict, str]] = []
-    if get_user_token():
-        attempts.append((get_auth_headers(), "obo"))
-    if GENIE_ALLOW_SP_FALLBACK:
-        attempts.append((get_auth_headers(force_sp=True), "service_principal"))
-    if not attempts:
-        raise GenieIdentityUnavailable(GENIE_IDENTITY_REQUIRED)
-    return attempts
+    holder: dict = {}
 
+    async def attempt(force_sp: bool) -> dict:
+        wc = await workspace_client(force_sp=force_sp)
+        holder["wc"] = wc
+        holder["identity"] = "service_principal" if force_sp else "obo"
+        return await _genie_do(wc, "POST", path, body=payload)
 
-async def _post_with_identity(
-    session: aiohttp.ClientSession, url: str, payload: dict
-) -> tuple[dict, dict, str]:
-    """POST to the Genie API as the best identity that the workspace accepts.
-
-    Returns (response json, the headers that worked, the identity that served it) —
-    the caller reuses those headers for polling so the whole exchange runs as one
-    identity.
-    """
-    attempts = _genie_identities()
-    for i, (auth, identity) in enumerate(attempts):
-        headers = {**auth, "Content-Type": "application/json"}
-        async with session.post(url, json=payload, headers=headers) as response:
-            if response.status in (401, 403) and i + 1 < len(attempts):
-                logger.warning(
-                    "Genie call as %s was rejected (%s); retrying as %s",
-                    identity, response.status, attempts[i + 1][1],
-                )
-                continue
-            if response.status in (401, 403):
-                # Last identity in the list was rejected (e.g. OBO-only with no Genie
-                # scope, under the fail-closed default). Surface the actionable 403
-                # the routes translate to GENIE_IDENTITY_REQUIRED, not an opaque 500.
-                error_text = await response.text()
-                logger.warning(f"Genie call rejected as {identity} ({response.status}): {error_text[:500]}")
-                raise GenieIdentityUnavailable(GENIE_IDENTITY_REQUIRED)
-            if response.status != 200:
-                error_text = await response.text()
-                logger.error(f"Genie API error ({response.status}): {error_text[:2000]}")
-                raise Exception(f"Genie API error ({response.status})")
-            if identity == "service_principal":
-                logger.warning(
-                    "Genie answer served by the app service principal — it reflects the "
-                    "service principal's data access, not the viewer's"
-                )
-            return await response.json(), headers, identity
-    raise GenieIdentityUnavailable(GENIE_IDENTITY_REQUIRED)
+    result = await run_obo_with_sp_fallback(
+        attempt,
+        authz_error=_is_genie_authz_error,
+        allow_sp_fallback=GENIE_ALLOW_SP_FALLBACK,
+        sp_unavailable=lambda: GenieIdentityUnavailable(GENIE_IDENTITY_REQUIRED),
+    )
+    identity = holder["identity"]
+    if identity == "service_principal":
+        logger.warning(
+            "Genie answer served by the app service principal — it reflects the "
+            "service principal's data access, not the viewer's"
+        )
+    return result, holder["wc"], identity
 
 
 async def start_conversation(content: str) -> dict:
@@ -115,39 +120,31 @@ async def start_conversation(content: str) -> dict:
     POST /api/2.0/genie/spaces/{space_id}/start-conversation
     Then poll for result.
     """
-    host = get_workspace_host()
-
-    if not host:
-        raise Exception("DATABRICKS_HOST not configured")
-
-    url = f"{host}/api/2.0/genie/spaces/{GENIE_SPACE_ID}/start-conversation"
+    path = f"/api/2.0/genie/spaces/{GENIE_SPACE_ID}/start-conversation"
     payload = {"content": content}
 
     logger.info("Starting Genie conversation: question=%s len=%d",
                 _question_ref(content), len(content or ""))
 
-    async with aiohttp.ClientSession(timeout=_GENIE_TIMEOUT, headers=with_ua()) as session:
-        result, auth_headers, identity = await _post_with_identity(session, url, payload)
+    result, wc, identity = await _post_with_identity(path, payload)
 
-        conversation_id = result.get("conversation_id")
-        message_id = result.get("message_id")
+    conversation_id = result.get("conversation_id")
+    message_id = result.get("message_id")
 
-        if not conversation_id or not message_id:
-            raise Exception("Genie API response was missing conversation_id or message_id")
+    if not conversation_id or not message_id:
+        raise Exception("Genie API response was missing conversation_id or message_id")
 
-        logger.info(f"Genie conversation started: conv={conversation_id}, msg={message_id}")
+    logger.info(f"Genie conversation started: conv={conversation_id}, msg={message_id}")
 
-        # Poll until the message is completed
-        message_result = await _poll_message(
-            session, host, auth_headers, conversation_id, message_id
-        )
+    # Poll until the message is completed
+    message_result = await _poll_message(wc, conversation_id, message_id)
 
-        return {
-            "conversation_id": conversation_id,
-            "message_id": message_id,
-            "ran_as": identity,
-            "result": _extract_result(message_result),
-        }
+    return {
+        "conversation_id": conversation_id,
+        "message_id": message_id,
+        "ran_as": identity,
+        "result": _extract_result(message_result),
+    }
 
 
 async def send_message(conversation_id: str, content: str) -> dict:
@@ -156,13 +153,8 @@ async def send_message(conversation_id: str, content: str) -> dict:
     POST /api/2.0/genie/spaces/{space_id}/conversations/{conv_id}/messages
     Then poll for result.
     """
-    host = get_workspace_host()
-
-    if not host:
-        raise Exception("DATABRICKS_HOST not configured")
-
-    url = (
-        f"{host}/api/2.0/genie/spaces/{GENIE_SPACE_ID}"
+    path = (
+        f"/api/2.0/genie/spaces/{GENIE_SPACE_ID}"
         f"/conversations/{conversation_id}/messages"
     )
     payload = {"content": content}
@@ -170,79 +162,70 @@ async def send_message(conversation_id: str, content: str) -> dict:
     logger.info("Sending Genie message in conv=%s: question=%s len=%d",
                 conversation_id, _question_ref(content), len(content or ""))
 
-    async with aiohttp.ClientSession(timeout=_GENIE_TIMEOUT, headers=with_ua()) as session:
-        result, auth_headers, identity = await _post_with_identity(session, url, payload)
+    result, wc, identity = await _post_with_identity(path, payload)
 
-        message_id = result.get("id") or result.get("message_id")
+    message_id = result.get("id") or result.get("message_id")
 
-        if not message_id:
-            raise Exception("Genie API response was missing message_id")
+    if not message_id:
+        raise Exception("Genie API response was missing message_id")
 
-        logger.info(f"Genie message sent: msg={message_id}")
+    logger.info(f"Genie message sent: msg={message_id}")
 
-        # Poll until the message is completed
-        message_result = await _poll_message(
-            session, host, auth_headers, conversation_id, message_id
-        )
+    # Poll until the message is completed
+    message_result = await _poll_message(wc, conversation_id, message_id)
 
-        return {
-            "message_id": message_id,
-            "ran_as": identity,
-            "result": _extract_result(message_result),
-        }
+    return {
+        "message_id": message_id,
+        "ran_as": identity,
+        "result": _extract_result(message_result),
+    }
 
 
 async def _poll_message(
-    session: aiohttp.ClientSession,
-    host: str,
-    auth_headers: dict,
+    wc,
     conversation_id: str,
     message_id: str,
-    timeout_seconds: int = 90,
+    timeout_seconds: int = _GENIE_POLL_TIMEOUT_SECONDS,
 ) -> dict:
     """Poll a Genie message until status is COMPLETED or FAILED."""
-    url = (
-        f"{host}/api/2.0/genie/spaces/{GENIE_SPACE_ID}"
+    path = (
+        f"/api/2.0/genie/spaces/{GENIE_SPACE_ID}"
         f"/conversations/{conversation_id}/messages/{message_id}"
     )
 
-    poll_interval = 2
     elapsed = 0
 
     while elapsed < timeout_seconds:
-        await asyncio.sleep(poll_interval)
-        elapsed += poll_interval
+        await asyncio.sleep(_GENIE_POLL_INTERVAL_SECONDS)
+        elapsed += _GENIE_POLL_INTERVAL_SECONDS
 
-        async with session.get(url, headers=auth_headers) as resp:
-            if resp.status != 200:
-                error_text = await resp.text()
-                logger.warning(f"Genie poll error ({resp.status}): {error_text[:2000]}")
-                # Keep polling on transient errors
-                continue
+        try:
+            result = await _genie_do(wc, "GET", path)
+        except Exception as e:
+            # Keep polling on transient errors (matches the old non-200 → continue).
+            logger.warning(f"Genie poll error ({type(e).__name__}); retrying")
+            continue
 
-            result = await resp.json()
-            status = result.get("status", "")
+        status = result.get("status", "")
 
-            logger.info(f"Genie poll: msg={message_id}, status={status}, elapsed={elapsed}s")
+        logger.info(f"Genie poll: msg={message_id}, status={status}, elapsed={elapsed}s")
 
-            if status == "COMPLETED":
-                # Check if there's a query attachment that needs result fetching
-                result = await _fetch_query_results_if_needed(
-                    session, host, auth_headers, conversation_id, message_id, result
-                )
-                return result
-            elif status in ("FAILED", "CANCELLED"):
-                logger.error("Genie query failed: %s", result.get("error", "unknown error"))
-                raise Exception("The Genie query failed.")
-            # Otherwise keep polling (SUBMITTED, IN_PROGRESS, EXECUTING_QUERY, etc.)
+        if status == "COMPLETED":
+            # Check if there's a query attachment that needs result fetching
+            result = await _fetch_query_results_if_needed(
+                wc, conversation_id, message_id, result
+            )
+            return result
+        elif status in ("FAILED", "CANCELLED"):
+            logger.error("Genie query failed: %s", result.get("error", "unknown error"))
+            raise Exception("The Genie query failed.")
+        # Otherwise keep polling (SUBMITTED, IN_PROGRESS, EXECUTING_QUERY, etc.)
 
     raise Exception(f"Genie message timed out after {timeout_seconds} seconds")
 
 
 async def _fetch_query_results_if_needed(
-    session: aiohttp.ClientSession,
-    host: str,
-    auth_headers: dict,
+    wc,
     conversation_id: str,
     message_id: str,
     message: dict,
@@ -260,41 +243,34 @@ async def _fetch_query_results_if_needed(
             logger.info(f"Fetching query result for attachment_id={attachment_id}")
 
             # Use the get_message_query_result_by_attachment endpoint
-            result_url = (
-                f"{host}/api/2.0/genie/spaces/{GENIE_SPACE_ID}"
+            result_path = (
+                f"/api/2.0/genie/spaces/{GENIE_SPACE_ID}"
                 f"/conversations/{conversation_id}"
                 f"/messages/{message_id}"
                 f"/query-result/{attachment_id}"
             )
             try:
-                async with session.get(result_url, headers=auth_headers) as resp:
-                    if resp.status == 200:
-                        result_data = await resp.json()
-                        # The response has a statement_response with manifest and result
-                        statement_response = result_data.get("statement_response", {})
-                        manifest = statement_response.get("manifest", {})
-                        schema = manifest.get("schema", {})
-                        columns = schema.get("columns", [])
-                        result_obj = statement_response.get("result", {})
-                        data_array = result_obj.get("data_array", [])
+                result_data = await _genie_do(wc, "GET", result_path)
+                # The response has a statement_response with manifest and result
+                statement_response = result_data.get("statement_response", {})
+                manifest = statement_response.get("manifest", {})
+                schema = manifest.get("schema", {})
+                columns = schema.get("columns", [])
+                result_obj = statement_response.get("result", {})
+                data_array = result_obj.get("data_array", [])
 
-                        logger.info(
-                            f"Fetched query result by attachment: "
-                            f"{len(columns)} columns, {len(data_array)} rows"
-                        )
+                logger.info(
+                    f"Fetched query result by attachment: "
+                    f"{len(columns)} columns, {len(data_array)} rows"
+                )
 
-                        # Build result in the format _extract_result expects
-                        attachment["query"]["result"] = {
-                            "columns": [{"name": c.get("name", f"col_{i}")} for i, c in enumerate(columns)],
-                            "data_array": data_array,
-                        }
-                    else:
-                        error_text = await resp.text()
-                        logger.warning(
-                            f"Failed to fetch query result by attachment ({resp.status}): {error_text[:2000]}"
-                        )
+                # Build result in the format _extract_result expects
+                attachment["query"]["result"] = {
+                    "columns": [{"name": c.get("name", f"col_{i}")} for i, c in enumerate(columns)],
+                    "data_array": data_array,
+                }
             except Exception as e:
-                logger.warning(f"Error fetching query result by attachment: {e}")
+                logger.warning(f"Error fetching query result by attachment: {type(e).__name__}")
 
     return message
 

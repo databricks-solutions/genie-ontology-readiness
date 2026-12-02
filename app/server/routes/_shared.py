@@ -134,6 +134,13 @@ async def _stream_from_fmapi(
 
     Uses the per-request _ai_model context var if no model is explicitly passed.
     Emits Server-Sent Events: `data: {"content": "..."}` chunks then `data: [DONE]`.
+
+    SEAM 'D' — intentionally kept on raw ``aiohttp`` in the #60 SDK migration. This is
+    a long-lived SSE stream read incrementally chunk-by-chunk off the serving endpoint;
+    the SDK's synchronous request/response transport does not expose an async,
+    incrementally-consumable streaming body, so migrating it would mean buffering the
+    whole completion or blocking the loop. It streams its own tokens (no stored
+    warehouse rows) and runs as the already-resolved identity via ``get_auth_headers``.
     """
     from server.config import get_workspace_host, get_auth_headers
 
