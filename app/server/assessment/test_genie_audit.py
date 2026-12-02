@@ -142,8 +142,8 @@ class GenieNameRestEnrichmentTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rows[0]["space_id"], "01f1aaaa")
 
     async def test_name_outside_window_is_deferred(self):
-        # Only queried in the window (agent == space_id) → REST resolves the title;
-        # the id column is kept alongside the resolved name.
+        # Only queried in the window (agent == space_id): keep the id until
+        # deferred enrichment resolves the title; audit reads never call REST.
         execute = AsyncMock(return_value=[_drill_row("01f1bbbb", "01f1bbbb")])
         resolver = AsyncMock(return_value={"01f1bbbb": "Finance Explorer"})
         with patch.object(probes, "execute_sql", execute), \
@@ -154,9 +154,8 @@ class GenieNameRestEnrichmentTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rows[0]["space_id"], "01f1bbbb")
 
     async def test_unresolved_name_degrades_to_space_id(self):
-        # REST can't resolve it (other workspace / no access / unavailable) → the row
-        # degrades cleanly to its id; in-window names are left untouched; only the
-        # unresolved id is sent to the REST path.
+        # In-window names stay intact and unresolved names keep their space id.
+        # REST resolution is deferred for every row, including unresolved ones.
         execute = AsyncMock(return_value=[
             _drill_row("Resolved One", "01f1cccc", active_30d=1),
             _drill_row("01f1dddd", "01f1dddd"),

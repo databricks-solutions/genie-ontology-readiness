@@ -58,6 +58,25 @@ class DeferredGenieTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["score"], 71)
         self.assertEqual(result["drill_down"]["rows"][0]["agent"], "Title")
 
+    async def test_empty_drill_down_enrichment_completes_with_unchanged_score(self):
+        # Zero agents and a missing drill-down despite an observed agent both
+        # produce drill_down=None; neither means advisory enrichment failed.
+        for total in (0, 1):
+            with self.subTest(total=total):
+                with patch.object(probes, "_genie_audit_counts", AsyncMock(return_value={"total": total, "active_30d": 0})), \
+                     patch.object(probes, "_genie_audit_rows", AsyncMock(return_value=[])), \
+                     patch.object(probes, "_genie_get", AsyncMock(side_effect=AssertionError("nothing to fetch"))) as fetch:
+                    original = await probes.probe_genie_agents()
+                    self.assertTrue(original["available"])
+                    self.assertIsNone(original["drill_down"])
+                    result = await probes.enrich_genie_probe(original)
+                self.assertEqual(result["metrics"]["enrichment_status"], "complete")
+                self.assertEqual(result["metrics"]["spaces"], [])
+                self.assertEqual(result["drill_down"], {"rows": []})
+                self.assertEqual(result["score"], original["score"])
+                self.assertIsNone(original["drill_down"])
+                fetch.assert_not_awaited()
+
     async def test_genie_and_adoption_emit_progress_even_on_failed_reads(self):
         queue = asyncio.Queue()
         token = probes._progress_sink.set(queue)

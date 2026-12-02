@@ -625,8 +625,11 @@ class GenieAgentsGoldenTest(unittest.TestCase):
                      "benchmarks": None, "tables": None}]
 
         def run_with(curation):
-            with patch.object(probes, "_genie_curation", AsyncMock(return_value=curation)):
-                return _run(probes.probe_genie_agents, _sources(["main"]), *_genie_routes(counts))
+            # Curation is deferred: neither response may be read on the score path.
+            with patch.object(probes, "_genie_curation", AsyncMock(return_value=curation)) as inspect:
+                result = _run(probes.probe_genie_agents, _sources(["main"]), *_genie_routes(counts))
+            inspect.assert_not_awaited()
+            return result
 
         out_rich, out_degraded = run_with(rich), run_with(degraded)
         self.assertEqual(out_rich["score"], out_degraded["score"])

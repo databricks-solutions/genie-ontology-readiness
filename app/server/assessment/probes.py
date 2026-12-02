@@ -1846,7 +1846,7 @@ async def enrich_genie_probe(probe: dict) -> dict:
                 row["agent"] = names.get(row.get("space_id"), row.get("agent"))
         spaces = await _genie_curation([r for r in rows if r.get("type") == "Standalone"])
     return {**probe, "metrics": {**probe["metrics"], "spaces": spaces, "enrichment_status": "complete"},
-            "drill_down": {**probe["drill_down"], "rows": rows}}
+            "drill_down": {**(probe.get("drill_down") or {}), "rows": rows}}
 
 
 # ---------------------------------------------------------------------------
