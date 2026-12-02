@@ -161,6 +161,31 @@ record_check "hardcoded workspace_id/account_id literal" \
   "$(scan '(workspace_id|account_id)["'\'' ]*[:=]["'\'' ]*["'\'']?[0-9]{12,}' \
      | grep -viE 'os\.environ|getenv|process\.env|\$\{|<[a-z_]+>' )"
 
+# Quoted long integers also catch workspace IDs in lists and SQL parameter maps,
+# where there is no adjacent workspace_id key. Require a complete single- or
+# double-quoted 15–16 digit value: unquoted timestamps, longer numbers, hostnames,
+# and short synthetic fixture IDs are outside this check. Use short fake IDs.
+WORKSPACE_ID_RE="\"[0-9]{15,16}\"|'[0-9]{15,16}'"
+# Exercise both quote styles and boundaries without storing long fixture IDs.
+_workspace_id_selftest() {
+  local digits quoted
+  digits="$(printf '%016d' 0)"
+  for quoted in "\"$digits\"" "'${digits:1}'"; do
+    printf '%s\n' "$quoted" | grep -Eq "$WORKSPACE_ID_RE" || {
+      echo "SELFTEST FAIL: quoted workspace-shaped ID was not flagged" >&2; exit 2;
+    }
+  done
+  for quoted in "$digits" "\"${digits:2}\"" "'${digits}0'" "\"host-$digits\"" '"111"'; do
+    if printf '%s\n' "$quoted" | grep -Eq "$WORKSPACE_ID_RE"; then
+      echo "SELFTEST FAIL: non-workspace-shaped value was flagged" >&2; exit 2
+    fi
+  done
+}
+_workspace_id_selftest
+
+record_check "quoted workspace-id-shaped numeric literal (15–16 digits)" \
+  "$(scan "$WORKSPACE_ID_RE")"
+
 # 2d. allan.cao personal filesystem paths embedded as DATA (e.g. /Users/allan.cao/...
 # or /Workspace/Users/allan.cao@...). The owner-contact EMAIL is allowed (2f); a
 # personal home path baked into code/data is not.
