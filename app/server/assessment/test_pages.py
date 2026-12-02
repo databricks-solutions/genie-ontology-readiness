@@ -96,6 +96,26 @@ class ListPagesTest(unittest.TestCase):
 
         self.assertEqual(_run_list({PAGES_PATH: [_Bad(200)]})[0], "unavailable")
 
+    def test_structurally_malformed_200s_are_unavailable_not_a_false_zero(self):
+        # A 200 whose body is structurally wrong is an INCOMPLETE/garbled read, never a
+        # genuine empty inventory — so it must classify as unavailable (not ok, []).
+        for body in (
+            {"pages": False},                      # non-list `pages`
+            {"pages": 7},                          # non-list `pages`
+            {"pages": [None]},                     # null item
+            {"pages": ["nope"]},                   # non-dict item
+            {"pages": [{"state": 7}]},             # wrong-typed state
+            {"pages": [{"name": "pages/a"}]},      # item missing the required `state`
+            {"pages": [{"state": "PUBLISHED", "domain": 5}]},  # wrong-typed domain
+            {"pages": [{"state": "PUBLISHED"}], "next_page_token": 99},  # non-string token
+        ):
+            status, pages, _ = _run_list({PAGES_PATH: [_Resp(200, body)]})
+            self.assertEqual((status, pages), ("unavailable", []), f"body={body!r}")
+
+    def test_non_dict_payload_is_unavailable(self):
+        # A top-level JSON array (not an object) is malformed -> unavailable.
+        self.assertEqual(_run_list({PAGES_PATH: [_Resp(200, ["pages/a"])]})[0], "unavailable")
+
     def test_repeated_token_does_not_loop_forever(self):
         # A server that keeps handing back the SAME token must not spin: bail as unavailable.
         calls = []
@@ -103,7 +123,7 @@ class ListPagesTest(unittest.TestCase):
         class _Loop:
             def get(self, url, headers=None, params=None):
                 calls.append(dict(params or {}))
-                return _Resp(200, {"pages": [{"name": "x"}], "next_page_token": "same"})
+                return _Resp(200, {"pages": [{"name": "x", "state": "PUBLISHED"}], "next_page_token": "same"})
 
             async def __aenter__(self):
                 return self
@@ -124,7 +144,7 @@ class ListPagesTest(unittest.TestCase):
         class _Endless:
             def get(self, url, headers=None, params=None):
                 calls.append(1)
-                return _Resp(200, {"pages": [{"name": f"p{len(calls)}"}],
+                return _Resp(200, {"pages": [{"name": f"p{len(calls)}", "state": "PUBLISHED"}],
                                    "next_page_token": f"t{len(calls)}"})
 
             async def __aenter__(self):
@@ -152,7 +172,8 @@ def _run_native(script):
 
 class NativePagesTest(unittest.TestCase):
     def test_lists_as_the_service_principal_and_records_identity(self):
-        res, identities, forced = _run_native({PAGES_PATH: [_Resp(200, {"pages": [{"name": "pages/a"}]})]})
+        res, identities, forced = _run_native(
+            {PAGES_PATH: [_Resp(200, {"pages": [{"name": "pages/a", "state": "PUBLISHED"}]})]})
         self.assertEqual(res["status"], "ok")
         self.assertEqual(len(res["pages"]), 1)
         self.assertEqual(identities, ["sp_forced_call"])  # honest SP record for a force_sp read
@@ -249,6 +270,17 @@ class PagesBlockTest(unittest.TestCase):
         self.assertEqual(res["bonus"], 0.0)
         self.assertEqual(res["metrics"]["pages_api"], "unavailable")
 
+    def test_malformed_items_in_an_ok_payload_downgrade_without_raising(self):
+        # Defence in depth: even if a garbled item somehow reaches the block as "ok"
+        # (bypassing _list_pages validation), processing must NOT raise — any exception
+        # downgrades to unavailable with bonus 0, so the Domains score is preserved.
+        for pages in ([None], ["nope"], [{"state": 7}]):
+            res = _block({"status": "ok", "pages": pages})
+            self.assertEqual(res["bonus"], 0.0, f"pages={pages!r}")
+            self.assertEqual(res["metrics"], {"pages_api": "unavailable"})
+            self.assertEqual(res["gaps"], [])  # never a false 'no published Pages' zero
+            self.assertEqual(res["signals"], [])
+
 
 # --- probe_domains integration -------------------------------------------------
 SOURCES = {"system_ok": True, "catalogs": ["cp"], "schemas": None}
@@ -273,17 +305,51 @@ def _run_probe(pages_on, native_pages, scalar=5):
         return asyncio.run(probes.probe_domains()), native
 
 
+def _run_probe_http(pages_on, script, scalar=5):
+    """Run probe_domains through the REAL Pages chain (_native_pages -> _list_pages ->
+    HTTP), so a malformed 200 body exercises the actual transport/validation path."""
+    async def run_sql(sql, **kw):
+        return USED if "used_domains" in sql else []
+    with patch.object(probes, "ASSESS_UC_PAGES", pages_on), \
+         patch.object(probes, "_native_domains", AsyncMock(return_value=DOMAINS_API)), \
+         patch.object(probes, "_resolve_sources", AsyncMock(return_value=SOURCES)), \
+         patch.object(probes, "get_catalog_scope", return_value=None), \
+         patch.object(probes, "execute_sql", side_effect=run_sql), \
+         patch.object(probes, "_scalar", AsyncMock(return_value=scalar)), \
+         patch.object(probes, "get_workspace_host", return_value=HOST), \
+         patch.object(probes, "get_auth_headers", return_value={"Authorization": "Bearer sp"}), \
+         patch.object(probes, "record_identity"), \
+         patch.object(probes.aiohttp, "ClientSession", side_effect=lambda **kw: _Session(script, [])):
+        return asyncio.run(probes.probe_domains())
+
+
 class ProbeDomainsPagesTest(unittest.TestCase):
     def _baseline_score(self):
         res, native = _run_probe(False, {"status": "ok", "pages": []})
         native.assert_not_awaited()  # opt-in OFF: the Pages API is never called
-        self.assertNotIn("pages_api", res["metrics"])
-        self.assertNotIn("Published Pages", [s["label"] for s in res["signals"]])
+        # Complete-output check: nothing Pages-related leaks into the Domains output.
+        self.assertFalse([k for k in res["metrics"] if k.startswith("pages") or k == "domains_with_a_page"])
+        self.assertFalse([s for s in res["signals"] if "Page" in s["label"]])
+        self.assertFalse([g for g in res["gaps"] if "Page" in g])
+        self.assertNotIn("Pages", res.get("note", ""))
         return res["score"]
 
     def test_opt_in_off_is_unchanged(self):
         # Baseline: distinct_domains=2 (+16), stewarded>0 (+20), +40 base = 76.
         self.assertEqual(self._baseline_score(), 40 + 40 * 2 / 5 + 20)
+
+    def test_malformed_200_body_preserves_the_baseline_and_returns(self):
+        # Through the full HTTP chain: a structurally malformed 200 must classify as
+        # unavailable (not a false zero), keep the Domains score at the opt-in-off
+        # baseline, and let probe_domains return normally (never raise).
+        baseline = self._baseline_score()
+        for body in ({"pages": False}, {"pages": [None]}, {"pages": [{"state": 7}]},
+                     {"pages": [{"name": "pages/a"}]}):
+            res = _run_probe_http(True, {PAGES_PATH: [_Resp(200, body)]})
+            self.assertEqual(res["score"], baseline, f"body={body!r}")
+            self.assertEqual(res["metrics"]["pages_api"], "unavailable")
+            self.assertFalse(any(s["label"] == "Published Pages" for s in res["signals"]))
+            self.assertFalse(any("No published UC Pages" in g for g in res["gaps"]))
 
     def test_unreadable_pages_never_lowers_the_domains_score(self):
         baseline = self._baseline_score()
@@ -298,7 +364,7 @@ class ProbeDomainsPagesTest(unittest.TestCase):
 
     def test_readable_pages_add_signals_and_can_only_raise_the_score(self):
         baseline = self._baseline_score()
-        pages = [{"domain": "domains/2", "state": "PUBLISHED"},  # subdomain -> top-level CarePortal
+        pages = [{"domain": "domains/2", "state": "PUBLISHED"},  # domain 2 = top-level Finance
                  {"domain": "domains/2b", "state": "DRAFT"}]
         res, native = _run_probe(True, {"status": "ok", "pages": pages})
         native.assert_awaited()

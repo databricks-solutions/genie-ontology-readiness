@@ -1993,12 +1993,16 @@ _PAGES_COVERAGE_GAP_PCT = 50
 async def _list_pages(host: str, headers: dict, page_filter: str | None = None) -> tuple[str, list]:
     """List Knowledge Pages as one identity, following ``next_page_token``.
 
-    Returns ``("ok", pages)`` only when the FULL inventory was read (a successful
-    empty inventory is ``("ok", [])`` — a genuine zero, not an error). Otherwise:
-    ``("forbidden", [])`` on 401/403 (missing MANAGE DISCOVER), ``("not_found", [])``
-    on 404 (API not in this workspace), and ``("unavailable", [])`` on any other HTTP
-    status, a timeout/transport error, a malformed body, a repeated ``page_token``, or
-    hitting the pagination cap — a PARTIAL read is never returned as ``ok``.
+    Returns ``("ok", pages)`` only when the FULL inventory was read AND every page's
+    body was structurally well-formed (a successful empty inventory is ``("ok", [])`` —
+    a genuine zero, not an error). Otherwise: ``("forbidden", [])`` on 401/403 (missing
+    MANAGE DISCOVER), ``("not_found", [])`` on 404 (API not in this workspace), and
+    ``("unavailable", [])`` on any other HTTP status, a timeout/transport error, a
+    malformed body (non-dict payload, a non-list ``pages``, a non-dict item, or a
+    wrong-typed ``state``/``domain``/``next_page_token``), a repeated ``page_token``, or
+    hitting the pagination cap — a PARTIAL or STRUCTURALLY GARBLED read is never ``ok``,
+    so it is treated as unavailable (never a confident zero), which keeps the Domains
+    baseline score intact.
 
     ``page_filter`` (e.g. ``state = "PUBLISHED"``) is preserved across every page.
     """
@@ -2021,16 +2025,47 @@ async def _list_pages(host: str, headers: dict, page_filter: str | None = None) 
                     if resp.status != 200:
                         return "unavailable", []
                     data = await resp.json()
-                pages += data.get("pages") or []
+                # Validate the page's shape. A structurally malformed 200 is an
+                # INCOMPLETE/garbled read, not a genuine empty inventory: classify it
+                # as unavailable (bonus 0) rather than letting a false zero or a later
+                # TypeError through. `pages` may be absent on an empty page (-> []).
+                if not isinstance(data, dict):
+                    return "unavailable", []
+                batch = data.get("pages")
+                if batch is None:
+                    batch = []
+                if not _valid_page_batch(batch):
+                    return "unavailable", []
+                pages += batch
                 token = data.get("next_page_token")
                 if not token:
                     return "ok", pages
+                if not isinstance(token, str):  # a non-string token is a malformed body
+                    return "unavailable", []
                 if token in seen:  # a server that never advances the token: bail, don't loop forever
                     return "unavailable", []
                 seen.add(token)
     except Exception:
         return "unavailable", []
     return "unavailable", []  # ran out the page cap without a terminal response -> incomplete
+
+
+def _valid_page_batch(batch) -> bool:
+    """A well-formed ``pages`` array: a list of dicts, each carrying a string ``state``
+    (the required field every signal buckets on) and, when present, a string ``domain``.
+    A non-list batch, a non-dict item, a missing/non-string ``state``, or a non-string
+    ``domain`` is a malformed body -> the caller treats the read as unavailable."""
+    if not isinstance(batch, list):
+        return False
+    for item in batch:
+        if not isinstance(item, dict):
+            return False
+        if not isinstance(item.get("state"), str):  # required; missing or wrong-typed -> malformed
+            return False
+        domain = item.get("domain")
+        if domain is not None and not isinstance(domain, str):
+            return False
+    return True
 
 
 async def _native_pages() -> dict:
@@ -2097,82 +2132,85 @@ async def _pages_block(published: list, top_level: list) -> dict:
     the Domains score; the UI gets an "unavailable" note (an actionable MANAGE DISCOVER
     message on 403), never a confident zero. Never raises into ``probe_domains``.
     """
+    # The WHOLE body is wrapped: a malformed body that slips past `_list_pages` shape
+    # validation (or any arithmetic/parsing error) must downgrade to unavailable with
+    # bonus 0, never raise out and let `probe_domains` fail — which would drop the
+    # Domains pillar to 0 and lower the baseline score.
     try:
         api = await _native_pages()
-    except Exception as e:  # defensive: Pages is advisory and must not fail the pillar
+        status = api["status"]
+        if status != "ok":
+            if status == "forbidden":
+                note = ("UC Pages couldn't be read: the app service principal needs account-level "
+                        "MANAGE DISCOVER to list Pages (an account admin grants it). Pages weren't "
+                        "scored — this is a missing permission, not zero Pages.")
+            elif status == "not_found":
+                note = "The UC Pages API isn't available in this workspace (Pages may not be enabled). Not scored."
+            else:
+                note = "UC Pages couldn't be read (incomplete or no response). Not scored."
+            return {**_pages_off(), "note": note, "metrics": {"pages_api": status}}
+
+        pages = api["pages"]
+        total = len(pages)
+        published_pages = [p for p in pages if (p.get("state") or "").upper() == "PUBLISHED"]
+        draft_pages = [p for p in pages if (p.get("state") or "").upper() == "DRAFT"]
+        n_published = len(published_pages)
+
+        # Domain coverage: % of top-level published domains with >=1 published Page. A Page
+        # in a subdomain rolls up to its top-level parent. Zero denominator -> N/A, not 0.
+        parent_of = {d["domain_id"]: d.get("parent_domain_id")
+                     for d in published if d.get("domain_id")}
+        top_level_ids = {d["domain_id"] for d in top_level if d.get("domain_id")}
+        covered_top: set = set()
+        for p in published_pages:
+            pid = _page_domain_id(p)
+            if not pid:
+                continue
+            top = _rollup_to_top_level(pid, parent_of)
+            if top in top_level_ids:
+                covered_top.add(top)
+        n_top = len(top_level_ids)
+        coverage_pct = _pct(len(covered_top), n_top) if n_top else None
+        draft_pct = _pct(len(draft_pages), total) if total else None
+
+        signals = [{"label": "Published Pages", "value": n_published,
+                    "detail": "Governed business-concept definitions (state = PUBLISHED)"}]
+        if coverage_pct is not None:
+            signals.append({"label": "Domains with a Page", "value": coverage_pct, "unit": "%",
+                            "detail": f"{len(covered_top)} of {n_top} top-level domains have a published Page"})
+        if draft_pct is not None:
+            signals.append({"label": "Pages in draft", "value": draft_pct, "unit": "%",
+                            "detail": f"{len(draft_pages)} of {total} Pages are drafts (draft backlog)"})
+
+        gaps = []
+        if n_published == 0:
+            gaps.append("No published UC Pages. Define your key business terms as Pages so Genie uses "
+                        "governed definitions and cites them in its answers.")
+        elif coverage_pct is not None and coverage_pct < _PAGES_COVERAGE_GAP_PCT:
+            gaps.append(f"Only {coverage_pct}% of top-level domains have a published Page — add Pages to your "
+                        "key domains so each business area has governed definitions.")
+
+        # Modest, additive bonus, only when Pages is readable. Presence earns a flat slice;
+        # coverage earns a slice scaled by the covered fraction. Capped so it stays modest.
+        bonus = 0.0
+        if n_published > 0:
+            bonus += _PAGES_PRESENCE_POINTS
+        if n_top and coverage_pct is not None:
+            bonus += _PAGES_COVERAGE_POINTS * (len(covered_top) / n_top)
+        bonus = min(bonus, _PAGES_PRESENCE_POINTS + _PAGES_COVERAGE_POINTS)
+
+        metrics = {"pages_api": "ok", "published_pages": n_published, "total_pages": total,
+                   "draft_pages": len(draft_pages),
+                   "pages_domain_coverage_pct": coverage_pct, "pages_draft_ratio_pct": draft_pct,
+                   "domains_with_a_page": len(covered_top)}
+        return {"signals": signals, "gaps": gaps, "bonus": bonus,
+                "note": "UC Pages (opt-in): published Pages, domain coverage and draft backlog from the "
+                        "Knowledge Pages List API. Synonym, definition and freshness signals are deferred.",
+                "metrics": metrics}
+    except Exception as e:  # defensive: Pages is advisory and must never fail the pillar
         logger.info(f"UC Pages probe raised: {str(e)[:80]}")
-        return {**_pages_off(), "note": "UC Pages couldn't be read; not scored.",
+        return {**_pages_off(), "note": "UC Pages couldn't be read (malformed or no response). Not scored.",
                 "metrics": {"pages_api": "unavailable"}}
-
-    status = api["status"]
-    if status != "ok":
-        if status == "forbidden":
-            note = ("UC Pages couldn't be read: the app service principal needs account-level "
-                    "MANAGE DISCOVER to list Pages (an account admin grants it). Pages weren't "
-                    "scored — this is a missing permission, not zero Pages.")
-        elif status == "not_found":
-            note = "The UC Pages API isn't available in this workspace (Pages may not be enabled). Not scored."
-        else:
-            note = "UC Pages couldn't be read (incomplete or no response). Not scored."
-        return {**_pages_off(), "note": note, "metrics": {"pages_api": status}}
-
-    pages = api["pages"]
-    total = len(pages)
-    published_pages = [p for p in pages if (p.get("state") or "").upper() == "PUBLISHED"]
-    draft_pages = [p for p in pages if (p.get("state") or "").upper() == "DRAFT"]
-    n_published = len(published_pages)
-
-    # Domain coverage: % of top-level published domains with >=1 published Page. A Page
-    # in a subdomain rolls up to its top-level parent. Zero denominator -> N/A, not 0.
-    parent_of = {d["domain_id"]: d.get("parent_domain_id")
-                 for d in published if d.get("domain_id")}
-    top_level_ids = {d["domain_id"] for d in top_level if d.get("domain_id")}
-    covered_top: set = set()
-    for p in published_pages:
-        pid = _page_domain_id(p)
-        if not pid:
-            continue
-        top = _rollup_to_top_level(pid, parent_of)
-        if top in top_level_ids:
-            covered_top.add(top)
-    n_top = len(top_level_ids)
-    coverage_pct = _pct(len(covered_top), n_top) if n_top else None
-    draft_pct = _pct(len(draft_pages), total) if total else None
-
-    signals = [{"label": "Published Pages", "value": n_published,
-                "detail": "Governed business-concept definitions (state = PUBLISHED)"}]
-    if coverage_pct is not None:
-        signals.append({"label": "Domains with a Page", "value": coverage_pct, "unit": "%",
-                        "detail": f"{len(covered_top)} of {n_top} top-level domains have a published Page"})
-    if draft_pct is not None:
-        signals.append({"label": "Pages in draft", "value": draft_pct, "unit": "%",
-                        "detail": f"{len(draft_pages)} of {total} Pages are drafts (draft backlog)"})
-
-    gaps = []
-    if n_published == 0:
-        gaps.append("No published UC Pages. Define your key business terms as Pages so Genie uses "
-                    "governed definitions and cites them in its answers.")
-    elif coverage_pct is not None and coverage_pct < _PAGES_COVERAGE_GAP_PCT:
-        gaps.append(f"Only {coverage_pct}% of top-level domains have a published Page — add Pages to your "
-                    "key domains so each business area has governed definitions.")
-
-    # Modest, additive bonus, only when Pages is readable. Presence earns a flat slice;
-    # coverage earns a slice scaled by the covered fraction. Capped so it stays modest.
-    bonus = 0.0
-    if n_published > 0:
-        bonus += _PAGES_PRESENCE_POINTS
-    if n_top and coverage_pct is not None:
-        bonus += _PAGES_COVERAGE_POINTS * (len(covered_top) / n_top)
-    bonus = min(bonus, _PAGES_PRESENCE_POINTS + _PAGES_COVERAGE_POINTS)
-
-    metrics = {"pages_api": "ok", "published_pages": n_published, "total_pages": total,
-               "draft_pages": len(draft_pages),
-               "pages_domain_coverage_pct": coverage_pct, "pages_draft_ratio_pct": draft_pct,
-               "domains_with_a_page": len(covered_top)}
-    return {"signals": signals, "gaps": gaps, "bonus": bonus,
-            "note": "UC Pages (opt-in): published Pages, domain coverage and draft backlog from the "
-                    "Knowledge Pages List API. Synonym, definition and freshness signals are deferred.",
-            "metrics": metrics}
 
 
 def _domain_tag_sql(domain_keys: list[str]) -> tuple[str, str]:
