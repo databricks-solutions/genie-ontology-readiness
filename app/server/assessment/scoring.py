@@ -17,7 +17,7 @@ from server.pillars import (
     readiness_guidance,
     TOP_GAPS_LIMIT,
 )
-from server.assessment.probes import PROBES, prime_request_sources, _progress_sink
+from server.assessment.probes import PROBES, prime_request_sources, _progress_sink, enrich_genie_probe
 from server.sql_client import (
     start_identity_capture,
     resolved_identity,
@@ -29,6 +29,7 @@ from server.impact import OVERALL_FRAMING, gap_impact, pillar_impact
 from server.security import safe_error
 
 logger = logging.getLogger(__name__)
+_GENIE_ENRICH_TIMEOUT_SECONDS = 45
 
 
 def _error_probe(detail: str) -> dict:
@@ -173,7 +174,7 @@ async def _run_probe(key: str) -> tuple[str, dict]:
 
 
 async def run_assessment() -> dict:
-    """Run every probe concurrently and build the full scorecard."""
+    """Run every audit probe concurrently; advisory Genie REST is streaming-only."""
     # Resolve data sources once for this assessment; primes a request-scoped cache
     # the probes reuse, so we don't re-resolve per probe (a fan-out under OBO).
     await prime_request_sources()
@@ -207,6 +208,14 @@ async def run_assessment_stream():
 
     async def _runner(k: str) -> None:
         key, probe = await _run_probe(k)
+        if key == "genie_agents" and probe.get("available"):
+            await q.put({"kind": "partial", "key": key, "probe": probe})
+            try:
+                probe = await asyncio.wait_for(enrich_genie_probe(probe), timeout=_GENIE_ENRICH_TIMEOUT_SECONDS)
+            except Exception:
+                # Deferred drill-down/REST failures must never replace the audit result.
+                probe = {**probe, "metrics": {**probe["metrics"], "enrichment_status": "unavailable"}}
+            probe = {**probe, "source_queries": captured_queries()}
         await q.put({"kind": "done", "key": key, "probe": probe})
 
     tasks = [asyncio.ensure_future(_runner(k)) for k in PROBES]
@@ -214,11 +223,12 @@ async def run_assessment_stream():
     try:
         while remaining > 0:
             item = await q.get()
-            if item.get("kind") == "done":
+            if item.get("kind") in ("partial", "done"):
                 key = item["key"]
                 pillar = _assemble_pillar(PILLARS_BY_KEY[key], item["probe"])
                 by_key[key] = pillar
-                remaining -= 1
+                if item["kind"] == "done":
+                    remaining -= 1
                 yield {"type": "pillar", "pillar": pillar}
             else:
                 # Already SSE-shaped progress event ({"type":"pillar_progress",...}).
@@ -227,6 +237,8 @@ async def run_assessment_stream():
         for t in tasks:
             if not t.done():
                 t.cancel()
+
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     ordered = [by_key[p["key"]] for p in PILLARS if p["key"] in by_key]
     yield {"type": "complete", "pillars": ordered, **_finalize(ordered)}

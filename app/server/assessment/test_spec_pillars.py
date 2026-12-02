@@ -625,16 +625,19 @@ class GenieAgentsGoldenTest(unittest.TestCase):
                      "benchmarks": None, "tables": None}]
 
         def run_with(curation):
-            with patch.object(probes, "_genie_curation", AsyncMock(return_value=curation)):
-                return _run(probes.probe_genie_agents, _sources(["main"]), *_genie_routes(counts))
+            # Curation is deferred: neither response may be read on the score path.
+            with patch.object(probes, "_genie_curation", AsyncMock(return_value=curation)) as inspect:
+                result = _run(probes.probe_genie_agents, _sources(["main"]), *_genie_routes(counts))
+            inspect.assert_not_awaited()
+            return result
 
         out_rich, out_degraded = run_with(rich), run_with(degraded)
         self.assertEqual(out_rich["score"], out_degraded["score"])
         self.assertEqual(out_rich["score"], 71.0)  # the usage-only score, unaffected by curation
         self.assertEqual(out_rich["gaps"], out_degraded["gaps"])
-        # Curation still rides along in metrics for the UI, just never in the score.
-        self.assertEqual(out_rich["metrics"]["spaces"], rich)
-        self.assertEqual(out_degraded["metrics"]["spaces"], degraded)
+        # Curation is deferred for both cases; it never blocks the audit score.
+        self.assertEqual(out_rich["metrics"]["spaces"], [])
+        self.assertEqual(out_degraded["metrics"]["spaces"], [])
 
 
 class GenieUsageBandsTest(unittest.TestCase):
@@ -668,6 +671,11 @@ class GenieUsageBandsTest(unittest.TestCase):
 class GenieClassificationTest(unittest.TestCase):
     """The audit query classifies dashboard-embedded agents out of the scored standalone
     population and counts them separately (#24). Skipped when duckdb is not installed."""
+
+    def setUp(self):
+        from server.workspace_filter import set_workspace_filter
+        set_workspace_filter({"mode": "all"})
+        self.addCleanup(set_workspace_filter, None)
 
     def _audit_table(self):
         try:
@@ -919,7 +927,7 @@ class GenieCurationTest(unittest.IsolatedAsyncioTestCase):
              patch.object(probes, "get_auth_headers", return_value={"Authorization": "test"}), \
              patch.object(probes, "_inspect_space", side_effect=inspect):
             result = await probes._genie_curation(rows)
-        self.assertEqual(peak, 5)
+        self.assertEqual(peak, 10)
         self.assertEqual([r["title"] for r in result], [r["agent"] for r in rows[:30]])
         self.assertTrue(all(r["instructions"] is None for r in result))
 

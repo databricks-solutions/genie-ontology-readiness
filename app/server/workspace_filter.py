@@ -20,7 +20,7 @@ any change to its call signature.
 
 import contextvars
 
-# Filter shape: {"mode": "include"|"exclude", "workspace_ids": [str, ...]} or None.
+# Requested filter: include/exclude with ids, mode="all", or None (app workspace).
 _workspace_filter: contextvars.ContextVar = contextvars.ContextVar("workspace_filter", default=None)
 
 # Explicit per-request catalog scope for the metadata pillars (from the catalog
@@ -63,34 +63,39 @@ def get_schema_scope() -> list | None:
 
 
 def set_workspace_filter(f: dict | None) -> None:
-    """Record the workspace filter for the current request context.
+    """Record the requested filter; only mode='all' explicitly opts out of scoping."""
+    _workspace_filter.set(f)
 
-    Normalizes to None when there's nothing to filter by (no ids), so the
-    predicate helper is a clean no-op and every signal reads account-wide.
+
+def resolve_workspace_filter(f: dict | None) -> dict | None:
+    """Resolve empty input to this app's workspace, independently of SQL identity.
+
+    If runtime workspace discovery is unavailable, an empty include scope fails
+    closed in workspace_predicate rather than accidentally scanning the account.
     """
-    if not f:
-        _workspace_filter.set(None)
-        return
+    from server.config import WORKSPACE_ID
+
+    f = f or {}
+    if f.get("mode") == "all":
+        return None
     ids = [str(x).strip() for x in (f.get("workspace_ids") or []) if str(x).strip()]
     if not ids:
-        _workspace_filter.set(None)
-        return
-    mode = "exclude" if f.get("mode") == "exclude" else "include"
-    _workspace_filter.set({"mode": mode, "workspace_ids": ids})
+        return {"mode": "include", "workspace_ids": [str(WORKSPACE_ID)] if WORKSPACE_ID else []}
+    return {"mode": "exclude" if f.get("mode") == "exclude" else "include", "workspace_ids": ids}
 
 
 def get_workspace_filter() -> dict | None:
-    """The active workspace filter, or None (all workspaces) when unset."""
-    return _workspace_filter.get()
+    """The resolved filter, or None for explicit all-workspaces intent."""
+    return resolve_workspace_filter(_workspace_filter.get())
 
 
 def is_multi_workspace() -> bool:
     """True when more than one workspace is explicitly in scope — the signal to
     add a per-workspace dimension to the activity drill-downs. An exclude filter
-    (or no filter) leaves the scope open-ended, which also counts as multi."""
-    f = _workspace_filter.get()
+    (or an explicit all filter) leaves the scope open-ended, which also counts as multi."""
+    f = get_workspace_filter()
     if f is None:
-        return True  # no filter → account-wide, so many workspaces
+        return True  # explicit all → account-wide, so many workspaces
     if f["mode"] == "exclude":
         return True
     return len(f["workspace_ids"]) > 1
@@ -105,10 +110,12 @@ def workspace_predicate(column: str = "workspace_id", prefix: str = "wsf") -> tu
     the string ids from ``system.access.workspaces_latest`` compare consistently.
     A trailing space keeps it safe to interpolate mid-WHERE.
     """
-    f = _workspace_filter.get()
+    f = get_workspace_filter()
     if not f:
         return "", {}
     ids = f["workspace_ids"]
+    if not ids:
+        return "AND 1 = 0 ", {}
     params = {f"{prefix}_{i}": v for i, v in enumerate(ids)}
     placeholders = ", ".join(f":{k}" for k in params)
     op = "NOT IN" if f["mode"] == "exclude" else "IN"
