@@ -1,6 +1,7 @@
 """Shared infrastructure for all route modules: response cache + FM API streaming."""
 
 import time
+import asyncio
 import json
 import logging
 import aiohttp
@@ -283,64 +284,31 @@ async def list_available_models() -> list[dict]:
     Results are cached for CACHE_TTL (10 min). On ANY error, falls back to
     static AI_MODELS entries so the dropdown is never empty.
     """
-    from server.config import get_workspace_host, get_auth_headers
+    from server.sdk_client import async_call, workspace_client
 
-    # Check cache first
     cached = _cache_get("serving_models")
     if cached is not None:
         return cached
 
     try:
-        host = get_workspace_host()
-        auth_headers = get_auth_headers()
-
-        if not host or not auth_headers:
-            logger.warning("Missing host or auth headers; falling back to static AI_MODELS")
-            result = [_model_record(k) for k in AI_MODELS]
-            _cache_set("serving_models", result)
-            return result
-
-        url = f"{host}/api/2.0/serving-endpoints"
-
-        session = await _get_llm_session()
-        # Shared long-lived session: tag per request (see _stream_from_fmapi).
-        async with session.get(url, headers=with_ua(auth_headers), timeout=aiohttp.ClientTimeout(total=10)) as response:
-            if response.status != 200:
-                error_text = await response.text()
-                logger.warning(f"serving-endpoints API error ({response.status}): {error_text[:200]}")
-                result = [_model_record(k) for k in AI_MODELS]
-                _cache_set("serving_models", result)
-                return result
-
-            data = await response.json()
-            endpoints = data.get("endpoints", [])
-
-            # Filter to chat endpoints, enrich with labels and providers
-            models = []
-            for ep in endpoints:
-                if ep.get("task") == "llm/v1/chat":
-                    model_id = ep.get("name")
-                    if model_id:
-                        models.append(_model_record(model_id))
-
-            if not models:
-                logger.warning("No chat endpoints found in serving-endpoints API")
-                result = [_model_record(k) for k in AI_MODELS]
-                _cache_set("serving_models", result)
-                return result
-
-            # Sort: known/curated families first (Anthropic, OpenAI, Google), then alpha
+        w = await workspace_client()
+        endpoints = await asyncio.wait_for(
+            async_call(lambda: list(w.serving_endpoints.list())), timeout=10,
+        )
+        models = [_model_record(ep.name) for ep in endpoints
+                  if ep.task == "llm/v1/chat" and ep.name]
+        if not models:
+            logger.warning("No chat endpoints found in serving-endpoints API")
+            models = [_model_record(k) for k in AI_MODELS]
+        else:
             provider_order = {"Anthropic": 0, "OpenAI": 1, "Google": 2}
             models.sort(key=lambda m: (provider_order.get(m["provider"], 999), m["id"]))
-
-            _cache_set("serving_models", models)
-            return models
-
     except Exception as e:
         logger.error(f"Error fetching serving endpoints: {e}")
-        result = [_model_record(k) for k in AI_MODELS]
-        _cache_set("serving_models", result)
-        return result
+        models = [_model_record(k) for k in AI_MODELS]
+
+    _cache_set("serving_models", models)
+    return models
 
 
 async def resolve_default_model(models: list[dict]) -> str:
