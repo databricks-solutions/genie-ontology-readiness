@@ -30,9 +30,23 @@ class WorkspacePredicateTest(unittest.TestCase):
             self.assertEqual(workspace_predicate(), ("AND 1 = 0 ", {}))
 
     def test_explicit_all_workspaces(self):
+        # Only an EXPLICIT mode='all' opts out of scoping. It resolves to a distinct
+        # account-wide shape (not None), so the predicate layer can tell it apart
+        # from a merely-unset filter.
         set_workspace_filter({"mode": "all"})
-        self.assertIsNone(wf.get_workspace_filter())
+        self.assertEqual(wf.get_workspace_filter(), {"mode": "all", "workspace_ids": []})
         self.assertEqual(workspace_predicate(), ("", {}))
+
+    def test_unset_never_scans_the_account(self):
+        # Defense-in-depth for #176: a merely-unset filter must never produce an
+        # account-wide predicate. With a known app workspace it scopes to it; with
+        # the app workspace unknown it fails closed — never ("", {}).
+        with patch("server.config.WORKSPACE_ID", "123"):
+            set_workspace_filter(None)
+            self.assertEqual(workspace_predicate(), ("AND CAST(workspace_id AS STRING) IN (:wsf_0) ", {"wsf_0": "123"}))
+        with patch("server.config.WORKSPACE_ID", ""):
+            set_workspace_filter(None)
+            self.assertEqual(workspace_predicate(), ("AND 1 = 0 ", {}))
 
     def test_include_builds_in_clause(self):
         set_workspace_filter({"mode": "include", "workspace_ids": ["1", "2"]})
@@ -133,7 +147,7 @@ class DefaultScopeRouteTest(unittest.IsolatedAsyncioTestCase):
             saved_default = assess._run_scope(None, None, None)
             saved_all = assess._run_scope({"mode": "all"}, None, None)
         self.assertEqual(default["scope"], {"mode": "include", "workspace_ids": ["123"]})
-        self.assertIsNone(all_workspaces["scope"])
+        self.assertEqual(all_workspaces["scope"], {"mode": "all", "workspace_ids": []})
         self.assertEqual(saved_default["workspace_ids"], ["123"])
         self.assertEqual(saved_all["workspace_ids"], [])
         self.assertNotEqual(saved_default, saved_all)

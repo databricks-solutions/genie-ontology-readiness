@@ -5,6 +5,11 @@ from unittest.mock import AsyncMock, patch
 from server.assessment import probes
 from server.workspace_filter import set_workspace_filter
 
+# A fixed app workspace id so "unset → own workspace" is deterministic regardless of
+# the ambient DATABRICKS_WORKSPACE_ID env (which drives config.WORKSPACE_ID at import
+# and was the source of the order/environment-dependent flake in this suite).
+_APP_WS = "900"
+
 
 def _counts_row(total=3, active=2, users=5, questions=40, dashboard=1, last_active_date=None):
     return [{"total": str(total), "active_30d": str(active), "distinct_users_30d": str(users),
@@ -13,8 +18,16 @@ def _counts_row(total=3, active=2, users=5, questions=40, dashboard=1, last_acti
 
 
 class GenieAuditCountsTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        # Pin the app workspace id and start from a known-unset filter so every test
+        # here is hermetic — passes alone and in the suite, in any order.
+        self._ws = patch("server.config.WORKSPACE_ID", _APP_WS)
+        self._ws.start()
+        set_workspace_filter(None)
+
     def tearDown(self):
         set_workspace_filter(None)  # don't leak filter state across tests
+        self._ws.stop()
 
     async def test_scopes_audit_scan_to_selected_workspaces_and_lookback(self):
         execute = AsyncMock(return_value=_counts_row(total=3, active=2, users=5, questions=40, dashboard=1))
@@ -55,9 +68,24 @@ class GenieAuditCountsTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("CAST(workspace_id AS STRING) NOT IN (:wsf_0, :wsf_1)", query)
         self.assertEqual(execute.await_args.kwargs["parameters"], {"wsf_0": "111", "wsf_1": "222"})
 
-    async def test_omits_workspace_predicate_when_no_filter(self):
+    async def test_unset_filter_scopes_to_the_app_workspace(self):
+        # Post-#176: an UNSET filter defaults to THIS app's own workspace, never
+        # account-wide. The predicate carries the app workspace id (both scans).
         execute = AsyncMock(return_value=_counts_row(total=0, active=0))
         set_workspace_filter(None)
+
+        with patch.object(probes, "execute_sql", execute):
+            await probes._genie_audit_counts()
+
+        query = execute.await_args.args[0]
+        self.assertEqual(query.count("CAST(workspace_id AS STRING) IN (:wsf_0)"), 2)
+        self.assertEqual(execute.await_args.kwargs["parameters"], {"wsf_0": _APP_WS})
+
+    async def test_omits_workspace_predicate_only_for_explicit_all(self):
+        # Only an EXPLICIT all-workspaces choice scans the whole account (no predicate,
+        # no parameters). A merely-unset filter must not reach this state.
+        execute = AsyncMock(return_value=_counts_row(total=0, active=0))
+        set_workspace_filter({"mode": "all"})
 
         with patch.object(probes, "execute_sql", execute):
             await probes._genie_audit_counts()
