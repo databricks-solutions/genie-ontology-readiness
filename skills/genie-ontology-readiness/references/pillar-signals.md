@@ -631,6 +631,55 @@ SELECT catalog_name AS catalog, schema_name AS schema,
 FROM <TABLE_TAGS> GROUP BY catalog_name, schema_name ORDER BY domain_tagged DESC LIMIT 500;
 ```
 
+### UC Pages (opt-in, best-effort)
+
+**Pages are the modeled-knowledge layer.** A UC **Page** is a governed definition of a
+business concept (a term, an entity or an acronym) — a description, a Markdown body,
+synonyms, an owner — and every Page belongs to a domain or subdomain. Genie uses a
+Page's governed definition before learned knowledge and cites it, so a workspace with
+good tables but no Pages isn't fully ontology-ready. Docs:
+[Pages](https://docs.databricks.com/aws/en/uc-semantics/pages).
+
+This is **opt-in** (off by default; the App gates it behind `ASSESS_UC_PAGES=true`) and
+**best-effort**: it only augments the Domains & Stewardship pillar when it is readable.
+**Reduced scope — the List API only:**
+`GET {host}/api/2.0/knowledge/pages?page_size=100` (Beta;
+[Knowledge Page API](https://docs.databricks.com/api/knowledge/v1/page)), following
+`next_page_token` (cap the pages; a repeated token or an over-cap scan is an **incomplete**
+read — treat it as unavailable, never a partial count). Each item has `name`, `domain`
+(`domains/{id}`), `state` (`PUBLISHED` | `DRAFT`), `display_name`, `description`,
+`synonyms`, `body`, `update_time`.
+
+- **Identity: call as the service principal** (an authenticated REST GET with the SP's
+  token). The viewer's `sql`-scoped token can't call the knowledge API, so there is no
+  on-behalf-of-user attempt. An unfiltered list needs account-level **MANAGE DISCOVER** on
+  the SP (the same grant as Domains). Do **not** read the full Page body for assessment.
+- **Graceful degradation — distinguish unavailable from a true zero:** 401/403 → Pages
+  **unavailable**; surface an actionable *"grant MANAGE DISCOVER"* message, **not** a
+  confident 0. 404 / endpoint missing → Pages **API unavailable**. Timeout / malformed /
+  pagination cap / repeated token → **incomplete / unavailable**. A **successful empty
+  inventory** is a genuine **zero** → emit the "no published Pages" gap.
+
+**Signals (List-API only):**
+- **Published Pages** = count of Pages with `state = PUBLISHED`.
+- **Domain coverage** = % of the account's published **top-level** domains (the denominator
+  from Step 1 above) that have ≥ 1 published Page. A Page in a subdomain rolls up to its
+  top-level parent. **Zero top-level domains → N/A, not 0%.**
+- **Draft backlog** = DRAFT Pages ÷ all Pages (diagnostic).
+
+**Deferred** (need a per-Page `GET` against the still-Beta endpoint, so **not** built in
+this slice): **synonym coverage**, **definition completeness**, **freshness**.
+
+**Score:** Pages earns a **modest, additive** slice of the Domains pillar's points, added
+on top of the Step-1/Step-2 score and capped at 100: a flat slice when any published Page
+exists, plus a slice scaled by domain coverage. It is added **only when Pages is readable**,
+so an unreadable or empty Pages API can **never lower** the pre-existing Domains score. The
+pillar's outer weight (10) is unchanged.
+
+**Gaps:**
+- no published Pages (genuine zero) → "No published UC Pages. Define your key business terms as Pages so Genie uses governed definitions and cites them in its answers."
+- domain coverage < 50% → "Only `{pct}`% of top-level domains have a published Page — add Pages to your key domains so each business area has governed definitions."
+
 ---
 
 ## 7. Adoption & Activity — weight 5

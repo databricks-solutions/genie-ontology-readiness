@@ -267,6 +267,23 @@ assessed (needs CAN_EDIT)" rather than as uncurated. Granting an app SP
 `CAN_RUN` (counts only) and rely on the self-assessment for curation depth, or
 have an editor run the deep pass.
 
+**Domains & UC Pages (pillar 6) — `MANAGE DISCOVER`:** the Domains pillar reads the
+Discover **Domains** REST API, which needs account-level **`MANAGE DISCOVER`** on the app
+service principal (a UI-only curator grant: Discover → ⋮ → Manage Domains → Permissions;
+account/workspace admins hold it by default). Without it the pillar is **not scored** and is
+left out of the overall score — domains are never guessed from tags. **UC Pages** (governed
+business-concept definitions) are an **opt-in**, best-effort extra signal in the same pillar,
+gated behind `ASSESS_UC_PAGES=true` (default `false`). When on, the app lists Pages via the
+**Knowledge Pages List API** (`GET /api/2.0/knowledge/pages`, Beta) **as the service
+principal** via `get_auth_headers(force_sp=True)` — the forwarded viewer token is `sql`-scoped
+and can't call it — so it needs the **same `MANAGE DISCOVER`** grant. Reduced scope: List-API
+signals only (published Pages, domain coverage, draft backlog); synonym/definition/freshness
+are deferred (they need a per-Page `GET`). Graceful degradation distinguishes **unavailable**
+(403 → an actionable MANAGE DISCOVER message; 404/incomplete → not scored) from a genuine
+**zero** (a successful empty inventory → a "no published Pages" gap); an unreadable Pages API
+is excluded from the pillar score, so it can **never lower** the pre-existing Domains score.
+Neither `MANAGE DISCOVER` grant is auto-applied by the deploy scripts.
+
 ## Architecture
 
 ```
