@@ -7,11 +7,9 @@ import socket
 import ssl
 import uuid
 import asyncio
-import aiohttp
 from contextlib import asynccontextmanager
 from typing import Optional
 
-from server.user_agent import with_ua
 from server.history_schema import LEGACY_SCHEMA
 
 logger = logging.getLogger(__name__)
@@ -19,74 +17,75 @@ logger = logging.getLogger(__name__)
 # Will be set during app lifespan
 _pool = None
 
+# How long a single credential mint may take (TCP, TLS, auth) before it surfaces as
+# the timeout error below. Preserves the 10 s total budget the hand-rolled aiohttp
+# POST used; it bounds the mint call only, not the client construction.
+_CREDENTIAL_TIMEOUT_SECONDS = 10
+
+
+def _credential_shape(credential) -> str:
+    """A non-sensitive description of a credential response for logging: the field
+    NAMES present, never any value. The token in a credentials response is live
+    secret material, and logging the body verbatim wrote a secret to the app log
+    (CWE-532); this only ever exposes key names / the type name."""
+    try:
+        fields = credential.as_dict()
+        if isinstance(fields, dict):
+            return str(sorted(fields.keys()))
+    except Exception:
+        pass
+    return type(credential).__name__
+
 
 async def _fetch_db_credential(instance_name: str = "", endpoint_name: str = "") -> Optional[str]:
-    """Fetch a Lakebase database credential from the Databricks API.
+    """Fetch a Lakebase database credential via the Databricks SDK.
 
-    Autoscaling uses POST /api/2.0/postgres/credentials with an endpoint resource
-    name. Provisioned Lakebase uses POST /api/2.0/database/credentials with an
-    instance name. Both calls use the app service principal credentials.
+    Autoscaling uses ``w.postgres.generate_database_credential(endpoint)`` with an
+    endpoint resource name. Provisioned Lakebase uses
+    ``w.database.generate_database_credential(request_id, instance_names)`` with an
+    instance name. Both run **SP-only** (``force_sp=True``, no OBO attempt) because
+    the app service principal owns the Postgres role.
 
     The returned token is typically valid for ~60 minutes.
     """
-    from server.config import get_workspace_host, get_auth_headers
+    from server.sdk_client import async_call, workspace_client
 
     if not endpoint_name and not instance_name:
         logger.warning("_fetch_db_credential: endpoint_name and instance_name are empty")
         return None
 
     try:
-        host = get_workspace_host()
-        if not host:
-            logger.warning("_fetch_db_credential: could not resolve workspace host")
-            return None
-
-        # Use SP credentials (force_sp=True) since the SP owns the Postgres role
-        auth_headers = get_auth_headers(force_sp=True)
-        if not auth_headers:
-            logger.warning("_fetch_db_credential: could not obtain auth headers")
-            return None
+        # SP-only (force_sp=True): the SP owns the Postgres role; never attempt OBO.
+        wc = await workspace_client(force_sp=True)
 
         if endpoint_name:
-            url = f"{host}/api/2.0/postgres/credentials"
-            payload = {"endpoint": endpoint_name}
             resource = f"endpoint '{endpoint_name}'"
-        else:
-            url = f"{host}/api/2.0/database/credentials"
-            payload = {
-                "request_id": str(uuid.uuid4()),
-                "instance_names": [instance_name],
-            }
-            resource = f"instance '{instance_name}'"
 
-        headers = {
-            **auth_headers,
-            "Content-Type": "application/json",
-        }
+            def _mint():
+                return wc.postgres.generate_database_credential(endpoint_name)
+        else:
+            resource = f"instance '{instance_name}'"
+            request_id = str(uuid.uuid4())
+
+            def _mint():
+                return wc.database.generate_database_credential(
+                    request_id=request_id, instance_names=[instance_name]
+                )
 
         logger.info(f"Fetching SP-scoped Lakebase credential for {resource}")
 
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10), headers=with_ua()) as session:
-            async with session.post(url, json=payload, headers=headers) as response:
-                if response.status != 200:
-                    error_text = await response.text()
-                    logger.warning(
-                        f"Failed to fetch Lakebase credential (status {response.status}): {error_text[:200]}"
-                    )
-                    return None
+        # Run the synchronous SDK call off the event loop, bounded to the same total
+        # budget the aiohttp POST used; a timeout surfaces as asyncio.TimeoutError below.
+        credential = await asyncio.wait_for(async_call(_mint), timeout=_CREDENTIAL_TIMEOUT_SECONDS)
+        token = getattr(credential, "token", None)
+        if not token:
+            # Log the response SHAPE only — never the credential body (CWE-532).
+            logger.warning("No token in Lakebase credential response (shape: %s)",
+                           _credential_shape(credential))
+            return None
 
-                resp_json = await response.json()
-                token = resp_json.get("token")
-                if not token:
-                    # Log the response SHAPE only. The body of a credentials
-                    # response is credential material by definition, and logging
-                    # it verbatim wrote a live secret to the app log (CWE-532).
-                    logger.warning("No token in Lakebase credential response (keys: %s)",
-                                   sorted(resp_json.keys()) if isinstance(resp_json, dict) else type(resp_json).__name__)
-                    return None
-
-                logger.info("Successfully obtained instance-scoped Lakebase credential")
-                return token
+        logger.info("Successfully obtained instance-scoped Lakebase credential")
+        return token
 
     except asyncio.TimeoutError:
         logger.warning("Timeout fetching Lakebase credential")

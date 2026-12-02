@@ -422,6 +422,114 @@ class PoolStartRetryTest(unittest.TestCase):
             self.assertEqual(e.create_pool.await_count, 3)
 
 
+class CredentialMintSdkTest(unittest.IsolatedAsyncioTestCase):
+    """The SDK-based, SP-only credential mint (``_fetch_db_credential``).
+
+    The rest of the module patches ``_fetch_db_credential`` wholesale; these tests
+    exercise the real SDK transport by faking ``server.sdk_client`` instead."""
+
+    INSTANCE = "ontos-lakebase"
+
+    @staticmethod
+    def _wc(token="tok"):
+        """A fake WorkspaceClient whose both credential APIs return ``token``."""
+        wc = MagicMock()
+        cred = types.SimpleNamespace(token=token)
+        wc.postgres.generate_database_credential.return_value = cred
+        wc.database.generate_database_credential.return_value = cred
+        return wc
+
+    @staticmethod
+    def _passthrough_async_call():
+        async def _call(fn, *args, **kwargs):  # mirrors sdk_client.async_call's contract
+            return fn(*args, **kwargs)
+        return _call
+
+    def _patch(self, wc, async_call=None):
+        client = AsyncMock(return_value=wc)
+        return client, [
+            patch("server.sdk_client.workspace_client", client),
+            patch("server.sdk_client.async_call", async_call or self._passthrough_async_call()),
+        ]
+
+    async def test_autoscaling_path_calls_postgres_generate_with_the_endpoint(self):
+        wc = self._wc()
+        client, patches = self._patch(wc)
+        with patches[0], patches[1]:
+            token = await lc._fetch_db_credential(endpoint_name=EP)
+        self.assertEqual(token, "tok")
+        wc.postgres.generate_database_credential.assert_called_once_with(EP)
+        wc.database.generate_database_credential.assert_not_called()
+
+    async def test_provisioned_path_calls_database_generate_with_instance_names(self):
+        wc = self._wc()
+        client, patches = self._patch(wc)
+        with patches[0], patches[1]:
+            token = await lc._fetch_db_credential(instance_name=self.INSTANCE)
+        self.assertEqual(token, "tok")
+        wc.database.generate_database_credential.assert_called_once()
+        kwargs = wc.database.generate_database_credential.call_args.kwargs
+        self.assertEqual(kwargs["instance_names"], [self.INSTANCE])
+        self.assertTrue(kwargs.get("request_id"))  # a request id is always sent
+        wc.postgres.generate_database_credential.assert_not_called()
+
+    async def test_the_mint_is_sp_only_no_obo_on_both_paths(self):
+        for kwargs in ({"endpoint_name": EP}, {"instance_name": self.INSTANCE}):
+            with self.subTest(**kwargs):
+                client, patches = self._patch(self._wc())
+                with patches[0], patches[1]:
+                    await lc._fetch_db_credential(**kwargs)
+                # force_sp=True → the SP identity, never an OBO attempt.
+                client.assert_awaited_once_with(force_sp=True)
+
+    async def test_a_timeout_surfaces_as_the_existing_error(self):
+        async def slow_call(fn, *args, **kwargs):
+            await asyncio.sleep(0.05)
+            return fn(*args, **kwargs)
+
+        client, patches = self._patch(self._wc(), async_call=slow_call)
+        with patches[0], patches[1], patch.object(lc, "_CREDENTIAL_TIMEOUT_SECONDS", 0.01), \
+                self.assertLogs(lc.logger, "WARNING") as logs:
+            token = await lc._fetch_db_credential(endpoint_name=EP)
+        self.assertIsNone(token)  # the 10s bound surfaces as None, as the aiohttp path did
+        self.assertTrue(any("Timeout fetching Lakebase credential" in r.getMessage() for r in logs.records))
+
+    async def test_a_missing_token_logs_shape_only_never_the_body(self):
+        class _Cred:  # a credentials response that carries no usable token
+            token = ""
+
+            def as_dict(self):
+                return {"expire_time": "2026-01-01T00:00:00Z"}
+
+        wc = MagicMock()
+        wc.postgres.generate_database_credential.return_value = _Cred()
+        client, patches = self._patch(wc)
+        with patches[0], patches[1], self.assertLogs(lc.logger, "WARNING") as logs:
+            token = await lc._fetch_db_credential(endpoint_name=EP)
+        self.assertIsNone(token)
+        msg = logs.records[-1].getMessage()
+        self.assertIn("expire_time", msg)  # the field NAMES (shape) are logged
+        self.assertNotIn("token", msg.replace("No token", ""))  # never the token key's value/material
+
+    async def test_both_args_empty_mints_nothing(self):
+        client, patches = self._patch(self._wc())
+        with patches[0], patches[1]:
+            token = await lc._fetch_db_credential()
+        self.assertIsNone(token)
+        client.assert_not_awaited()  # no client built, no mint attempted
+
+    async def test_no_log_record_ever_contains_the_token_material(self):
+        SECRET = "dapi-super-secret-credential-material-xyz"
+        for kwargs in ({"endpoint_name": EP}, {"instance_name": self.INSTANCE}):
+            with self.subTest(**kwargs):
+                client, patches = self._patch(self._wc(token=SECRET))
+                with patches[0], patches[1], self.assertLogs(lc.logger, "INFO") as logs:
+                    token = await lc._fetch_db_credential(**kwargs)
+                self.assertEqual(token, SECRET)  # the caller still receives the real token
+                for r in logs.records:
+                    self.assertNotIn(SECRET, r.getMessage())  # but it is never logged (CWE-532)
+
+
 class ProvisionedTest(unittest.TestCase):
     def test_provisioned_resource_still_uses_the_instance(self):
         with _Env({"LAKEBASE_HOST": "instance-x.database.cloud.databricks.com", "PGDATABASE": "ontology_readiness_dev",
