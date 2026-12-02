@@ -99,18 +99,43 @@ class ListPagesTest(unittest.TestCase):
     def test_structurally_malformed_200s_are_unavailable_not_a_false_zero(self):
         # A 200 whose body is structurally wrong is an INCOMPLETE/garbled read, never a
         # genuine empty inventory — so it must classify as unavailable (not ok, []).
+        pub = {"state": "PUBLISHED"}
         for body in (
+            {"pages": None},                       # null `pages` (present but null)
+            {"foo": "bar"},                        # `pages` key missing entirely
             {"pages": False},                      # non-list `pages`
             {"pages": 7},                          # non-list `pages`
             {"pages": [None]},                     # null item
             {"pages": ["nope"]},                   # non-dict item
             {"pages": [{"state": 7}]},             # wrong-typed state
             {"pages": [{"name": "pages/a"}]},      # item missing the required `state`
-            {"pages": [{"state": "PUBLISHED", "domain": 5}]},  # wrong-typed domain
-            {"pages": [{"state": "PUBLISHED"}], "next_page_token": 99},  # non-string token
+            {"pages": [{"state": "PUBLISHED", "domain": 5}]},     # wrong-typed domain
+            {"pages": [{"state": "PUBLISHED", "domain": None}]},  # present-but-null domain
+            {"pages": [pub], "next_page_token": 99},      # non-string token (truthy)
+            {"pages": [pub], "next_page_token": False},   # non-string FALSEY token
+            {"pages": [pub], "next_page_token": 0},        # non-string falsey token
+            {"pages": [pub], "next_page_token": []},       # non-string falsey token
+            {"pages": [pub], "next_page_token": {}},       # non-string falsey token
         ):
             status, pages, _ = _run_list({PAGES_PATH: [_Resp(200, body)]})
             self.assertEqual((status, pages), ("unavailable", []), f"body={body!r}")
+
+    def test_empty_string_token_legitimately_ends_pagination(self):
+        # "" is a genuine end-of-pages marker (not a malformed token) -> ok.
+        status, pages, _ = _run_list(
+            {PAGES_PATH: [_Resp(200, {"pages": [{"state": "PUBLISHED"}], "next_page_token": ""})]})
+        self.assertEqual((status, len(pages)), ("ok", 1))
+
+    def test_non_string_token_on_a_LATER_page_is_unavailable(self):
+        # Per-page validation: the first page is fine, a later page's non-string token
+        # must still be caught (not read as "no more pages").
+        script = {PAGES_PATH: [
+            _Resp(200, {"pages": [{"state": "PUBLISHED"}], "next_page_token": "p2"}),
+            _Resp(200, {"pages": [{"state": "DRAFT"}], "next_page_token": 0}),
+        ]}
+        status, pages, calls = _run_list(script)
+        self.assertEqual((status, pages), ("unavailable", []))
+        self.assertEqual(len(calls), 2)  # it did fetch page 2 before rejecting its token
 
     def test_non_dict_payload_is_unavailable(self):
         # A top-level JSON array (not an object) is malformed -> unavailable.
@@ -343,8 +368,10 @@ class ProbeDomainsPagesTest(unittest.TestCase):
         # unavailable (not a false zero), keep the Domains score at the opt-in-off
         # baseline, and let probe_domains return normally (never raise).
         baseline = self._baseline_score()
-        for body in ({"pages": False}, {"pages": [None]}, {"pages": [{"state": 7}]},
-                     {"pages": [{"name": "pages/a"}]}):
+        for body in ({"pages": False}, {"pages": None}, {"pages": [None]},
+                     {"pages": [{"state": 7}]}, {"pages": [{"name": "pages/a"}]},
+                     {"pages": [{"state": "PUBLISHED", "domain": None}]},
+                     {"pages": [{"state": "PUBLISHED"}], "next_page_token": 0}):
             res = _run_probe_http(True, {PAGES_PATH: [_Resp(200, body)]})
             self.assertEqual(res["score"], baseline, f"body={body!r}")
             self.assertEqual(res["metrics"]["pages_api"], "unavailable")

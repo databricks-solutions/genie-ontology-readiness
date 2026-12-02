@@ -2028,19 +2028,23 @@ async def _list_pages(host: str, headers: dict, page_filter: str | None = None) 
                 # Validate the page's shape. A structurally malformed 200 is an
                 # INCOMPLETE/garbled read, not a genuine empty inventory: classify it
                 # as unavailable (bonus 0) rather than letting a false zero or a later
-                # TypeError through. `pages` may be absent on an empty page (-> []).
+                # TypeError through. A present `pages: []` is a genuine empty (ok); a
+                # missing/null/non-list `pages` is malformed (data.get -> None -> rejected
+                # by _valid_page_batch, which requires a list).
                 if not isinstance(data, dict):
                     return "unavailable", []
                 batch = data.get("pages")
-                if batch is None:
-                    batch = []
                 if not _valid_page_batch(batch):
                     return "unavailable", []
                 pages += batch
+                # Validate the token TYPE before the falsey check: a non-string token
+                # (false / 0 / [] / {}) must NOT be read as "no more pages". Absent (None)
+                # or an empty string "" legitimately ends pagination (ok); any other
+                # non-string value is a malformed body. Checked on EVERY page.
                 token = data.get("next_page_token")
-                if not token:
+                if token is None or token == "":
                     return "ok", pages
-                if not isinstance(token, str):  # a non-string token is a malformed body
+                if not isinstance(token, str):
                     return "unavailable", []
                 if token in seen:  # a server that never advances the token: bail, don't loop forever
                     return "unavailable", []
@@ -2051,10 +2055,12 @@ async def _list_pages(host: str, headers: dict, page_filter: str | None = None) 
 
 
 def _valid_page_batch(batch) -> bool:
-    """A well-formed ``pages`` array: a list of dicts, each carrying a string ``state``
-    (the required field every signal buckets on) and, when present, a string ``domain``.
-    A non-list batch, a non-dict item, a missing/non-string ``state``, or a non-string
-    ``domain`` is a malformed body -> the caller treats the read as unavailable."""
+    """A well-formed ``pages`` array: a list (``[]`` allowed) of dicts, each carrying a
+    string ``state`` (the required field every signal buckets on) and, when the ``domain``
+    key is present, a string ``domain``. A non-list batch (including ``None`` from a
+    missing/null ``pages``), a non-dict item, a missing/non-string ``state``, or a present
+    non-string ``domain`` (e.g. ``"domain": null``) is malformed -> the caller treats the
+    read as unavailable."""
     if not isinstance(batch, list):
         return False
     for item in batch:
@@ -2062,8 +2068,7 @@ def _valid_page_batch(batch) -> bool:
             return False
         if not isinstance(item.get("state"), str):  # required; missing or wrong-typed -> malformed
             return False
-        domain = item.get("domain")
-        if domain is not None and not isinstance(domain, str):
+        if "domain" in item and not isinstance(item["domain"], str):  # present-but-not-a-string -> malformed
             return False
     return True
 
