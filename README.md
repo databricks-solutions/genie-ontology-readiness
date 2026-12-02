@@ -240,8 +240,16 @@ no-destroy rule for their history. A preview is a **full Databricks Apps deploy 
 straight from a Git ref** (your PR branch, source path `app`): the Databricks Apps platform builds
 the frontend **server-side** on deploy — exactly like the standard Git-based Apps deploy above — so
 you need **no local Node/npm, no local `app/frontend/dist`, and no Python dependencies**. Previews
-are per-slug isolated (the app name `gor-pr-<slug>` cannot affect dev/stg/prod) and stateless (only
-a SQL warehouse resource; no Lakebase). You need permission to deploy Databricks Apps, CLI
+are per-slug isolated (the app name `gor-pr-<slug>` cannot affect dev/stg/prod). **Per-PR Lakebase
+history is on by default**: a single dedicated, long-lived Lakebase Autoscaling project
+(`--lakebase-project` / `PREVIEW_LAKEBASE_PROJECT`, default `gor-previews`) is created-or-reused,
+and each preview gets its own cheap copy-on-write **branch** off it (`gor-pr-<slug>`) with its own
+database — so a preview exercises the app's per-user assessment/plan history. Pass `--no-lakebase`
+(or `PREVIEW_LAKEBASE=off`) for a pure-stateless **deploy** (only a SQL warehouse resource; any
+already-attached `lakebase-db` is detached). Lakebase provisioning is best-effort and
+**failure-isolated**: if anything fails (provision, attach, or role) the git deploy still runs and
+the app still reaches RUNNING — just stateless, with no `lakebase-db` left attached. You need
+permission to deploy Databricks Apps (and, for history, to create Lakebase projects/branches), CLI
 authentication, a SQL warehouse you can use in that same workspace, and the branch pushed to the
 repo (Databricks clones it to build). Resolving the branch from `--pr` needs the GitHub CLI (`gh`)
 installed and authenticated; otherwise pass `--branch <git-branch>` (and `--git-url` for a fork):
@@ -261,20 +269,29 @@ characters. The repo URL for `--pr` is the PR's **head repository** (so a PR fro
 from the fork); otherwise it defaults to your `origin` remote. `--git-url` / `--git-provider`
 override. If `gor-pr-<slug>` already exists, the deploy reconciles it: it redeploys the requested
 branch when the repo/provider/warehouse match, and otherwise stops with an actionable message
-(e.g. a legacy bundle-created preview with no Git source — destroy and redeploy). Destroy needs no
-warehouse and prompts for confirmation unless `--yes` (alias `--auto-approve`) is passed (required
-for unattended/agent teardown).
+(e.g. a legacy bundle-created preview with no Git source — destroy and redeploy). Destroy deletes
+the app **and always reaps the per-PR Lakebase branch + its database** (discovered from the app's
+`lakebase-db` resource, else derived from the slug) — but **never the shared project**, which other
+previews branch off. `--no-lakebase` is a **deploy-only** concept: destroy reaps the branch
+regardless, so branches never leak (the sweeper and manual teardown both rely on this). It is
+idempotent (tolerates an already-gone app or branch) and guarded so it can only ever delete a
+`gor-pr-<slug>` branch. Destroy needs no warehouse and prompts for confirmation unless `--yes`
+(alias `--auto-approve`) is passed (required for unattended/agent teardown).
 
 `--profile` overrides `DATABRICKS_PROFILE`; if both are absent, normal CLI default auth applies,
 including `DATABRICKS_HOST` with credentials. No workspace or profile is built in. Optional env:
 `GIT_CREDENTIAL_ID` (a Databricks Git-credential id, if the repo needs auth to clone — a public
-repo usually does not) and `SHARE_GROUP` (the all-users group to grant, default `account users`;
-set empty to skip sharing). The preview uses the **committed** `app.yaml` (so history stays off
-without a `lakebase-db` resource, and `ASSESS_CATALOGS` / `GENIE_SPACE_ID` take their committed
-defaults — commit changes on your branch to customize). Automatic catalog/system grants are skipped
-for previews, so restricted data is reported as unavailable; an admin can apply the app's
-`/api/setup/grants` SQL separately if needed. Always run `destroy` when finished. See
-`bash scripts/preview.sh --help` for inputs.
+repo usually does not); `SHARE_GROUP` (the all-users group to grant, default `account users`; set
+empty to skip sharing); `PREVIEW_LAKEBASE_PROJECT` (dedicated Lakebase project, default
+`gor-previews`); `PREVIEW_LAKEBASE=off` (stateless). The preview uses the **committed** `app.yaml`:
+this script renders nothing into it. History turns on purely from the attached `lakebase-db`
+resource plus the committed `USE_LAKEBASE: auto` + `LAKEBASE_HOST valueFrom: lakebase-db` (the
+running app resolves the endpoint, the underscore Postgres database name, and the user from the
+resource itself); `ASSESS_CATALOGS` / `GENIE_SPACE_ID` take their committed defaults — commit
+changes on your branch to customize. Automatic catalog/system grants are skipped for previews, so
+restricted data is reported as unavailable; an admin can apply the app's `/api/setup/grants` SQL
+separately if needed. Always run `destroy` when finished. See `bash scripts/preview.sh --help` for
+inputs.
 
 ### Run the assessment without the app (Genie Code skill)
 
