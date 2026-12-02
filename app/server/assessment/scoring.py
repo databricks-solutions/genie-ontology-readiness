@@ -29,6 +29,7 @@ from server.impact import OVERALL_FRAMING, gap_impact, pillar_impact
 from server.security import safe_error
 
 logger = logging.getLogger(__name__)
+_GENIE_ENRICH_TIMEOUT_SECONDS = 45
 
 
 def _error_probe(detail: str) -> dict:
@@ -210,10 +211,11 @@ async def run_assessment_stream():
         if key == "genie_agents" and probe.get("available"):
             await q.put({"kind": "partial", "key": key, "probe": probe})
             try:
-                probe = await asyncio.wait_for(enrich_genie_probe(probe), timeout=45)
+                probe = await asyncio.wait_for(enrich_genie_probe(probe), timeout=_GENIE_ENRICH_TIMEOUT_SECONDS)
             except Exception:
-                # Optional REST failures must never replace the audit result.
+                # Deferred drill-down/REST failures must never replace the audit result.
                 probe = {**probe, "metrics": {**probe["metrics"], "enrichment_status": "unavailable"}}
+            probe = {**probe, "source_queries": captured_queries()}
         await q.put({"kind": "done", "key": key, "probe": probe})
 
     tasks = [asyncio.ensure_future(_runner(k)) for k in PROBES]

@@ -1755,6 +1755,30 @@ def _genie_audit_signals(audit: dict) -> list:
     return sig
 
 
+_GENIE_HEARTBEAT_SECONDS = 2.5
+
+
+async def _genie_counts_with_progress() -> dict:
+    """Keep the pre-score progress line moving without changing SQL execution."""
+    if _progress_sink.get() is None:
+        return await _genie_audit_counts()
+    started = time.monotonic()
+
+    async def heartbeat():
+        while True:
+            await asyncio.sleep(_GENIE_HEARTBEAT_SECONDS)
+            elapsed = int(time.monotonic() - started)
+            _emit_progress("genie_agents", 0, 1,
+                           f"Scanning {_GENIE_AUDIT_LOOKBACK_DAYS} days of Genie audit activity… ({elapsed}s)")
+
+    ticker = asyncio.create_task(heartbeat(), name="genie-audit-heartbeat")
+    try:
+        return await _genie_audit_counts()
+    finally:
+        ticker.cancel()
+        await asyncio.gather(ticker, return_exceptions=True)
+
+
 @_with_gap_ids
 async def probe_genie_agents() -> dict:
     """Score STANDALONE Genie Agents from the audit log (system.access.audit / aibiGenie),
@@ -1768,8 +1792,8 @@ async def probe_genie_agents() -> dict:
     best-effort REST read layered on top — neither the type split's dashboard population
     nor the curation counts change the numeric score.
     """
-    _emit_progress("genie_agents", 0, 2, "Querying Genie audit usage…")
-    audit = await _genie_audit_counts()
+    _emit_progress("genie_agents", 0, 1, "Querying Genie audit usage…")
+    audit = await _genie_counts_with_progress()
     total, active = audit.get("total"), audit.get("active_30d")
     if total is None and active is None:
         if audit.get("timed_out"):
@@ -1780,18 +1804,7 @@ async def probe_genie_agents() -> dict:
         return _empty("Genie usage can't be read — the assessing identity needs SELECT on system.access.audit.",
                       reason="insufficient_permission")
     total, active = total or 0, active or 0
-    _emit_progress("genie_agents", 1, 2, "Querying Genie agent activity details…")
-    raw = await _genie_audit_rows()
-    _emit_progress("genie_agents", 2, 2, "Genie audit score ready; advisory details deferred.")
-    drill_cols = [{"key": "agent", "label": "Genie Agent"},
-                  {"key": "space_id", "label": "Space id"},
-                  {"key": "type", "label": "Type"},
-                  {"key": "questions", "label": "Questions 30d"},
-                  {"key": "users", "label": "Users 30d"},
-                  {"key": "active_30d", "label": "Active 30d"}]
-    if is_multi_workspace():
-        drill_cols.insert(3, {"key": "workspace", "label": "Workspace"})
-
+    _emit_progress("genie_agents", 1, 1, "Genie audit score ready; activity details deferred.")
     score = genie_usage_score(total, active, audit.get("distinct_users_30d"),
                               audit.get("questions_30d"), audit.get("recency_days"))
 
@@ -1802,7 +1815,7 @@ async def probe_genie_agents() -> dict:
     elif active == 0:
         _spec_gap(GENIE_SPEC, "no_active_genie_agents", gaps, gap_ids, total=total)
 
-    spaces = []  # REST is deferred until after the streaming audit-score event.
+    spaces = []  # Drill-down SQL and REST are deferred until after the score event.
 
     return {
         "available": True,
@@ -1826,7 +1839,7 @@ async def probe_genie_agents() -> dict:
                     "questions_30d": audit.get("questions_30d"),
                     "dashboard_embedded": audit.get("dashboard_embedded"),
                     "genie_audit": audit, "spaces": spaces, "enrichment_status": "deferred"},
-        "drill_down": _drill("Genie Agents by audit activity", drill_cols, raw),
+        "drill_down": None,
     }
 
 
@@ -1836,7 +1849,26 @@ async def enrich_genie_probe(probe: dict) -> dict:
     Work on copies so previously queued/replayed events remain immutable. The
     streaming runner owns cancellation and bounds this entire optional phase.
     """
-    rows = [dict(r) for r in (probe.get("drill_down") or {}).get("rows", [])]
+    _emit_progress("genie_agents", 0, 1, "Querying deferred Genie agent activity details…")
+    metrics = probe["metrics"]
+    if metrics.get("genie_agents") == 0 and not metrics.get("dashboard_embedded"):
+        rows = []  # No agents of either kind: nothing to enrich, no second scan.
+    else:
+        try:
+            rows = [dict(r) for r in await _genie_audit_rows()]
+        except Exception:
+            # The normal helper already degrades to []; isolate unexpected errors too.
+            rows = []
+
+    drill_cols = [{"key": "agent", "label": "Genie Agent"},
+                  {"key": "space_id", "label": "Space id"},
+                  {"key": "type", "label": "Type"},
+                  {"key": "questions", "label": "Questions 30d"},
+                  {"key": "users", "label": "Users 30d"},
+                  {"key": "active_30d", "label": "Active 30d"}]
+    if is_multi_workspace():
+        drill_cols.insert(3, {"key": "workspace", "label": "Workspace"})
+
     _emit_progress("genie_agents", 0, 1, f"Enriching up to {_MAX_INSPECT} Genie agents…")
     async with _genie_batch():
         unresolved = [r["space_id"] for r in rows if r.get("space_id") and r.get("agent") == r["space_id"]]
@@ -1846,7 +1878,7 @@ async def enrich_genie_probe(probe: dict) -> dict:
                 row["agent"] = names.get(row.get("space_id"), row.get("agent"))
         spaces = await _genie_curation([r for r in rows if r.get("type") == "Standalone"])
     return {**probe, "metrics": {**probe["metrics"], "spaces": spaces, "enrichment_status": "complete"},
-            "drill_down": {**(probe.get("drill_down") or {}), "rows": rows}}
+            "drill_down": _drill("Genie Agents by audit activity", drill_cols, rows) or {"rows": []}}
 
 
 # ---------------------------------------------------------------------------

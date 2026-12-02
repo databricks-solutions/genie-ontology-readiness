@@ -104,6 +104,9 @@ class GenieDrillDownTest(unittest.IsolatedAsyncioTestCase):
         ])
         with patch.object(probes, "_genie_audit_counts", counts), patch.object(probes, "_genie_audit_rows", rows):
             result = await probes.probe_genie_agents()
+            self.assertIsNone(result["drill_down"])
+            rows.assert_not_awaited()
+            result = await probes.enrich_genie_probe(result)
         dd = result["drill_down"]
         self.assertIsNotNone(dd)
         self.assertEqual(dd["rows"][0]["agent"], "space-a")
