@@ -520,10 +520,27 @@ SELECT COUNT(DISTINCT lower(domain)) AS used_domains, COUNT(*) AS assignments FR
 -- stewarded assets
 SELECT COUNT(*) AS stewarded FROM <TABLE_TAGS> WHERE lower(tag_name) IN (<steward_keys>);
 
--- certified assets (distinct fully-qualified tables tagged certified)
-SELECT COUNT(DISTINCT concat_ws('.', catalog_name, schema_name, table_name)) AS certified
-FROM <TABLE_TAGS>
-WHERE lower(tag_name) IN (<cert_keys>) AND lower(tag_value) = 'certified';
+-- certified assets: tables whose NEAREST system.certification_status assignment is
+-- 'certified'. UC inherits a tag set on a catalog or schema down to child tables and
+-- the most specific assignment wins, so resolve table → schema → catalog and test the
+-- value after COALESCE; a table-level 'deprecated' overrides an inherited 'certified'.
+-- Pre-aggregate each source (max(lower(tag_value))) so both cert key forms on one
+-- object can't multiply the join rows. Drop CATALOG_TAGS, then SCHEMA_TAGS, if a
+-- level is unreadable (same fallback ladder as domain_tagged).
+WITH _cert_t AS (SELECT catalog_name, schema_name, table_name, max(lower(tag_value)) AS v
+                 FROM <TABLE_TAGS>   WHERE lower(tag_name) IN (<cert_keys>)
+                 GROUP BY catalog_name, schema_name, table_name),
+     _cert_s AS (SELECT catalog_name, schema_name, max(lower(tag_value)) AS v
+                 FROM <SCHEMA_TAGS>  WHERE lower(tag_name) IN (<cert_keys>)
+                 GROUP BY catalog_name, schema_name),
+     _cert_c AS (SELECT catalog_name, max(lower(tag_value)) AS v
+                 FROM <CATALOG_TAGS> WHERE lower(tag_name) IN (<cert_keys>)
+                 GROUP BY catalog_name)
+SELECT COUNT(*) AS certified FROM <TABLES> t
+LEFT JOIN _cert_t ON _cert_t.catalog_name = t.table_catalog AND _cert_t.schema_name = t.table_schema AND _cert_t.table_name = t.table_name
+LEFT JOIN _cert_s ON _cert_s.catalog_name = t.table_catalog AND _cert_s.schema_name = t.table_schema
+LEFT JOIN _cert_c ON _cert_c.catalog_name = t.table_catalog
+WHERE t.table_schema <> 'information_schema' AND COALESCE(_cert_t.v, _cert_s.v, _cert_c.v) = 'certified';
 
 -- governance coverage over the table footprint
 SELECT COUNT(*) AS total_tables FROM <TABLES> WHERE table_schema <> 'information_schema';
@@ -543,23 +560,36 @@ WHERE table_schema <> 'information_schema' AND (
 `system.access.table_lineage`): of the top-10 most-accessed tables in the last
 90 days, how many are certified?
 
+Certification resolves the same inheritance as the certified-assets count (table →
+schema → catalog, nearest wins), joined on the fully-qualified name (and on
+`catalog.schema` / `catalog` for the inherited levels). Carry `source_table_catalog`
+and `source_table_schema` so the schema- and catalog-level joins can match.
+
 ```sql
 WITH top AS (
-  SELECT source_table_full_name AS name, COUNT(DISTINCT created_by) AS n
+  SELECT source_table_full_name AS name,
+         max(source_table_catalog) AS cat, max(source_table_schema) AS sch,
+         COUNT(DISTINCT created_by) AS n
   FROM system.access.table_lineage
   WHERE source_table_full_name IS NOT NULL
     AND source_table_catalog NOT IN ('system','__databricks_internal','samples')
     AND source_table_schema <> 'information_schema'
     AND event_date >= current_date() - INTERVAL 90 DAYS
   GROUP BY source_table_full_name ORDER BY n DESC LIMIT 10
-), cert AS (
-  SELECT concat_ws('.', catalog_name, schema_name, table_name) AS name
-  FROM system.information_schema.table_tags
-  WHERE lower(tag_name) IN ('system.certification_status','certification_status')
-    AND lower(tag_value) = 'certified'
-)
-SELECT t.name, t.n AS accesses, CASE WHEN c.name IS NOT NULL THEN 1 ELSE 0 END AS certified
-FROM top t LEFT JOIN cert c ON t.name = c.name ORDER BY t.n DESC;
+),
+_cert_t AS (SELECT concat_ws('.', catalog_name, schema_name, table_name) AS k, max(lower(tag_value)) AS v
+            FROM <TABLE_TAGS>   WHERE lower(tag_name) IN ('system.certification_status','certification_status') GROUP BY k),
+_cert_s AS (SELECT concat_ws('.', catalog_name, schema_name) AS k, max(lower(tag_value)) AS v
+            FROM <SCHEMA_TAGS>  WHERE lower(tag_name) IN ('system.certification_status','certification_status') GROUP BY k),
+_cert_c AS (SELECT catalog_name AS k, max(lower(tag_value)) AS v
+            FROM <CATALOG_TAGS> WHERE lower(tag_name) IN ('system.certification_status','certification_status') GROUP BY k)
+SELECT t.name, t.n AS accesses,
+       CASE WHEN COALESCE(_cert_t.v, _cert_s.v, _cert_c.v) = 'certified' THEN 1 ELSE 0 END AS certified
+FROM top t
+LEFT JOIN _cert_t ON _cert_t.k = t.name
+LEFT JOIN _cert_s ON _cert_s.k = concat_ws('.', t.cat, t.sch)
+LEFT JOIN _cert_c ON _cert_c.k = t.cat
+ORDER BY t.n DESC;
 -- top_accessed = row count; top_certified = rows where certified = 1
 ```
 
