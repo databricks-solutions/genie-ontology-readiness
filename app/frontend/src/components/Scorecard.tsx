@@ -64,6 +64,7 @@ import type {
 import { levelStyle, scoreColor } from '../theme/levels';
 import { downloadAllZip } from '../utils/exportAll';
 import { defaultTrendScope, resolveTrendScope, scopeDetail, scopeLabel, scopeOptions, trendRuns } from '../utils/scope';
+import { intersectNames } from '../utils/prefill';
 import PillarDetail from './PillarDetail';
 import { ExcludedPillarsNote, NOT_SCORED_EXPLAINER } from './NotScored';
 import { historyStatus } from '../utils/history';
@@ -203,6 +204,10 @@ export default function Scorecard({
 }) {
   const [phase, setPhase] = useState<'idle' | 'running' | 'done'>(scorecard ? 'done' : 'idle');
   const [progressByKey, setProgressByKey] = useState<Record<string, string>>({});
+  // Intra-pillar progress ({done,total}) per pillar, from `pillar_progress` events.
+  // Used to weight the running progress bar so the long Metadata scan (#175) advances
+  // smoothly instead of looking stuck on one discrete step.
+  const [progressFracByKey, setProgressFracByKey] = useState<Record<string, { done: number; total: number }>>({});
   const [pillarsByKey, setPillarsByKey] = useState<Record<string, PillarScore>>(() =>
     scorecard ? Object.fromEntries(scorecard.pillars.map((p) => [p.key, p])) : {}
   );
@@ -261,8 +266,15 @@ export default function Scorecard({
   const [schemas, setSchemas] = useState<SchemaInfo[]>([]);
   const [schemasAvailable, setSchemasAvailable] = useState(true);
   const [schemasLoading, setSchemasLoading] = useState(false);
-  const [schemaFilter, setSchemaFilter] = useState('');
+  const [schemaFilter, setSchemaFilter] = useState<string[]>([]);
   const singleCatalog = catFilter.length === 1 ? catFilter[0] : null;
+  // New-assessment scope prefill (#175): a run's recorded scope preselects the
+  // pickers. The catalog/schema option effects refetch and RESET their selection,
+  // so a one-shot plan is stashed here and consumed as each list resolves (seed
+  // catalogs after /catalogs answers, schemas after /schemas answers) rather than
+  // set up-front where the refetch-resets would clobber it. `catalogsDone` marks the
+  // catalog half consumed so the schema half waits for the matching /schemas load.
+  const pendingPrefillRef = useRef<{ catalogs: string[]; schemas: string[]; catalogsDone: boolean } | null>(null);
   const [zipBusy, setZipBusy] = useState(false);
   const [pdfBusy, setPdfBusy] = useState(false);
   const [compareOpen, setCompareOpen] = useState(false);
@@ -379,14 +391,32 @@ export default function Scorecard({
     const qs = include
       ? `?workspace_ids=${encodeURIComponent(wsFilter.workspace_ids.join(','))}&mode=include`
       : `?mode=${wsFilter.mode}`;
+    // A prefill is pending: clear the catalog selection first so the derived
+    // `singleCatalog` passes through null, which guarantees the schema effect
+    // re-fires once the prefilled catalog lands (even if it equals the prior one).
+    if (pendingPrefillRef.current && !pendingPrefillRef.current.catalogsDone) setCatFilter([]);
     setCatalogsLoading(true);
     apiGet<CatalogsResponse>(`/catalogs${qs}`)
       .then((r) => {
-        setCatalogs(r.catalogs || []);
+        const list = r.catalogs || [];
+        setCatalogs(list);
         setCatalogsAvailable(r.available);
-        setCatFilter([]); // reset to no filter (empty = assess all) for the new workspace scope
+        const pf = pendingPrefillRef.current;
+        if (pf && !pf.catalogsDone) {
+          // Seed from the recorded scope, dropping catalogs that no longer exist.
+          const picked = intersectNames(pf.catalogs, list.map((c) => c.name));
+          setCatFilter(picked);
+          pf.catalogsDone = true;
+          // Schemas only apply to a single catalog; otherwise the prefill is finished.
+          if (picked.length !== 1) pendingPrefillRef.current = null;
+        } else {
+          setCatFilter([]); // reset to no filter (empty = assess all) for the new workspace scope
+          // A fresh workspace change after the catalog half was already seeded
+          // invalidates a still-pending schema half — drop it so it can't mis-apply.
+          if (pf) pendingPrefillRef.current = null;
+        }
       })
-      .catch(() => { setCatalogs([]); setCatalogsAvailable(false); })
+      .catch(() => { setCatalogs([]); setCatalogsAvailable(false); if (pendingPrefillRef.current) pendingPrefillRef.current = null; })
       .finally(() => setCatalogsLoading(false));
   }, [wsFilter]);
 
@@ -395,19 +425,31 @@ export default function Scorecard({
     if (!singleCatalog) {
       setSchemas([]);
       setSchemasAvailable(true);
-      setSchemaFilter('');
+      setSchemaFilter([]);
+      // Don't drop a pending prefill here: while the catalog half is still resolving
+      // (catalogsDone === false) this null is the transient clear from the catalog
+      // effect. The catalog effect owns clearing the prefill when it isn't a single
+      // catalog; the schema half is consumed below once a single catalog loads.
       return;
     }
     setSchemasLoading(true);
-    setSchemaFilter('');
+    setSchemaFilter([]);
     apiGet<SchemasResponse>(`/schemas?catalog=${encodeURIComponent(singleCatalog)}`)
       .then((r) => {
-        setSchemas(r.schemas || []);
+        const list = r.schemas || [];
+        setSchemas(list);
         setSchemasAvailable(r.available);
+        const pf = pendingPrefillRef.current;
+        if (pf && pf.catalogsDone) {
+          // Seed from the recorded scope, dropping schemas that no longer exist.
+          setSchemaFilter(intersectNames(pf.schemas, list.map((s) => s.name)));
+          pendingPrefillRef.current = null;
+        }
       })
       .catch(() => {
         setSchemas([]);
         setSchemasAvailable(false);
+        if (pendingPrefillRef.current) pendingPrefillRef.current = null;
       })
       .finally(() => setSchemasLoading(false));
   }, [singleCatalog]);
@@ -431,6 +473,19 @@ export default function Scorecard({
 
   const completedCount = Object.keys(pillarsByKey).length;
   const totalPillars = config.pillars.length;
+
+  // Progress-bar fill (#175): count completed pillars, plus the Metadata pillar's
+  // own intra-pillar fraction while it is still scanning (its column-coverage pass
+  // over every catalog is by far the longest step, so without this the bar can sit
+  // on one notch for a long time). Presentational only; never exceeds 100%.
+  const weightedComplete = useMemo(() => {
+    let c = completedCount;
+    if (!pillarsByKey['metadata']) {
+      const f = progressFracByKey['metadata'];
+      if (f && f.total > 0) c += Math.min(1, Math.max(0, f.done / f.total));
+    }
+    return Math.min(c, totalPillars);
+  }, [completedCount, totalPillars, pillarsByKey, progressFracByKey]);
 
   const radarData = useMemo(
     () =>
@@ -472,7 +527,7 @@ export default function Scorecard({
       body: {
         workspace_filter: wsFilter,
         catalogs: catFilter,
-        schemas: schemaFilter ? [schemaFilter] : [],
+        schemas: schemaFilter,
       },
     });
   }
@@ -498,6 +553,7 @@ export default function Scorecard({
       setConflictRunId(null);
       setPillarsByKey({});
       setProgressByKey({});
+      setProgressFracByKey({});
       setOverall(null);
       setTopGaps([]);
       setCurrentId(null);
@@ -532,6 +588,9 @@ export default function Scorecard({
           } else if (ev.type === 'pillar_progress') {
             progress[ev.key] = ev.detail;
             setProgressByKey((prev) => ({ ...prev, [ev.key]: ev.detail }));
+            if (typeof ev.done === 'number' && typeof ev.total === 'number' && ev.total > 0) {
+              setProgressFracByKey((prev) => ({ ...prev, [ev.key]: { done: ev.done, total: ev.total } }));
+            }
           } else if (ev.type === 'complete') {
             completed = true;
             forgetRun();
@@ -625,19 +684,41 @@ export default function Scorecard({
   }
 
   // "New assessment": go back to the intro page so the user can set the scope
-  // (catalogs / schema) before running. It does not start a run by itself.
+  // (catalogs / schemas) before running. It does not start a run by itself.
   // The last completed scorecard stays in the parent, so the Plan tab keeps it.
+  //
+  // Scope prefill (#175): when starting from a completed/viewed run, preselect that
+  // run's recorded scope so the pickers don't show a stale live selection. The
+  // workspace filter is applied here (which drives the catalog refetch); the catalog
+  // and schema selections are stashed and seeded as each list resolves (see the
+  // option effects). Runs saved before scopes were recorded (scope == null) keep the
+  // old behavior — the live selection is left untouched.
   function startNew() {
     if (phase === 'running') return;
+    const scope = currentId != null ? history.find((h) => Number(h.id) === Number(currentId))?.scope : null;
     setError(null);
     setErrorDetails(null);
     setPillarsByKey({});
     setProgressByKey({});
+    setProgressFracByKey({});
     setOverall(null);
     setTopGaps([]);
     setCurrentId(null);
     setExpanded(null);
     setPhase('idle');
+    if (scope) {
+      pendingPrefillRef.current = {
+        catalogs: scope.catalogs || [],
+        schemas: scope.schemas || [],
+        catalogsDone: false,
+      };
+      // New object reference so the catalog-options effect refetches and the prefill
+      // is consumed even when the recorded workspace equals the current selection.
+      setWsFilter({
+        mode: scope.workspace_mode === 'exclude' ? 'exclude' : 'include',
+        workspace_ids: [...scope.workspace_ids],
+      });
+    }
   }
 
   async function loadSnapshot(id: number) {
@@ -857,7 +938,7 @@ export default function Scorecard({
               <div className="mt-2 h-1.5 rounded-full bg-gray-100 overflow-hidden max-w-md">
                 <div
                   className="h-full rounded-full bg-databricks-500 transition-all duration-500"
-                  style={{ width: `${(completedCount / totalPillars) * 100}%` }}
+                  style={{ width: `${(weightedComplete / totalPillars) * 100}%` }}
                 />
               </div>
               {historyState === 'saved' ? (

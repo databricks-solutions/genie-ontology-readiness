@@ -13,6 +13,7 @@
     "node": "^20.19.0 || >=22.12.0"
   },
   "dependencies": {
+    "@tanstack/react-virtual": "^3.13.0",
     "jszip": "^3.10.2",
     "lucide-react": "^1.82.0",
     "react": "^19.3.1",
