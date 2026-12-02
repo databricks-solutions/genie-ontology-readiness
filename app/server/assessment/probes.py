@@ -1877,6 +1877,59 @@ async def _first_scalar(queries: list[str]) -> int:
     return 0
 
 
+def certified_tables_sql(tbl: str, tt: str, cert_keys: str, schema_where: str,
+                         st: str | None = None, ct: str | None = None) -> str:
+    """COUNT tables whose *nearest* ``system.certification_status`` assignment is ``certified`` (#152).
+
+    Unity Catalog inherits a tag set on a catalog or schema down to every object
+    beneath it, and the most specific assignment wins
+    (docs: data-governance/unity-catalog/certify-deprecate-data). So a table is
+    certified when its own ``certification_status`` is ``certified``, or — absent a
+    table-level value — its schema's, or its catalog's. A table-level ``deprecated``
+    overrides a schema- or catalog-level ``certified``.
+
+    Each tag source is pre-aggregated to one row per object
+    (``max(lower(tag_value))``) so a table carrying both key forms
+    (``system.certification_status`` and ``certification_status``) can't multiply
+    the join rows; ``max()`` also resolves a same-object conflict conservatively
+    (``'deprecated' > 'certified'``). The value is tested *after* ``COALESCE`` so an
+    inherited ``certified`` can't mask a nearer ``deprecated``.
+
+    ``st``/``ct`` are optional so callers can degrade down a fallback ladder (drop
+    ``catalog_tags``, then ``schema_tags``, if a level is unreadable), the same way
+    ``domain_tagged`` does. ``tbl`` and every tag source are ``_src(...)`` views
+    aliased ``_t``; ``schema_where`` scopes the table footprint (``_schema_sql``).
+    """
+    ctes = [
+        f"_cert_t AS (SELECT catalog_name, schema_name, table_name, max(lower(tag_value)) AS v "
+        f"FROM {tt} WHERE lower(tag_name) IN ({cert_keys}) GROUP BY catalog_name, schema_name, table_name)"
+    ]
+    joins = [
+        "LEFT JOIN _cert_t ON _cert_t.catalog_name = _t.table_catalog "
+        "AND _cert_t.schema_name = _t.table_schema AND _cert_t.table_name = _t.table_name"
+    ]
+    coalesced = ["_cert_t.v"]
+    if st is not None:
+        ctes.append(
+            f"_cert_s AS (SELECT catalog_name, schema_name, max(lower(tag_value)) AS v "
+            f"FROM {st} WHERE lower(tag_name) IN ({cert_keys}) GROUP BY catalog_name, schema_name)"
+        )
+        joins.append("LEFT JOIN _cert_s ON _cert_s.catalog_name = _t.table_catalog "
+                     "AND _cert_s.schema_name = _t.table_schema")
+        coalesced.append("_cert_s.v")
+    if ct is not None:
+        ctes.append(
+            f"_cert_c AS (SELECT catalog_name, max(lower(tag_value)) AS v "
+            f"FROM {ct} WHERE lower(tag_name) IN ({cert_keys}) GROUP BY catalog_name)"
+        )
+        joins.append("LEFT JOIN _cert_c ON _cert_c.catalog_name = _t.table_catalog")
+        coalesced.append("_cert_c.v")
+    nearest = coalesced[0] if len(coalesced) == 1 else f"COALESCE({', '.join(coalesced)})"
+    return (f"WITH {', '.join(ctes)} "
+            f"SELECT COUNT(*) FROM {tbl} {' '.join(joins)} "
+            f"WHERE {schema_where} AND {nearest} = 'certified'")
+
+
 async def probe_domains() -> dict:
     """Domains & stewardship from Discover domains (Domains API) and governed tags.
 
@@ -1966,20 +2019,22 @@ async def probe_domains() -> dict:
         except Exception:
             stewarded = 0
 
-        # Certified assets: distinct tables whose system.certification_status
-        # governed tag is 'certified' (excludes 'deprecated').
-        certified = 0
-        try:
-            certified = int(await _scalar(
-                f"SELECT COUNT(DISTINCT concat_ws('.', catalog_name, schema_name, table_name)) "
-                f"FROM {tt} WHERE lower(tag_name) IN ({cert_keys}) AND lower(tag_value) = 'certified' {sch}"
-            ) or 0)
-        except Exception:
-            certified = 0
+        tbl = _src("tables", s)
+
+        # Certified assets: tables whose nearest system.certification_status assignment
+        # (the table's own, else its schema's, else its catalog's) is 'certified'. UC
+        # inherits a tag set high (catalog/schema) down to child tables, so counting only
+        # table-level tags undercounts teams that certify at schema or catalog level (#152).
+        # A table-level 'deprecated' overrides an inherited 'certified'. Degrade down the
+        # same ladder as domain_tagged if catalog_tags (then schema_tags) is unreadable.
+        certified = await _first_scalar([
+            certified_tables_sql(tbl, tt, cert_keys, _schema_sql(s), st=st, ct=ct),
+            certified_tables_sql(tbl, tt, cert_keys, _schema_sql(s), st=st),
+            certified_tables_sql(tbl, tt, cert_keys, _schema_sql(s)),
+        ])
 
         # Coverage over eligible assets (tables): how many carry ANY UC governed tag, and how many are
         # in a domain: the table, its schema or its catalog is assigned to a published domain.
-        tbl = _src("tables", s)
         total_tables = governed_tagged = 0
         try:
             total_tables = int(await _scalar(f"SELECT COUNT(*) FROM {tbl} WHERE {_schema_sql(s)}") or 0)
@@ -2019,9 +2074,14 @@ async def probe_domains() -> dict:
                     f"AND source_table_catalog = {quote_literal(s['catalogs'][0])} "
                     f"AND {schema_predicate(s['schemas'], 'source_table_schema')} "
                 )
-            rows = await execute_sql(
+            # The top-N tables by distinct users. Carry catalog/schema so the cert
+            # resolution can match schema- and catalog-level inheritance, not just the
+            # table FQN.
+            top_cte = (
                 "WITH top AS ("
-                "  SELECT source_table_full_name AS name, COUNT(DISTINCT created_by) AS n "
+                "  SELECT source_table_full_name AS name, "
+                "         max(source_table_catalog) AS cat, max(source_table_schema) AS sch, "
+                "         COUNT(DISTINCT created_by) AS n "
                 "  FROM system.access.table_lineage "
                 "  WHERE source_table_full_name IS NOT NULL "
                 "    AND source_table_catalog NOT IN ('system','__databricks_internal','samples') "
@@ -2029,16 +2089,55 @@ async def probe_domains() -> dict:
                 "    AND event_date >= current_date() - INTERVAL 90 DAYS "
                 f"    {lineage_scope}{lineage_wsf}"
                 "  GROUP BY source_table_full_name ORDER BY n DESC LIMIT 10 "
-                "), cert AS ("
-                "  SELECT concat_ws('.', catalog_name, schema_name, table_name) AS name "
-                "  FROM system.information_schema.table_tags "
-                "  WHERE lower(tag_name) IN ('system.certification_status','certification_status') "
-                "        AND lower(tag_value) = 'certified' "
-                ") SELECT t.name AS name, t.n AS accesses, "
-                "         CASE WHEN c.name IS NOT NULL THEN 1 ELSE 0 END AS certified "
-                "FROM top t LEFT JOIN cert c ON t.name = c.name ORDER BY t.n DESC",
-                parameters=lineage_params or None,
+                ")"
             )
+
+            def _top_cert_sql(use_schema: bool, use_catalog: bool) -> str:
+                # Resolve each top table's nearest certification (table → schema → catalog),
+                # joined on fully-qualified name as the previous query was. Pre-aggregate each
+                # source so a table with both cert key forms can't multiply the join rows; test
+                # after COALESCE so an inherited 'certified' can't mask a table-level 'deprecated'.
+                ctes = [
+                    f", _cert_t AS (SELECT concat_ws('.', catalog_name, schema_name, table_name) AS k, "
+                    f"max(lower(tag_value)) AS v FROM {tt} WHERE lower(tag_name) IN ({cert_keys}) "
+                    f"GROUP BY concat_ws('.', catalog_name, schema_name, table_name))"
+                ]
+                joins = ["LEFT JOIN _cert_t ON _cert_t.k = t.name"]
+                coalesced = ["_cert_t.v"]
+                if use_schema:
+                    ctes.append(
+                        f", _cert_s AS (SELECT concat_ws('.', catalog_name, schema_name) AS k, "
+                        f"max(lower(tag_value)) AS v FROM {st} WHERE lower(tag_name) IN ({cert_keys}) "
+                        f"GROUP BY concat_ws('.', catalog_name, schema_name))"
+                    )
+                    joins.append("LEFT JOIN _cert_s ON _cert_s.k = concat_ws('.', t.cat, t.sch)")
+                    coalesced.append("_cert_s.v")
+                if use_catalog:
+                    ctes.append(
+                        f", _cert_c AS (SELECT catalog_name AS k, max(lower(tag_value)) AS v "
+                        f"FROM {ct} WHERE lower(tag_name) IN ({cert_keys}) GROUP BY catalog_name)"
+                    )
+                    joins.append("LEFT JOIN _cert_c ON _cert_c.k = t.cat")
+                    coalesced.append("_cert_c.v")
+                nearest = coalesced[0] if len(coalesced) == 1 else f"COALESCE({', '.join(coalesced)})"
+                return (top_cte + "".join(ctes)
+                        + " SELECT t.name AS name, t.n AS accesses, "
+                        + f"CASE WHEN {nearest} = 'certified' THEN 1 ELSE 0 END AS certified "
+                        + "FROM top t " + " ".join(joins) + " ORDER BY t.n DESC")
+
+            # Degrade down the same ladder as the certified count: drop catalog_tags,
+            # then schema_tags, if a level is unreadable, ending at the table-only form.
+            rows = None
+            for use_schema, use_catalog in ((True, True), (True, False), (False, False)):
+                try:
+                    rows = await execute_sql(_top_cert_sql(use_schema, use_catalog),
+                                             parameters=lineage_params or None)
+                    break
+                except Exception as e:
+                    logger.info(f"top-accessed cert resolution (schema={use_schema}, "
+                                f"catalog={use_catalog}) failed: {str(e)[:80]}")
+            if rows is None:
+                raise RuntimeError("top-accessed certification query failed at every fallback level")
             top_accessed_list = [
                 {"name": r.get("name"), "accesses": int(r.get("accesses") or 0),
                  "certified": bool(int(r.get("certified") or 0))}

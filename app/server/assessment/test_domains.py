@@ -1,5 +1,6 @@
 """Domains & stewardship probe: Discover domains (Domains API + `Domain/Subdomain` governed tags)."""
 import asyncio
+import sqlite3
 import unittest
 from unittest.mock import AsyncMock, patch
 
@@ -236,6 +237,112 @@ class ProbeDomainsTest(unittest.TestCase):
             self.assertTrue(res["available"])
             self.assertEqual(res["score"], 40 + 40 * 2 / 5)
             self.assertEqual(res["metrics"]["distinct_domains"], 2)
+
+    def test_certified_resolves_inherited_tags(self):
+        """The certified count now resolves table→schema→catalog inheritance (#152):
+        it counts tables, LEFT JOINs the pre-aggregated tag sources, and tests the
+        nearest value after COALESCE, degrading down a 3-step ladder."""
+        calls = []
+        with patch.object(probes, "_native_domains", AsyncMock(return_value=API)), \
+             patch.object(probes, "_resolve_sources", AsyncMock(return_value=SOURCES)), \
+             patch.object(probes, "execute_sql", side_effect=_fake_sql([USED])[0]), \
+             patch.object(probes, "_scalar", AsyncMock(side_effect=lambda q, **k: calls.append(q) or 7)):
+            res = asyncio.run(probes.probe_domains())
+        cert_q = next(c for c in calls if "_cert_t" in c and "COUNT(*)" in c)
+        self.assertIn("LEFT JOIN _cert_s", cert_q)   # schema-level inheritance
+        self.assertIn("LEFT JOIN _cert_c", cert_q)   # catalog-level inheritance
+        self.assertIn("COALESCE(_cert_t.v, _cert_s.v, _cert_c.v) = 'certified'", cert_q)
+        self.assertEqual(res["metrics"]["certified_assets"], 7)  # first ladder rung wins
+
+    def test_certified_degrades_to_zero_when_tag_reads_fail(self):
+        """When every certification read raises, the count degrades to 0 without
+        crashing the pillar (graceful degradation, like the rest of the probe)."""
+        async def scalar(q, **k):
+            if "_cert_t" in q:
+                raise RuntimeError("tags not readable")
+            return 0
+        with patch.object(probes, "_native_domains", AsyncMock(return_value=API)), \
+             patch.object(probes, "_resolve_sources", AsyncMock(return_value=SOURCES)), \
+             patch.object(probes, "execute_sql", side_effect=_fake_sql([USED])[0]), \
+             patch.object(probes, "_scalar", AsyncMock(side_effect=scalar)):
+            res = asyncio.run(probes.probe_domains())
+        self.assertTrue(res["available"])
+        self.assertEqual(res["metrics"]["certified_assets"], 0)
+        self.assertTrue(any("No certified assets found" in g for g in res["gaps"]))
+
+
+class CertifiedInheritanceSqlTest(unittest.TestCase):
+    """Runs the App's actual certified-count SQL against in-memory SQLite so the test
+    checks inheritance/override *semantics*, not just query shape (#152).
+
+    UC applies a tag set on a catalog or schema to every object beneath it, and the
+    most specific assignment wins. A table is certified when its nearest
+    system.certification_status (table, else schema, else catalog) is 'certified';
+    a table-level 'deprecated' overrides an inherited 'certified'.
+    """
+
+    # (catalog, schema, table) — the assessed table footprint.
+    _TABLES = [
+        ("cat1", "sch_a", "t_direct_cert"),       # table-level certified
+        ("cat1", "sch_a", "t_direct_dep"),        # table-level deprecated
+        ("cat1", "sch_a", "t_inherit"),           # untagged; schema sch_a is certified
+        ("cat1", "sch_a", "t_override_dep"),      # table 'deprecated' overrides schema 'certified'
+        ("cat1", "sch_a", "t_two_keys"),          # carries BOTH cert key forms, certified
+        ("cat1", "sch_b", "t_plain"),             # no certification anywhere
+        ("cat2", "sch_d", "t_cat_inherit"),       # untagged; catalog cat2 is certified
+        ("cat2", "sch_c", "t_schema_dep"),        # schema 'deprecated' overrides catalog 'certified'
+        ("cat1", "information_schema", "tables"),  # excluded by the schema predicate
+    ]
+    _TABLE_TAGS = [
+        ("cat1", "sch_a", "t_direct_cert", "system.certification_status", "certified"),
+        ("cat1", "sch_a", "t_direct_dep", "system.certification_status", "deprecated"),
+        ("cat1", "sch_a", "t_override_dep", "certification_status", "deprecated"),
+        ("cat1", "sch_a", "t_two_keys", "system.certification_status", "certified"),
+        ("cat1", "sch_a", "t_two_keys", "certification_status", "certified"),
+        ("cat1", "sch_a", "t_direct_cert", "pii", "true"),  # unrelated tag is ignored
+    ]
+    _SCHEMA_TAGS = [
+        ("cat1", "sch_a", "system.certification_status", "certified"),
+        ("cat2", "sch_c", "system.certification_status", "deprecated"),
+    ]
+    _CATALOG_TAGS = [
+        ("cat2", "system.certification_status", "certified"),
+    ]
+
+    def _run(self, *, st, ct):
+        con = sqlite3.connect(":memory:")
+        con.execute("CREATE TABLE tables (table_catalog, table_schema, table_name)")
+        con.executemany("INSERT INTO tables VALUES (?, ?, ?)", self._TABLES)
+        con.execute("CREATE TABLE table_tags (catalog_name, schema_name, table_name, tag_name, tag_value)")
+        con.executemany("INSERT INTO table_tags VALUES (?, ?, ?, ?, ?)", self._TABLE_TAGS)
+        con.execute("CREATE TABLE schema_tags (catalog_name, schema_name, tag_name, tag_value)")
+        con.executemany("INSERT INTO schema_tags VALUES (?, ?, ?, ?)", self._SCHEMA_TAGS)
+        con.execute("CREATE TABLE catalog_tags (catalog_name, tag_name, tag_value)")
+        con.executemany("INSERT INTO catalog_tags VALUES (?, ?, ?)", self._CATALOG_TAGS)
+        cert_keys = ", ".join(probes.quote_literal(k) for k in probes._CERT_TAG_KEYS)
+        sql = probes.certified_tables_sql(
+            "tables AS _t", "table_tags", cert_keys,
+            probes.schema_predicate(None, "table_schema"), st=st, ct=ct)
+        return con.execute(sql).fetchone()[0]
+
+    def test_full_inheritance_counts_table_schema_and_catalog(self):
+        # direct_cert, two_keys (table), inherit (schema), cat_inherit (catalog) = 4.
+        # Overrides excluded: direct_dep, override_dep (table dep > schema cert),
+        # schema_dep (schema dep > catalog cert). t_plain and information_schema excluded.
+        self.assertEqual(self._run(st="schema_tags", ct="catalog_tags"), 4)
+
+    def test_without_catalog_tags_drops_only_catalog_inheritance(self):
+        # Same as full, minus the catalog-inherited t_cat_inherit = 3.
+        self.assertEqual(self._run(st="schema_tags", ct=None), 3)
+
+    def test_table_only_matches_the_legacy_behaviour(self):
+        # Only directly-tagged certified tables: t_direct_cert, t_two_keys = 2.
+        self.assertEqual(self._run(st=None, ct=None), 2)
+
+    def test_both_key_forms_on_one_table_are_not_double_counted(self):
+        # t_two_keys carries both cert key forms; pre-aggregation keeps it one table.
+        # If it were double-counted the table-only count would be 3, not 2.
+        self.assertEqual(self._run(st=None, ct=None), 2)
 
 
 class NotScoredOutputsTest(unittest.TestCase):
