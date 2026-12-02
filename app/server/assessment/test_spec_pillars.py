@@ -951,11 +951,14 @@ class GenieCurationTest(unittest.IsolatedAsyncioTestCase):
              patch.object(probes, "_inspect_space",
                           AsyncMock(return_value=("ok", {"title": "Sales", "instructions": 3,
                                                          "sample_questions": 4, "example_sqls": 2,
-                                                         "functions": 0, "benchmarks": 1, "tables": 5}))):
+                                                         "functions": 0, "benchmarks": 1, "tables": 5,
+                                                         "filters_snippets": 0, "expressions_snippets": 0,
+                                                         "measures_snippets": 0}))):
             spaces = await probes._genie_curation([{"space_id": "s1", "agent": "Sales"}])
         self.assertEqual(spaces, [{"title": "Sales", "readable": True, "type": "standalone",
                                    "instructions": 3, "sample_questions": 4, "example_sqls": 2,
-                                   "functions": 0, "benchmarks": 1, "tables": 5}])
+                                   "functions": 0, "benchmarks": 1, "tables": 5,
+                                   "filters_snippets": 0, "expressions_snippets": 0, "measures_snippets": 0}])
 
     async def test_unreadable_agent_degrades_to_not_assessed_not_zero(self):
         with patch.object(probes, "get_workspace_host", lambda: "https://ws"), \

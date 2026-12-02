@@ -401,6 +401,9 @@ export interface GenieSpaceCuration {
   instructions: number | null;
   sample_questions: number | null;
   example_sqls: number | null;
+  filters_snippets: number | null;
+  expressions_snippets: number | null;
+  measures_snippets: number | null;
   functions: number | null;
   benchmarks: number | null;
   tables: number | null;
