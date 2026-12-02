@@ -116,10 +116,10 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-const catalogTrigger = () => screen.getByRole('button', { name: /catalogs:/i });
-const schemaTrigger = () => screen.getByRole('button', { name: /schema:/i });
+const catalogTrigger = () => screen.getByRole('button', { name: /catalogs:/i }) as HTMLButtonElement;
+const schemaTrigger = () => screen.getByRole('button', { name: /schema:/i }) as HTMLButtonElement;
 const runButton = () => screen.getByRole('button', { name: /run assessment/i }) as HTMLButtonElement;
-const newButtons = () => screen.getAllByRole('button', { name: /new assessment/i });
+const newButtons = () => screen.getAllByRole('button', { name: /new assessment/i }) as HTMLButtonElement[];
 
 function mount(snapshots: Record<string, unknown>[], bodies: Record<string, unknown> = {}) {
   snaps = snapshots;
@@ -257,33 +257,97 @@ describe('New-assessment scope prefill (stale / out-of-order responses)', () => 
     expect(screen.queryByTestId('prefill-restoring')).toBeNull();
   });
 
-  it('a superseding New (scope change mid-prefill) wins over the earlier stale restore', async () => {
+});
+
+describe('New-assessment scope prefill (freeze scope editing during restore)', () => {
+  it('disables the catalog picker, New, and Run through both restore phases, then re-enables them', async () => {
     manual = true;
-    mount([
-      snapshot(10, { catalogs: [], schemas: [], workspace_mode: 'include', workspace_ids: ['1'] }),
-      snapshot(9, { catalogs: ['sales'], schemas: ['orders'], workspace_mode: 'include', workspace_ids: ['1'] }),
-    ]);
+    mount([snapshot(9, { catalogs: ['sales'], schemas: ['orders'], workspace_mode: 'include', workspace_ids: ['1'] })]);
     await waitFor(() => expect(catalogCalls.length).toBe(1));
-    catalogCalls[0].resolve(catalogData); // mount load
-    await waitFor(() => expect(screen.getAllByTestId('history-scope').length).toBe(2));
-    // Load run 9 (sales/orders) and start a New restore — but don't resolve it yet.
-    fireEvent.click(screen.getAllByTestId('history-scope')[1].closest('button')!);
-    await waitFor(() => expect(screen.getByRole('button', { name: /export pdf/i })).toBeTruthy());
+    catalogCalls[0].resolve(catalogData);
+    await waitFor(() => expect(screen.getByTestId('history-scope')).toBeTruthy());
+    await loadSnapshotRow(9);
     fireEvent.click(newButtons()[0]);
-    await waitFor(() => expect(catalogCalls.length).toBe(2)); // restore #1 (sales) pending
 
-    // Load run 10 (all catalogs) and start a second New — this supersedes restore #1.
-    fireEvent.click(screen.getAllByTestId('history-scope')[0].closest('button')!);
-    await waitFor(() => expect(screen.getByRole('button', { name: /export pdf/i })).toBeTruthy());
-    fireEvent.click(newButtons()[0]);
-    await waitFor(() => expect(catalogCalls.length).toBe(3)); // restore #2 (all) pending
+    // Catalog-restore phase: scope editing + New + Run are all frozen.
+    await waitFor(() => expect(screen.getByTestId('prefill-restoring')).toBeTruthy());
+    expect(catalogTrigger().disabled).toBe(true);
+    expect(newButtons().every((b) => b.disabled)).toBe(true);
+    expect(runButton().disabled).toBe(true);
 
-    // The stale restore #1 resolves first — it must NOT win.
+    // Resolve catalogs → enter the schema-restore phase: still frozen.
+    await waitFor(() => expect(catalogCalls.length).toBe(2));
     catalogCalls[1].resolve(catalogData);
-    // The current restore #2 resolves → "all catalogs".
-    catalogCalls[2].resolve(catalogData);
-    await waitFor(() => expect(catalogTrigger().textContent).toMatch(/All 2 catalogs/));
-    expect(catalogTrigger().textContent).not.toMatch(/1 of 2 catalogs/);
+    await waitFor(() => expect(schemaCalls.length).toBe(1));
+    expect(catalogTrigger().disabled).toBe(true);
+    expect(newButtons().every((b) => b.disabled)).toBe(true);
+    expect(runButton().disabled).toBe(true);
+
+    // Resolve schemas → restore done: everything re-enabled, nothing stuck.
+    schemaCalls[0].resolve(schemaData.sales);
     await waitFor(() => expect(runButton().disabled).toBe(false));
+    expect(catalogTrigger().disabled).toBe(false);
+    expect(newButtons().some((b) => !b.disabled)).toBe(true);
+    expect(screen.queryByTestId('prefill-restoring')).toBeNull();
+    expect(schemaTrigger().textContent).toMatch(/orders/);
+  });
+
+  it('prevents a second New while a restore is pending (New disabled), and never gets stuck', async () => {
+    manual = true;
+    mount([snapshot(9, { catalogs: ['sales'], schemas: ['orders'], workspace_mode: 'include', workspace_ids: ['1'] })]);
+    await waitFor(() => expect(catalogCalls.length).toBe(1));
+    catalogCalls[0].resolve(catalogData);
+    await waitFor(() => expect(screen.getByTestId('history-scope')).toBeTruthy());
+    await loadSnapshotRow(9);
+    fireEvent.click(newButtons()[0]);
+    await waitFor(() => expect(screen.getByTestId('prefill-restoring')).toBeTruthy());
+
+    // A second New is disabled; a click is a no-op, so no second restore starts.
+    expect(newButtons().every((b) => b.disabled)).toBe(true);
+    fireEvent.click(newButtons()[0]);
+    expect(catalogCalls.length).toBe(2); // only mount + restore #1; no third request
+
+    // The in-flight restore completes normally and ungates Run.
+    catalogCalls[1].resolve(catalogData);
+    await waitFor(() => expect(schemaCalls.length).toBe(1));
+    schemaCalls[0].resolve(schemaData.sales);
+    await waitFor(() => expect(runButton().disabled).toBe(false));
+    expect(screen.queryByTestId('prefill-restoring')).toBeNull();
+  });
+
+  it('settles with no stuck prefill when the recorded scope has multiple catalogs', async () => {
+    mount([snapshot(9, { catalogs: ['sales', 'main'], schemas: [], workspace_mode: 'include', workspace_ids: ['1'] })]);
+    await waitFor(() => expect(screen.getByTestId('history-scope')).toBeTruthy());
+    await loadSnapshotRow(9);
+    fireEvent.click(newButtons()[0]);
+    await waitFor(() => expect(catalogTrigger().textContent).toMatch(/2 of 2 catalogs/));
+    await waitFor(() => expect(runButton().disabled).toBe(false));
+    expect(screen.queryByTestId('prefill-restoring')).toBeNull();
+  });
+});
+
+describe('Schema request supersede (non-prefill catalog switching)', () => {
+  it('ignores a stale /schemas response for a catalog the user has left', async () => {
+    manual = true;
+    mount([]); // no history needed; exercise plain catalog switching
+    await waitFor(() => expect(catalogCalls.length).toBe(1));
+    catalogCalls[0].resolve(catalogData); // [sales, main]
+    await waitFor(() => expect(catalogTrigger().textContent).toMatch(/All 2 catalogs/));
+
+    // Open the catalog dropdown and pick only 'sales' → a /schemas request for sales.
+    fireEvent.click(catalogTrigger());
+    fireEvent.click(screen.getByRole('button', { name: /^sales$/i }));
+    await waitFor(() => expect(schemaCalls.length).toBe(1));
+
+    // Switch to only 'main' (clear sales, then select main) → a /schemas for main.
+    fireEvent.click(screen.getByRole('button', { name: /^sales$/i })); // → []
+    fireEvent.click(screen.getByRole('button', { name: /^main$/i })); // → [main]
+    await waitFor(() => expect(schemaCalls.length).toBe(2));
+
+    // The stale 'sales' response resolves first; it must NOT overwrite 'main'.
+    schemaCalls[0].resolve(schemaData.sales); // sales: 2 schemas
+    schemaCalls[1].resolve({ schemas: [{ name: 'events' }], available: true }); // main: 1 schema
+    await waitFor(() => expect(schemaTrigger().textContent).toMatch(/All 1 schemas/));
+    expect(schemaTrigger().textContent).not.toMatch(/All 2 schemas/);
   });
 });

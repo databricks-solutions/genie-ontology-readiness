@@ -273,8 +273,11 @@ export default function Scorecard({
   // so a one-shot plan is stashed here and consumed as each list resolves (seed
   // catalogs after /catalogs answers, schemas after /schemas answers) rather than
   // set up-front where the refetch-resets would clobber it. `catalogsDone` marks the
-  // catalog half consumed so the schema half waits for the matching /schemas load.
-  const pendingPrefillRef = useRef<{ catalogs: string[]; schemas: string[]; catalogsDone: boolean } | null>(null);
+  // catalog half consumed; `targetCatalog` records which single catalog the schema
+  // half must match, so a /schemas response for a different catalog can never seed it.
+  const pendingPrefillRef = useRef<
+    { catalogs: string[]; schemas: string[]; catalogsDone: boolean; targetCatalog: string | null } | null
+  >(null);
   // Request-generation guards: bumped at the start of each catalog/schema fetch so a
   // slow/out-of-order response from a superseded request can neither seed nor clear a
   // newer prefill (the stale-response race). Each `.then`/`.catch` captures its gen and
@@ -282,9 +285,18 @@ export default function Scorecard({
   const catGenRef = useRef(0);
   const schemaGenRef = useRef(0);
   // While a run's scope is being restored into the pickers, the catalog filter is
-  // transiently empty (= "all"); block Run until the restore finishes or fails so a
-  // run can't go out broader than the recorded scope (#175).
+  // transiently empty (= "all"); block Run (and freeze scope editing) until the restore
+  // finishes or fails so a run can't go out broader than the recorded scope (#175).
   const [prefilling, setPrefilling] = useState(false);
+  // Cancel any in-flight restore: forget the plan, invalidate pending catalog/schema
+  // responses (bump both generations), and ungate Run. Idempotent — safe to call on
+  // every New-assessment and whenever a restore must be abandoned.
+  function cancelPrefill() {
+    pendingPrefillRef.current = null;
+    catGenRef.current++;
+    schemaGenRef.current++;
+    setPrefilling(false);
+  }
   const [zipBusy, setZipBusy] = useState(false);
   const [pdfBusy, setPdfBusy] = useState(false);
   const [compareOpen, setCompareOpen] = useState(false);
@@ -421,7 +433,10 @@ export default function Scorecard({
           const picked = intersectNames(pf.catalogs, list.map((c) => c.name));
           setCatFilter(picked);
           pf.catalogsDone = true;
-          // Schemas only apply to a single catalog; otherwise the prefill is finished.
+          // Schemas only apply to a single catalog; record it as the schema half's
+          // target so a later /schemas response for a different catalog can't seed it.
+          pf.targetCatalog = picked.length === 1 ? picked[0] : null;
+          // Not a single catalog → there is no schema half; the restore is finished.
           if (picked.length !== 1) { pendingPrefillRef.current = null; setPrefilling(false); }
         } else {
           setCatFilter([]); // reset to no filter (empty = assess all) for the new workspace scope
@@ -448,10 +463,12 @@ export default function Scorecard({
       setSchemas([]);
       setSchemasAvailable(true);
       setSchemaFilter([]);
-      // Don't drop a pending prefill here: while the catalog half is still resolving
-      // (catalogsDone === false) this null is the transient clear from the catalog
-      // effect. The catalog effect owns clearing the prefill when it isn't a single
-      // catalog; the schema half is consumed below once a single catalog loads.
+      // While the catalog half is still resolving (catalogsDone === false) this null is
+      // the transient clear from the catalog effect — leave the prefill alone. But once
+      // the catalog half IS done, going to zero/multiple catalogs means the schema half
+      // can never land: end the restore here so `prefilling` can't get stuck true.
+      const pf = pendingPrefillRef.current;
+      if (pf && pf.catalogsDone) { pendingPrefillRef.current = null; setPrefilling(false); }
       return;
     }
     setSchemasLoading(true);
@@ -465,8 +482,12 @@ export default function Scorecard({
         setSchemasAvailable(r.available);
         const pf = pendingPrefillRef.current;
         if (pf && pf.catalogsDone) {
-          // Seed from the recorded scope, dropping schemas that no longer exist.
-          setSchemaFilter(intersectNames(pf.schemas, list.map((s) => s.name)));
+          // Only seed when this response is for the prefill's TARGET catalog; a scope
+          // change to another catalog must not consume the pending schema prefill.
+          // Either way the restore resolves here, so `prefilling` is always cleared.
+          if (pf.targetCatalog === singleCatalog) {
+            setSchemaFilter(intersectNames(pf.schemas, list.map((s) => s.name)));
+          }
           pendingPrefillRef.current = null;
           setPrefilling(false);
         }
@@ -730,6 +751,10 @@ export default function Scorecard({
   function startNew() {
     if (phase === 'running') return;
     const scope = currentId != null ? history.find((h) => Number(h.id) === Number(currentId))?.scope : null;
+    // Fully cancel any restore already in flight before starting this one, so a
+    // second New can't leave a stale prefill behind or ungate Run against the
+    // transiently-empty scope (bumps generations → old responses are ignored).
+    cancelPrefill();
     setError(null);
     setErrorDetails(null);
     setPillarsByKey({});
@@ -745,9 +770,11 @@ export default function Scorecard({
         catalogs: scope.catalogs || [],
         schemas: scope.schemas || [],
         catalogsDone: false,
+        targetCatalog: null,
       };
-      // Gate Run until the scope is restored (or the restore fails), so a run can't be
-      // submitted against the transiently-empty (= "all") catalog filter.
+      // Gate Run (and freeze scope editing) until the scope is restored or the restore
+      // fails, so a run can't be submitted against the transiently-empty (= "all")
+      // catalog filter and the user can't change scope mid-restore.
       setPrefilling(true);
       // New object reference so the catalog-options effect refetches and the prefill
       // is consumed even when the recorded workspace equals the current selection.
@@ -755,10 +782,8 @@ export default function Scorecard({
         mode: scope.workspace_mode === 'exclude' ? 'exclude' : 'include',
         workspace_ids: [...scope.workspace_ids],
       });
-    } else {
-      // No recorded scope → no restore in flight; make sure Run isn't left gated.
-      setPrefilling(false);
     }
+    // No recorded scope → cancelPrefill already ungated Run; nothing more to do.
   }
 
   async function loadSnapshot(id: number) {
@@ -789,7 +814,7 @@ export default function Scorecard({
     <aside className="lg:sticky lg:top-6 self-start space-y-3">
       <button
         onClick={startNew}
-        disabled={running || busy}
+        disabled={running || busy || prefilling}
         className="btn-primary w-full flex items-center justify-center gap-1.5 text-sm"
       >
         <Plus size={15} /> New assessment
@@ -924,6 +949,7 @@ export default function Scorecard({
             loading={catalogsLoading}
             value={catFilter}
             onChange={setCatFilter}
+            disabled={prefilling}
           />
           <SchemaFilter
             schemas={schemas}
@@ -931,6 +957,7 @@ export default function Scorecard({
             loading={schemasLoading}
             value={schemaFilter}
             onChange={setSchemaFilter}
+            disabled={prefilling}
             locked={!singleCatalog}
           />
         </div>
@@ -1041,7 +1068,7 @@ export default function Scorecard({
                       </button>
                       <button
                         onClick={startNew}
-                        disabled={running || busy}
+                        disabled={running || busy || prefilling}
                         className="btn-primary py-1 px-3 flex items-center gap-1.5 text-xs"
                       >
                         <RefreshCw size={13} /> New assessment
@@ -1072,7 +1099,7 @@ export default function Scorecard({
                   loading={catalogsLoading}
                   value={catFilter}
                   onChange={setCatFilter}
-                  disabled={running}
+                  disabled={running || prefilling}
                 />
                 <SchemaFilter
                   schemas={schemas}
@@ -1080,7 +1107,7 @@ export default function Scorecard({
                   loading={schemasLoading}
                   value={schemaFilter}
                   onChange={setSchemaFilter}
-                  disabled={running}
+                  disabled={running || prefilling}
                   locked={!singleCatalog}
                 />
               </div>
