@@ -5,19 +5,11 @@ import { createElement } from 'react';
 import SchemaFilter from '../src/components/SchemaFilter';
 
 // The schema picker (#175) is multi-select — a run can scope to several schemas
-// inside one catalog — and opens a dedicated virtualized overlay so thousands of
-// schemas render smoothly. `@tanstack/react-virtual` measures DOM sizes that jsdom
-// can't provide, so we stub it to render every row; the behavior under test (toggle,
-// select-all/clear, search, locked state, Esc) is independent of virtualization.
-vi.mock('@tanstack/react-virtual', () => ({
-  useVirtualizer: ({ count }: { count: number }) => ({
-    getTotalSize: () => count * 34,
-    getVirtualItems: () =>
-      Array.from({ length: count }, (_, index) => ({ index, start: index * 34, size: 34, key: index })),
-    scrollToIndex: () => {},
-    measureElement: () => {},
-  }),
-}));
+// inside one catalog — and opens a dedicated overlay whose large list is windowed
+// with a dependency-free, hand-rolled virtualization. In jsdom the scroll
+// viewport measures 0, so the overlay falls back to rendering every row, which lets
+// these behavior tests (toggle, select-all/clear, search, locked, Esc) run without
+// any virtualization library or mock.
 
 const SCHEMAS = [{ name: 'orders' }, { name: 'customers' }, { name: 'inventory' }];
 
@@ -83,11 +75,19 @@ describe('SchemaFilter overlay multi-select', () => {
     expect(onChange).toHaveBeenCalledWith(['customers']);
   });
 
-  it('Select all adds every shown schema; Clear removes them', () => {
+  it('Select all adds every shown schema', () => {
     const { onChange } = renderFilter({ value: [] });
     const dialog = openModal();
     fireEvent.click(within(dialog).getByRole('button', { name: /select all 3/i }));
     expect(onChange).toHaveBeenCalledWith(expect.arrayContaining(['orders', 'customers', 'inventory']));
+    expect(onChange.mock.calls[0][0]).toHaveLength(3);
+  });
+
+  it('Clear removes every shown schema when all are selected', () => {
+    const { onChange } = renderFilter({ value: ['orders', 'customers', 'inventory'] });
+    const dialog = openModal();
+    fireEvent.click(within(dialog).getByRole('button', { name: /^clear$/i }));
+    expect(onChange).toHaveBeenCalledWith([]);
   });
 
   it('filters the list by the search box', () => {
@@ -96,6 +96,14 @@ describe('SchemaFilter overlay multi-select', () => {
     fireEvent.change(within(dialog).getByPlaceholderText(/search schemas/i), { target: { value: 'cust' } });
     expect(within(dialog).queryByRole('option', { name: /customers/i })).toBeTruthy();
     expect(within(dialog).queryByRole('option', { name: /orders/i })).toBeNull();
+  });
+
+  it('does not toggle when a space is typed into the search box', () => {
+    const { onChange } = renderFilter({ value: [] });
+    const dialog = openModal();
+    const search = within(dialog).getByPlaceholderText(/search schemas/i);
+    fireEvent.keyDown(search, { key: ' ', code: 'Space' });
+    expect(onChange).not.toHaveBeenCalled();
   });
 
   it('closes on Escape', () => {

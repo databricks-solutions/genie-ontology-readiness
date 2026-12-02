@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 import { Layers, ChevronDown, Loader2, Info } from 'lucide-react';
 import VirtualMultiSelectModal from './VirtualMultiSelectModal';
 
@@ -35,6 +35,7 @@ export default function SchemaFilter({
   const [infoOpen, setInfoOpen] = useState(false);
   const pickerDisabled = Boolean(disabled || locked);
   const names = useMemo(() => schemas.map((s) => s.name), [schemas]);
+  const closeModal = useCallback(() => setOpen(false), []);
 
   const allSelected = schemas.length > 0 && value.length === schemas.length;
   const summary = locked
@@ -99,7 +100,7 @@ export default function SchemaFilter({
           items={names}
           value={value}
           onChange={onChange}
-          onClose={() => setOpen(false)}
+          onClose={closeModal}
           available={available}
           unavailableNote={SCHEMAS_UNAVAILABLE_NOTE}
           searchPlaceholder="Search schemas…"

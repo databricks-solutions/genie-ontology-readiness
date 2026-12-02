@@ -275,6 +275,16 @@ export default function Scorecard({
   // set up-front where the refetch-resets would clobber it. `catalogsDone` marks the
   // catalog half consumed so the schema half waits for the matching /schemas load.
   const pendingPrefillRef = useRef<{ catalogs: string[]; schemas: string[]; catalogsDone: boolean } | null>(null);
+  // Request-generation guards: bumped at the start of each catalog/schema fetch so a
+  // slow/out-of-order response from a superseded request can neither seed nor clear a
+  // newer prefill (the stale-response race). Each `.then`/`.catch` captures its gen and
+  // bails when it no longer matches the current one.
+  const catGenRef = useRef(0);
+  const schemaGenRef = useRef(0);
+  // While a run's scope is being restored into the pickers, the catalog filter is
+  // transiently empty (= "all"); block Run until the restore finishes or fails so a
+  // run can't go out broader than the recorded scope (#175).
+  const [prefilling, setPrefilling] = useState(false);
   const [zipBusy, setZipBusy] = useState(false);
   const [pdfBusy, setPdfBusy] = useState(false);
   const [compareOpen, setCompareOpen] = useState(false);
@@ -395,9 +405,13 @@ export default function Scorecard({
     // `singleCatalog` passes through null, which guarantees the schema effect
     // re-fires once the prefilled catalog lands (even if it equals the prior one).
     if (pendingPrefillRef.current && !pendingPrefillRef.current.catalogsDone) setCatFilter([]);
+    const gen = ++catGenRef.current;
     setCatalogsLoading(true);
     apiGet<CatalogsResponse>(`/catalogs${qs}`)
       .then((r) => {
+        // Ignore a response from a superseded request: a newer workspace change
+        // already took over, and acting here would seed/clear the wrong prefill.
+        if (gen !== catGenRef.current) return;
         const list = r.catalogs || [];
         setCatalogs(list);
         setCatalogsAvailable(r.available);
@@ -408,20 +422,28 @@ export default function Scorecard({
           setCatFilter(picked);
           pf.catalogsDone = true;
           // Schemas only apply to a single catalog; otherwise the prefill is finished.
-          if (picked.length !== 1) pendingPrefillRef.current = null;
+          if (picked.length !== 1) { pendingPrefillRef.current = null; setPrefilling(false); }
         } else {
           setCatFilter([]); // reset to no filter (empty = assess all) for the new workspace scope
           // A fresh workspace change after the catalog half was already seeded
           // invalidates a still-pending schema half — drop it so it can't mis-apply.
-          if (pf) pendingPrefillRef.current = null;
+          if (pf) { pendingPrefillRef.current = null; setPrefilling(false); }
         }
       })
-      .catch(() => { setCatalogs([]); setCatalogsAvailable(false); if (pendingPrefillRef.current) pendingPrefillRef.current = null; })
-      .finally(() => setCatalogsLoading(false));
+      .catch(() => {
+        if (gen !== catGenRef.current) return;
+        setCatalogs([]); setCatalogsAvailable(false);
+        if (pendingPrefillRef.current) { pendingPrefillRef.current = null; setPrefilling(false); }
+      })
+      .finally(() => { if (gen === catGenRef.current) setCatalogsLoading(false); });
   }, [wsFilter]);
 
   // Schema picker lists schemas only after the user picks exactly one catalog.
   useEffect(() => {
+    // Bump first so a pending /schemas response is invalidated the moment the
+    // selected catalog changes — including back to none — preventing a stale
+    // response from seeding schemas for a catalog that is no longer selected.
+    const gen = ++schemaGenRef.current;
     if (!singleCatalog) {
       setSchemas([]);
       setSchemasAvailable(true);
@@ -436,6 +458,8 @@ export default function Scorecard({
     setSchemaFilter([]);
     apiGet<SchemasResponse>(`/schemas?catalog=${encodeURIComponent(singleCatalog)}`)
       .then((r) => {
+        // Ignore a response for a catalog that is no longer the selected one.
+        if (gen !== schemaGenRef.current) return;
         const list = r.schemas || [];
         setSchemas(list);
         setSchemasAvailable(r.available);
@@ -444,14 +468,16 @@ export default function Scorecard({
           // Seed from the recorded scope, dropping schemas that no longer exist.
           setSchemaFilter(intersectNames(pf.schemas, list.map((s) => s.name)));
           pendingPrefillRef.current = null;
+          setPrefilling(false);
         }
       })
       .catch(() => {
+        if (gen !== schemaGenRef.current) return;
         setSchemas([]);
         setSchemasAvailable(false);
-        if (pendingPrefillRef.current) pendingPrefillRef.current = null;
+        if (pendingPrefillRef.current) { pendingPrefillRef.current = null; setPrefilling(false); }
       })
-      .finally(() => setSchemasLoading(false));
+      .finally(() => { if (gen === schemaGenRef.current) setSchemasLoading(false); });
   }, [singleCatalog]);
 
   // The workspace the assessment is scoped to (the deployed workspace). Shown as a
@@ -486,6 +512,10 @@ export default function Scorecard({
     }
     return Math.min(c, totalPillars);
   }, [completedCount, totalPillars, pillarsByKey, progressFracByKey]);
+
+  // Fraction 0..1 for the running progress bar; guards totalPillars === 0 so an empty
+  // pillar config can't produce NaN% width.
+  const progressFraction = totalPillars > 0 ? Math.min(1, weightedComplete / totalPillars) : 0;
 
   const radarData = useMemo(
     () =>
@@ -522,6 +552,10 @@ export default function Scorecard({
 
   async function run() {
     if (phase === 'running') return;
+    // Don't submit while a run's scope is still being restored into the pickers: the
+    // catalog filter is transiently empty (= all catalogs), which would broaden the
+    // assessment beyond the recorded scope (#175).
+    if (prefilling) return;
     setConflictRunId(null);
     await follow({
       body: {
@@ -712,12 +746,18 @@ export default function Scorecard({
         schemas: scope.schemas || [],
         catalogsDone: false,
       };
+      // Gate Run until the scope is restored (or the restore fails), so a run can't be
+      // submitted against the transiently-empty (= "all") catalog filter.
+      setPrefilling(true);
       // New object reference so the catalog-options effect refetches and the prefill
       // is consumed even when the recorded workspace equals the current selection.
       setWsFilter({
         mode: scope.workspace_mode === 'exclude' ? 'exclude' : 'include',
         workspace_ids: [...scope.workspace_ids],
       });
+    } else {
+      // No recorded scope → no restore in flight; make sure Run isn't left gated.
+      setPrefilling(false);
     }
   }
 
@@ -916,7 +956,17 @@ export default function Scorecard({
             </div>
           </div>
         )}
-        <button onClick={run} disabled={busy} className="btn-primary mt-4 inline-flex items-center gap-2 disabled:opacity-60">
+        {prefilling && (
+          <p className="mt-3 flex items-center justify-center gap-1.5 text-sm text-ink-500" data-testid="prefill-restoring">
+            <Loader2 size={14} className="animate-spin text-databricks-500" /> Restoring the previous assessment's scope…
+          </p>
+        )}
+        <button
+          onClick={run}
+          disabled={busy || prefilling}
+          title={prefilling ? "Restoring the previous assessment's scope…" : undefined}
+          className="btn-primary mt-4 inline-flex items-center gap-2 disabled:opacity-60"
+        >
           <Play size={16} /> Run assessment
         </button>
       </div>
@@ -938,7 +988,7 @@ export default function Scorecard({
               <div className="mt-2 h-1.5 rounded-full bg-gray-100 overflow-hidden max-w-md">
                 <div
                   className="h-full rounded-full bg-databricks-500 transition-all duration-500"
-                  style={{ width: `${(weightedComplete / totalPillars) * 100}%` }}
+                  style={{ width: `${progressFraction * 100}%` }}
                 />
               </div>
               {historyState === 'saved' ? (
