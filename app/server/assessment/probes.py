@@ -93,6 +93,7 @@ from server.config import (
     get_workspace_host,
     get_auth_headers,
     ASSESS_CATALOGS,
+    ASSESS_UC_PAGES,
     get_user_token,
 )
 from server.workspace_filter import (
@@ -1956,6 +1957,224 @@ async def _native_domains() -> dict:
     return {"status": status}
 
 
+# ---------------------------------------------------------------------------
+# UC Knowledge Pages (business-concept definitions) — opt-in Domains signal (#127)
+# ---------------------------------------------------------------------------
+# A Page is a governed definition of a business concept (a term, an entity or an
+# acronym): a description, a Markdown body, synonyms, an owner — each one belongs to
+# a domain or subdomain. Genie uses a Page's governed definition before learned
+# knowledge and cites it, so a workspace with good tables but no Pages isn't fully
+# ontology-ready.
+#   Docs: https://docs.databricks.com/aws/en/uc-semantics/pages
+#   API (Beta): https://docs.databricks.com/api/knowledge/v1/page
+#     GET /api/2.0/knowledge/pages (page_size <= 100, page_token -> next_page_token).
+#
+# REDUCED scope (this slice): the List API only. We derive three signals from the
+# page metadata the list returns — published count, domain coverage, draft backlog.
+# DEFERRED (need a per-Page GET against the still-Beta endpoint, so not built here):
+# synonym coverage, definition completeness, freshness.  # TODO(#127): per-Page GET.
+#
+# Listed as the app SP (force_sp): the forwarded viewer token carries only the `sql`
+# user scope, which doesn't cover the knowledge API — there's no OBO attempt. An
+# unfiltered list needs account-level MANAGE DISCOVER on the SP (same grant as
+# Domains; documented in README / CLAUDE.md — not auto-granted by the deploy scripts).
+_PAGES_API_PATH = "/api/2.0/knowledge/pages"
+_PAGES_PAGE_SIZE = 100
+# Pagination cap: an over-cap scan or a repeated/looping page_token yields an
+# INCOMPLETE read, which we report as "unavailable" rather than scoring a partial count.
+_PAGES_MAX_PAGES = 50
+# Modest, additive, capped slice of the Domains pillar's internal points. Added ONLY
+# when Pages is readable, so an unreadable Pages API can never reduce the score.
+_PAGES_PRESENCE_POINTS = 4.0
+_PAGES_COVERAGE_POINTS = 6.0
+_PAGES_COVERAGE_GAP_PCT = 50
+
+
+async def _list_pages(host: str, headers: dict, page_filter: str | None = None) -> tuple[str, list]:
+    """List Knowledge Pages as one identity, following ``next_page_token``.
+
+    Returns ``("ok", pages)`` only when the FULL inventory was read (a successful
+    empty inventory is ``("ok", [])`` — a genuine zero, not an error). Otherwise:
+    ``("forbidden", [])`` on 401/403 (missing MANAGE DISCOVER), ``("not_found", [])``
+    on 404 (API not in this workspace), and ``("unavailable", [])`` on any other HTTP
+    status, a timeout/transport error, a malformed body, a repeated ``page_token``, or
+    hitting the pagination cap — a PARTIAL read is never returned as ``ok``.
+
+    ``page_filter`` (e.g. ``state = "PUBLISHED"``) is preserved across every page.
+    """
+    pages: list = []
+    token: str | None = None
+    seen: set = set()
+    try:
+        async with aiohttp.ClientSession(timeout=_PROBE_TIMEOUT, headers=with_ua()) as session:
+            for _ in range(_PAGES_MAX_PAGES):
+                params = {"page_size": str(_PAGES_PAGE_SIZE)}
+                if page_filter:
+                    params["filter"] = page_filter
+                if token:
+                    params["page_token"] = token
+                async with session.get(f"{host}{_PAGES_API_PATH}", headers=headers, params=params) as resp:
+                    if resp.status in (401, 403):
+                        return "forbidden", []
+                    if resp.status == 404:
+                        return "not_found", []
+                    if resp.status != 200:
+                        return "unavailable", []
+                    data = await resp.json()
+                pages += data.get("pages") or []
+                token = data.get("next_page_token")
+                if not token:
+                    return "ok", pages
+                if token in seen:  # a server that never advances the token: bail, don't loop forever
+                    return "unavailable", []
+                seen.add(token)
+    except Exception:
+        return "unavailable", []
+    return "unavailable", []  # ran out the page cap without a terminal response -> incomplete
+
+
+async def _native_pages() -> dict:
+    """List Knowledge Pages via the Pages API as the app service principal.
+
+    SP-only (``force_sp``): the forwarded viewer token is ``sql``-scoped and can't call
+    the knowledge API, so there is no OBO attempt or fallback (unlike the Domains API,
+    which retries). Returns ``{"status": "ok", "pages": [...]}`` (``pages`` possibly
+    empty), or ``{"status": <reason>}`` where reason is ``forbidden`` | ``not_found`` |
+    ``unavailable``.
+    """
+    host = get_workspace_host()
+    headers = get_auth_headers(force_sp=True)
+    if not host or not headers:
+        return {"status": "unavailable"}
+    status, pages = await _list_pages(host, headers)
+    if status == "ok":
+        # A forced-SP REST read that bypasses execute_sql; record it honestly as SP.
+        record_identity("sp_forced_call")
+        return {"status": "ok", "pages": pages}
+    return {"status": status}
+
+
+def _page_domain_id(page: dict) -> str | None:
+    """The domain id a Page belongs to, parsed from its ``domain`` resource name
+    (``domains/{id}``). Returns None when absent or malformed."""
+    dom = (page.get("domain") or "").strip()
+    if not dom:
+        return None
+    return dom.rsplit("/", 1)[-1] or None
+
+
+def _rollup_to_top_level(domain_id: str, parent_of: dict[str, str | None]) -> str:
+    """Walk a domain id up ``parent_of`` (child id -> parent id) to its top-level
+    ancestor. Guards against a cycle in the parent chain."""
+    seen: set = set()
+    current = domain_id
+    while parent_of.get(current):  # a top-level domain has no (empty) parent
+        if current in seen:
+            break
+        seen.add(current)
+        current = parent_of[current]  # type: ignore[assignment]
+    return current
+
+
+def _pages_off() -> dict:
+    """The no-Pages result: no signals, no gaps, no score bonus, no note. Used when
+    the opt-in is off, so the Domains pillar behaves exactly as before."""
+    return {"signals": [], "gaps": [], "bonus": 0.0, "note": None, "metrics": {}}
+
+
+async def _pages_block(published: list, top_level: list) -> dict:
+    """Best-effort UC Pages signals for the Domains pillar (opt-in; #127).
+
+    Lists Pages (as the SP) and derives three List-API-only signals: published Pages,
+    domain coverage (% of top-level domains with >=1 published Page), and draft backlog
+    ratio (diagnostic). ``published``/``top_level`` are the published Discover domains
+    and the subset with no parent (the coverage denominator ``probe_domains`` already
+    computed).
+
+    Returns ``{signals, gaps, bonus, note, metrics}``. The score ``bonus`` is a modest,
+    additive, capped slice and is **0 whenever Pages can't be read** (403/404/other/
+    incomplete) or the inventory is empty — so an unreadable Pages API can NEVER lower
+    the Domains score; the UI gets an "unavailable" note (an actionable MANAGE DISCOVER
+    message on 403), never a confident zero. Never raises into ``probe_domains``.
+    """
+    try:
+        api = await _native_pages()
+    except Exception as e:  # defensive: Pages is advisory and must not fail the pillar
+        logger.info(f"UC Pages probe raised: {str(e)[:80]}")
+        return {**_pages_off(), "note": "UC Pages couldn't be read; not scored.",
+                "metrics": {"pages_api": "unavailable"}}
+
+    status = api["status"]
+    if status != "ok":
+        if status == "forbidden":
+            note = ("UC Pages couldn't be read: the app service principal needs account-level "
+                    "MANAGE DISCOVER to list Pages (an account admin grants it). Pages weren't "
+                    "scored — this is a missing permission, not zero Pages.")
+        elif status == "not_found":
+            note = "The UC Pages API isn't available in this workspace (Pages may not be enabled). Not scored."
+        else:
+            note = "UC Pages couldn't be read (incomplete or no response). Not scored."
+        return {**_pages_off(), "note": note, "metrics": {"pages_api": status}}
+
+    pages = api["pages"]
+    total = len(pages)
+    published_pages = [p for p in pages if (p.get("state") or "").upper() == "PUBLISHED"]
+    draft_pages = [p for p in pages if (p.get("state") or "").upper() == "DRAFT"]
+    n_published = len(published_pages)
+
+    # Domain coverage: % of top-level published domains with >=1 published Page. A Page
+    # in a subdomain rolls up to its top-level parent. Zero denominator -> N/A, not 0.
+    parent_of = {d["domain_id"]: d.get("parent_domain_id")
+                 for d in published if d.get("domain_id")}
+    top_level_ids = {d["domain_id"] for d in top_level if d.get("domain_id")}
+    covered_top: set = set()
+    for p in published_pages:
+        pid = _page_domain_id(p)
+        if not pid:
+            continue
+        top = _rollup_to_top_level(pid, parent_of)
+        if top in top_level_ids:
+            covered_top.add(top)
+    n_top = len(top_level_ids)
+    coverage_pct = _pct(len(covered_top), n_top) if n_top else None
+    draft_pct = _pct(len(draft_pages), total) if total else None
+
+    signals = [{"label": "Published Pages", "value": n_published,
+                "detail": "Governed business-concept definitions (state = PUBLISHED)"}]
+    if coverage_pct is not None:
+        signals.append({"label": "Domains with a Page", "value": coverage_pct, "unit": "%",
+                        "detail": f"{len(covered_top)} of {n_top} top-level domains have a published Page"})
+    if draft_pct is not None:
+        signals.append({"label": "Pages in draft", "value": draft_pct, "unit": "%",
+                        "detail": f"{len(draft_pages)} of {total} Pages are drafts (draft backlog)"})
+
+    gaps = []
+    if n_published == 0:
+        gaps.append("No published UC Pages. Define your key business terms as Pages so Genie uses "
+                    "governed definitions and cites them in its answers.")
+    elif coverage_pct is not None and coverage_pct < _PAGES_COVERAGE_GAP_PCT:
+        gaps.append(f"Only {coverage_pct}% of top-level domains have a published Page — add Pages to your "
+                    "key domains so each business area has governed definitions.")
+
+    # Modest, additive bonus, only when Pages is readable. Presence earns a flat slice;
+    # coverage earns a slice scaled by the covered fraction. Capped so it stays modest.
+    bonus = 0.0
+    if n_published > 0:
+        bonus += _PAGES_PRESENCE_POINTS
+    if n_top and coverage_pct is not None:
+        bonus += _PAGES_COVERAGE_POINTS * (len(covered_top) / n_top)
+    bonus = min(bonus, _PAGES_PRESENCE_POINTS + _PAGES_COVERAGE_POINTS)
+
+    metrics = {"pages_api": "ok", "published_pages": n_published, "total_pages": total,
+               "draft_pages": len(draft_pages),
+               "pages_domain_coverage_pct": coverage_pct, "pages_draft_ratio_pct": draft_pct,
+               "domains_with_a_page": len(covered_top)}
+    return {"signals": signals, "gaps": gaps, "bonus": bonus,
+            "note": "UC Pages (opt-in): published Pages, domain coverage and draft backlog from the "
+                    "Knowledge Pages List API. Synonym, definition and freshness signals are deferred.",
+            "metrics": metrics}
+
+
 def _domain_tag_sql(domain_keys: list[str]) -> tuple[str, str]:
     """(predicate, label) over a *_tags view: which tag rows assign an asset to a published Discover
     domain, and the top-level domain each rolls up to (`Parent/Sub` → `Parent`)."""
@@ -2078,16 +2297,30 @@ async def probe_domains() -> dict:
     no_domains_gap = ("No published domains in Discover. Create business-aligned domains and subdomains, publish "
                       "them, and assign catalogs, schemas or tables to them.")
 
+    # Opt-in UC Pages signals (#127): best-effort, additive. The bonus is 0 whenever
+    # Pages can't be read, so it can only ever RAISE the Domains score, never lower it.
+    pages = await _pages_block(published, top_level) if ASSESS_UC_PAGES else _pages_off()
+
+    def _with_pages(result: dict) -> dict:
+        """Fold the Pages signals/gaps/bonus/note/metrics into a domains result."""
+        result["signals"] = result.get("signals", []) + pages["signals"]
+        result["gaps"] = result.get("gaps", []) + pages["gaps"]
+        result["score"] = min(100.0, float(result.get("score") or 0.0) + pages["bonus"])
+        result["metrics"] = {**result.get("metrics", {}), **pages["metrics"]}
+        if pages["note"]:
+            result["note"] = f'{result.get("note", "")} {pages["note"]}'.strip()
+        return result
+
     s = await _resolve_sources()
     tt = _src("table_tags", s)
     st = _src("schema_tags", s)
     ct = _src("catalog_tags", s)
     if tt is None:  # domains are readable, asset coverage is not
-        return {"available": True, "score": _domain_score(n_domains), "signals": [domains_signal],
+        return _with_pages({"available": True, "score": _domain_score(n_domains), "signals": [domains_signal],
                 "gaps": [] if n_domains else [no_domains_gap],
                 "note": "Published domains from the Discover Domains API (drafts excluded). No readable catalogs, "
                         "so domain coverage and stewardship weren't measured.",
-                "metrics": api_metrics}
+                "metrics": api_metrics})
     try:
         steward_keys = ", ".join(quote_literal(k) for k in _STEWARD_TAG_KEYS)
         cert_keys = ", ".join(quote_literal(k) for k in _CERT_TAG_KEYS)
@@ -2314,7 +2547,7 @@ async def probe_domains() -> dict:
         except Exception as e:
             logger.info(f"domains per-schema drill-down failed: {str(e)[:80]}")
 
-        return {
+        return _with_pages({
             "available": True,
             "score": score,
             "signals": signals,
@@ -2339,7 +2572,7 @@ async def probe_domains() -> dict:
                  {"key": "certified", "label": "Certified"}],
                 drill_rows,
             ),
-        }
+        })
     except Exception as e:
         return _failed(e, "Domains and stewardship",
                        "The governed-tag queries for domain coverage failed; use the self-assessment.")

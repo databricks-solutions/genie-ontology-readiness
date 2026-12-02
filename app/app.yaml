@@ -44,6 +44,10 @@ env:
   # true: every read runs as the app service principal. false: viewer first, SP fallback.
   - name: FORCE_SP
     value: "false"
+  # true: assess UC Knowledge Pages as an extra Domains signal (best-effort; lists Pages
+  # as the SP, which needs account-level MANAGE DISCOVER). false: no Pages calls or signals.
+  - name: ASSESS_UC_PAGES
+    value: "false"
   # Empty = the app's own service principal (DATABRICKS_CLIENT_ID).
   - name: LAKEBASE_USER
     value: ""

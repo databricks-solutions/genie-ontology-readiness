@@ -73,6 +73,15 @@ ASSESS_CATALOGS = [
     c.strip() for c in os.environ.get("ASSESS_CATALOGS", "").split(",") if c.strip()
 ]
 
+# Opt-in: assess UC Knowledge Pages (business-concept definitions) as an extra
+# Domains & Stewardship signal (#127). Off by default — when off the app makes NO
+# Pages API calls and emits NO Pages signals, so behaviour is unchanged. When on it
+# runs best-effort, listing Pages as the app service principal (the forwarded viewer
+# token is `sql`-scoped only and can't call the knowledge API). An unfiltered Pages
+# list needs account-level MANAGE DISCOVER on the SP — the same grant as Domains. See
+# README / CLAUDE.md. An unreadable Pages API never lowers the Domains score.
+ASSESS_UC_PAGES = os.environ.get("ASSESS_UC_PAGES", "false").lower() == "true"
+
 # Deploy-time identity override. When true, EVERY read runs as the app service
 # principal and OBO is never attempted, even if a viewer token is forwarded.
 # Off by default (OBO-first with SP fallback — see sql_client.execute_sql). Set

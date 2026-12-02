@@ -88,7 +88,16 @@ and [Add resources to a Databricks app](https://docs.databricks.com/aws/en/dev-t
    app's service principal `MANAGE DISCOVER`. Go to **Discover** → ⋮ → **Manage Domains** →
    **Permissions** → **Grant Permissions**. This grant is only in the UI, so it isn't in the SQL
    below. It is a curator permission: it also lets the service principal manage domains. Without it,
-   the Domains pillar is not scored and is left out of the overall score.
+   the Domains pillar is not scored and is left out of the overall score. The **same** `MANAGE
+   DISCOVER` grant also lets the app list **UC Pages** (see step 8).
+8. Optional: to add **UC Pages** (governed business-concept definitions) as an extra Domains &
+   Stewardship signal, set the env `ASSESS_UC_PAGES=true` (default `false`). It is **best-effort**:
+   the app lists Pages via the Knowledge Pages API **as the service principal**, which needs the
+   **same account-level `MANAGE DISCOVER`** grant as step 7 (the viewer's `sql`-scoped token can't
+   call that API). When off, the app makes no Pages calls and the Domains score is unchanged. When
+   on but the Pages API can't be read (no `MANAGE DISCOVER`, or Pages not enabled), Pages is reported
+   as unavailable with an actionable message — it never lowers the Domains score. The deploy scripts
+   do **not** auto-grant `MANAGE DISCOVER` (it's a UI-only curator permission).
 
 ```sql
 GRANT USE CATALOG ON CATALOG system TO `<app-service-principal-id>`;
@@ -481,6 +490,7 @@ also runs as the SP.
 | UC Foundation · Metadata · Relationships · Metrics · Domains (tags) | catalog / `system.information_schema` | `BROWSE` on each assessed catalog (metadata-only, least privilege) — or `USE CATALOG`+`USE SCHEMA`+`SELECT` |
 | "Not in Unity Catalog" coverage | `hive_metastore.information_schema` | read on `hive_metastore` (if legacy access is enabled) |
 | Domains (Discover domains and subdomains; needed to score this pillar) | Domains REST API (Beta) | `MANAGE DISCOVER` on the **SP**, granted by an **account admin**: Discover → ⋮ → **Manage Domains** → **Permissions** → **Grant Permissions**. Account and workspace admins hold it by default; the docs name account admins as the ones who grant it. The viewer's `sql`-scoped token can't call this API, so the app retries as the SP. Without it, the Domains pillar is **not scored**: it's left out of the overall score, and domains aren't guessed from tags |
+| UC Pages (opt-in Domains signal — `ASSESS_UC_PAGES=true`; off by default) | Knowledge Pages REST API (Beta) | The **same account-level `MANAGE DISCOVER`** on the **SP** as Domains. Pages are listed **as the SP** (the viewer's `sql`-scoped token can't call the knowledge API). Without it (or with Pages not enabled) Pages is reported **unavailable** with an actionable message — it never lowers the Domains score. Not auto-granted by the deploy scripts |
 | Genie Agents (count + activity) | `system.access.audit` (`aibiGenie` events) | `USE`+`SELECT` on `system.access` |
 | Adoption & Activity | `system.access.audit`, `system.query.history` | `USE`+`SELECT` on `system.access` and `system.query` |
 | Top‑10 most‑accessed + certified | `system.access.table_lineage` + `information_schema.table_tags` | `USE`+`SELECT` on `system.access` + catalog metadata |
