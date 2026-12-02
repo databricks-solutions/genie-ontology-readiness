@@ -33,6 +33,10 @@ import functools
 import json
 import logging
 import re
+import hashlib
+import os
+import time
+from contextlib import asynccontextmanager
 import aiohttp
 
 from server.signal_spec import (
@@ -1384,6 +1388,71 @@ def _serialized_counts(data: dict, sid: str, title: str) -> tuple[str, dict | No
     }
 
 
+# Each bounded batch owns one session; child tasks inherit it. Never share sessions
+# across event loops. Cache only successes and permission denials, for five minutes.
+_genie_session = contextvars.ContextVar("genie_session", default=None)
+_GENIE_CACHE_TTL = 300
+_GENIE_CACHE_MAX = 2048
+_genie_cache: dict = {}
+
+
+@asynccontextmanager
+async def _genie_batch():
+    if _genie_session.get() is not None:
+        yield
+        return
+    async with aiohttp.ClientSession(timeout=_PROBE_TIMEOUT, headers=with_ua()) as session:
+        token = _genie_session.set(session)
+        try:
+            yield
+        finally:
+            _genie_session.reset(token)
+
+
+async def _genie_get(host: str, headers: dict, sid: str, serialized: bool = False):
+    # Runtime client id is stable through OAuth refresh. For local PAT auth, a
+    # one-way credential fingerprint isolates identities without retaining tokens.
+    identity = os.environ.get("DATABRICKS_CLIENT_ID")
+    if not identity or os.environ.get("DATABRICKS_TOKEN"):
+        identity = hashlib.sha256(json.dumps(headers, sort_keys=True).encode()).hexdigest()
+    key = (host.rstrip("/"), identity, sid, serialized)
+    now = time.monotonic()
+    cached = _genie_cache.get(key)
+    if cached and cached[0] > now:
+        return cached[1]
+    async with _genie_batch():
+        session = _genie_session.get()
+        result = ("error", None)
+        # Retry throttling/server errors once, with bounded backoff. The caller's
+        # 15-second deadline includes both attempts and the wait.
+        for attempt in range(2):
+            async with session.get(
+                f"{host}/api/2.0/genie/spaces/{sid}", headers=headers,
+                params={"include_serialized_space": "true"} if serialized else None,
+            ) as resp:
+                if resp.status in (401, 403):
+                    result = ("forbidden", None)
+                    break
+                if resp.status == 200:
+                    payload = await resp.json()
+                    # Retain only titles/counts, never serialized instructions or SQL.
+                    result = (_serialized_counts(payload, sid, "") if serialized else
+                              ("ok", {"title": payload.get("title") or payload.get("name")}))
+                    break
+                if resp.status != 429 and resp.status < 500:
+                    break
+            if attempt == 0:
+                await asyncio.sleep(0.5)
+    if result[0] in ("ok", "forbidden"):
+        # Bounded insertion-ordered cache; expired entries are evicted first.
+        for old in [k for k, v in _genie_cache.items() if v[0] <= now]:
+            _genie_cache.pop(old, None)
+        if len(_genie_cache) >= _GENIE_CACHE_MAX:
+            _genie_cache.pop(next(iter(_genie_cache)))
+        _genie_cache[key] = (time.monotonic() + _GENIE_CACHE_TTL, result)
+    return result
+
+
 async def _inspect_space(host: str, headers: dict, sid: str, title: str) -> tuple[str, dict | None]:
     """Fetch one serialized space and count each curation dimension.
 
@@ -1393,20 +1462,15 @@ async def _inspect_space(host: str, headers: dict, sid: str, title: str) -> tupl
       ("error", None)       — transient/other failure
     """
     try:
-        async with aiohttp.ClientSession(timeout=_PROBE_TIMEOUT, headers=with_ua()) as session:
-            async with session.get(
-                f"{host}/api/2.0/genie/spaces/{sid}",
-                headers=headers, params={"include_serialized_space": "true"},
-            ) as resp:
-                if resp.status in (401, 403):
-                    return "forbidden", None
-                if resp.status != 200:
-                    return "error", None
-                data = await resp.json()
+        status, data = await _genie_get(host, headers, sid, serialized=True)
+        if status != "ok":
+            return status, None
     except Exception:
         return "error", None
 
-    return _serialized_counts(data, sid, title)
+    if data["title"] == sid and title:
+        data = {**data, "title": title}
+    return status, data
 
 
 # Reading a space's curation (serialized_space) requires CAN_EDIT; listing/asking
@@ -1478,11 +1542,9 @@ async def _genie_space_title(host: str, headers: dict, sid: str) -> str | None:
     gates behind CAN_EDIT. Returns the title, or None on any non-200 / parse failure
     so the caller keeps the raw space id."""
     try:
-        async with aiohttp.ClientSession(timeout=_PROBE_TIMEOUT, headers=with_ua()) as session:
-            async with session.get(f"{host}/api/2.0/genie/spaces/{sid}", headers=headers) as resp:
-                if resp.status != 200:
-                    return None
-                data = await resp.json()
+        status, data = await _genie_get(host, headers, sid)
+        if status != "ok":
+            return None
     except Exception:
         return None
     title = (data or {}).get("title") or (data or {}).get("name")
@@ -1499,7 +1561,7 @@ async def _resolve_genie_names_rest(space_ids: list[str]) -> dict[str, str]:
     co-located in the app's own workspace — a space in another selected workspace
     returns 404 here and keeps its id, so no cross-workspace name leaks in (the
     issue's workspace-scope constraint, matching the activity scan). Bounded to
-    ``_GENIE_NAME_REST_MAX`` lookups, five concurrent, 15 s each; degrades to ``{}``
+    ``_GENIE_NAME_REST_MAX`` lookups, ten concurrent, 15 s each; degrades to ``{}``
     on any failure (no host/headers, REST unavailable, etc.)."""
     ids = [s for s in dict.fromkeys(space_ids) if _GENIE_SPACE_ID_RE.match(s or "")][:_GENIE_NAME_REST_MAX]
     if not ids:
@@ -1511,7 +1573,7 @@ async def _resolve_genie_names_rest(space_ids: list[str]) -> dict[str, str]:
         host, headers = "", None
     if not host or not headers:
         return {}
-    semaphore = asyncio.Semaphore(5)
+    semaphore = asyncio.Semaphore(10)
 
     async def one(sid: str) -> tuple[str, str | None]:
         try:
@@ -1520,7 +1582,8 @@ async def _resolve_genie_names_rest(space_ids: list[str]) -> dict[str, str]:
         except Exception:
             return sid, None
 
-    pairs = await asyncio.gather(*(one(s) for s in ids))
+    async with _genie_batch():
+        pairs = await asyncio.gather(*(one(s) for s in ids))
     resolved = {sid: title for sid, title in pairs if title}
     if resolved:
         record_identity("sp_forced_call")  # REST reads bypass execute_sql's central capture
@@ -1533,9 +1596,8 @@ async def _genie_audit_rows() -> list[dict]:
     questions / distinct users / active flag, and (when >1 workspace is selected)
     which workspace they live in. Bounded so it can't blow the streaming timeout.
 
-    Names come from the audit log's create/update ``display_name`` first; spaces only
-    *queried* in the window (no name there) are then enriched best-effort via the
-    Genie REST API (#29), and anything still unresolved keeps its space id."""
+    Names come from the audit log's create/update ``display_name``. Unresolved
+    names keep their space id until the deferred streaming REST update (#29)."""
     try:
         wsf, wparams = workspace_predicate()  # applied inside the inner audit scans (unqualified column)
         multi = is_multi_workspace()
@@ -1611,19 +1673,6 @@ async def _genie_audit_rows() -> list[dict]:
             if multi:
                 row["workspace"] = r.get("workspace") or r.get("workspace_id")
             out.append(row)
-        # #29: a space only queried in the window has no create/update event, so its
-        # name didn't resolve from the audit log (agent == space_id). Enrich those
-        # best-effort via the Genie REST API; unresolved ones keep their id. Guarded
-        # so a REST failure never drops the audit-derived rows.
-        try:
-            unresolved = [row["space_id"] for row in out
-                          if row.get("space_id") and row["agent"] == row["space_id"]]
-            names = await _resolve_genie_names_rest(unresolved) if unresolved else {}
-            for row in out:
-                if row["agent"] == row["space_id"] and names.get(row["space_id"]):
-                    row["agent"] = names[row["space_id"]]
-        except Exception as e:
-            logger.info(f"genie name REST enrichment failed: {str(e)[:80]}")
         return out
     except Exception as e:
         logger.info(f"genie per-agent drill-down failed: {str(e)[:80]}")
@@ -1646,7 +1695,7 @@ async def _genie_curation(standalone_rows: list[dict]) -> list[dict]:
     fetched (other workspace / no CAN_EDIT / 403 / not-found) the agent degrades to a
     clear 'not readable' row with null counts, never 0/absent, so a partial read
     ('where visible') isn't mistaken for poor curation. Bounded by _MAX_INSPECT,
-    five concurrent reads, and 15 seconds per read."""
+    ten concurrent reads, and 15 seconds per read."""
     if not standalone_rows:
         return []
     try:
@@ -1654,7 +1703,7 @@ async def _genie_curation(standalone_rows: list[dict]) -> list[dict]:
         headers = get_auth_headers(force_sp=True)  # Genie REST isn't covered by the OBO sql scope
     except Exception:
         host, headers = "", None
-    semaphore = asyncio.Semaphore(5)
+    semaphore = asyncio.Semaphore(10)
 
     async def inspect(r):
         sid = r.get("space_id")
@@ -1678,7 +1727,8 @@ async def _genie_curation(standalone_rows: list[dict]) -> list[dict]:
             }
         return _curation_not_readable(title)
 
-    return await asyncio.gather(*(inspect(r) for r in standalone_rows[:_MAX_INSPECT]))
+    async with _genie_batch():
+        return await asyncio.gather(*(inspect(r) for r in standalone_rows[:_MAX_INSPECT]))
 
 
 def _genie_audit_signals(audit: dict) -> list:
@@ -1718,6 +1768,7 @@ async def probe_genie_agents() -> dict:
     best-effort REST read layered on top — neither the type split's dashboard population
     nor the curation counts change the numeric score.
     """
+    _emit_progress("genie_agents", 0, 2, "Querying Genie audit usage…")
     audit = await _genie_audit_counts()
     total, active = audit.get("total"), audit.get("active_30d")
     if total is None and active is None:
@@ -1729,8 +1780,9 @@ async def probe_genie_agents() -> dict:
         return _empty("Genie usage can't be read — the assessing identity needs SELECT on system.access.audit.",
                       reason="insufficient_permission")
     total, active = total or 0, active or 0
+    _emit_progress("genie_agents", 1, 2, "Querying Genie agent activity details…")
     raw = await _genie_audit_rows()
-    standalone_rows = [r for r in raw if r.get("type") == "Standalone"]
+    _emit_progress("genie_agents", 2, 2, "Genie audit score ready; advisory details deferred.")
     drill_cols = [{"key": "agent", "label": "Genie Agent"},
                   {"key": "space_id", "label": "Space id"},
                   {"key": "type", "label": "Type"},
@@ -1750,7 +1802,7 @@ async def probe_genie_agents() -> dict:
     elif active == 0:
         _spec_gap(GENIE_SPEC, "no_active_genie_agents", gaps, gap_ids, total=total)
 
-    spaces = await _genie_curation(standalone_rows)
+    spaces = []  # REST is deferred until after the streaming audit-score event.
 
     return {
         "available": True,
@@ -1773,9 +1825,28 @@ async def probe_genie_agents() -> dict:
                     "distinct_users_30d": audit.get("distinct_users_30d"),
                     "questions_30d": audit.get("questions_30d"),
                     "dashboard_embedded": audit.get("dashboard_embedded"),
-                    "genie_audit": audit, "spaces": spaces},
+                    "genie_audit": audit, "spaces": spaces, "enrichment_status": "deferred"},
         "drill_down": _drill("Genie Agents by audit activity", drill_cols, raw),
     }
+
+
+async def enrich_genie_probe(probe: dict) -> dict:
+    """Advisory update after the audit pillar has been delivered; never rescore.
+
+    Work on copies so previously queued/replayed events remain immutable. The
+    streaming runner owns cancellation and bounds this entire optional phase.
+    """
+    rows = [dict(r) for r in (probe.get("drill_down") or {}).get("rows", [])]
+    _emit_progress("genie_agents", 0, 1, f"Enriching up to {_MAX_INSPECT} Genie agents…")
+    async with _genie_batch():
+        unresolved = [r["space_id"] for r in rows if r.get("space_id") and r.get("agent") == r["space_id"]]
+        names = await _resolve_genie_names_rest(unresolved)
+        for row in rows:
+            if row.get("agent") == row.get("space_id"):
+                row["agent"] = names.get(row.get("space_id"), row.get("agent"))
+        spaces = await _genie_curation([r for r in rows if r.get("type") == "Standalone"])
+    return {**probe, "metrics": {**probe["metrics"], "spaces": spaces, "enrichment_status": "complete"},
+            "drill_down": {**probe["drill_down"], "rows": rows}}
 
 
 # ---------------------------------------------------------------------------
@@ -2148,6 +2219,7 @@ async def probe_domains() -> dict:
 # ---------------------------------------------------------------------------
 @_with_gap_ids
 async def probe_adoption() -> dict:
+    _emit_progress("adoption", 0, 3, "Querying active users from the audit log…")
     wsf, wparams = workspace_predicate()
     q = ADOPTION_SPEC["queries_by_id"]
     label = ADOPTION_SPEC["signal_labels"]
@@ -2169,6 +2241,7 @@ async def probe_adoption() -> dict:
             active_users = None
             last_err = e
 
+        _emit_progress("adoption", 1, 3, "Querying adoption query history…")
         queries_30d = None
         try:
             queries_30d = await _scalar(
@@ -2210,6 +2283,7 @@ async def probe_adoption() -> dict:
         if queries_30d is not None:
             signals.append({"label": label["queries_30d"], "value": queries_30d, "detail": "Query history volume"})
 
+        _emit_progress("adoption", 2, 3, "Preparing adoption activity details…")
         # Per-workspace drill-down (#10) — only meaningful when more than one
         # workspace is in scope (adoption is otherwise a single workspace-wide number).
         drill_down = None

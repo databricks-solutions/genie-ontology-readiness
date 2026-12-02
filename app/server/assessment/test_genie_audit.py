@@ -141,7 +141,7 @@ class GenieNameRestEnrichmentTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rows[0]["agent"], "Sales Assistant")
         self.assertEqual(rows[0]["space_id"], "01f1aaaa")
 
-    async def test_name_outside_window_resolved_via_rest(self):
+    async def test_name_outside_window_is_deferred(self):
         # Only queried in the window (agent == space_id) → REST resolves the title;
         # the id column is kept alongside the resolved name.
         execute = AsyncMock(return_value=[_drill_row("01f1bbbb", "01f1bbbb")])
@@ -149,8 +149,8 @@ class GenieNameRestEnrichmentTest(unittest.IsolatedAsyncioTestCase):
         with patch.object(probes, "execute_sql", execute), \
              patch.object(probes, "_resolve_genie_names_rest", resolver):
             rows = await probes._genie_audit_rows()
-        resolver.assert_awaited_once_with(["01f1bbbb"])
-        self.assertEqual(rows[0]["agent"], "Finance Explorer")
+        resolver.assert_not_awaited()
+        self.assertEqual(rows[0]["agent"], "01f1bbbb")
         self.assertEqual(rows[0]["space_id"], "01f1bbbb")
 
     async def test_unresolved_name_degrades_to_space_id(self):
@@ -165,7 +165,7 @@ class GenieNameRestEnrichmentTest(unittest.IsolatedAsyncioTestCase):
         with patch.object(probes, "execute_sql", execute), \
              patch.object(probes, "_resolve_genie_names_rest", resolver):
             rows = await probes._genie_audit_rows()
-        resolver.assert_awaited_once_with(["01f1dddd"])
+        resolver.assert_not_awaited()
         self.assertEqual(rows[0]["agent"], "Resolved One")
         self.assertEqual(rows[1]["agent"], rows[1]["space_id"])
 

@@ -372,7 +372,7 @@ async def _save_snapshot(event: dict, principal: str, scope: Optional[dict] = No
 
 def _error_event(run: AssessmentRun, message: str, *, reason: str, reference: str | None = None,
                  error_type: str | None = None) -> dict:
-    done_keys = [e["pillar"]["key"] for e in run.events if e.get("type") == "pillar"]
+    done_keys = list(dict.fromkeys(e["pillar"]["key"] for e in run.events if e.get("type") == "pillar"))
     event = {
         "type": "error",
         "error": message,

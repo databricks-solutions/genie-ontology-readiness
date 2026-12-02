@@ -10,14 +10,27 @@ class WorkspacePredicateTest(unittest.TestCase):
     def tearDown(self):
         set_workspace_filter(None)
 
-    def test_no_filter_is_noop(self):
-        set_workspace_filter(None)
-        frag, params = workspace_predicate()
-        self.assertEqual(frag, "")
-        self.assertEqual(params, {})
+    def test_no_filter_defaults_to_app_workspace(self):
+        with patch("server.config.WORKSPACE_ID", "123"):
+            set_workspace_filter(None)
+            frag, params = workspace_predicate()
+        self.assertIn("IN (:wsf_0)", frag)
+        self.assertEqual(params, {"wsf_0": "123"})
 
-    def test_empty_ids_normalize_to_no_filter(self):
-        set_workspace_filter({"mode": "include", "workspace_ids": []})
+    def test_empty_ids_default_to_app_workspace(self):
+        with patch("server.config.WORKSPACE_ID", "123"):
+            for f in ({}, {"mode": "include", "workspace_ids": []},
+                      {"mode": "exclude", "workspace_ids": [" "]}):
+                set_workspace_filter(f)
+                self.assertEqual(wf.get_workspace_filter(), {"mode": "include", "workspace_ids": ["123"]})
+
+    def test_missing_runtime_workspace_fails_closed(self):
+        with patch("server.config.WORKSPACE_ID", ""):
+            set_workspace_filter(None)
+            self.assertEqual(workspace_predicate(), ("AND 1 = 0 ", {}))
+
+    def test_explicit_all_workspaces(self):
+        set_workspace_filter({"mode": "all"})
         self.assertIsNone(wf.get_workspace_filter())
         self.assertEqual(workspace_predicate(), ("", {}))
 
@@ -39,7 +52,7 @@ class WorkspacePredicateTest(unittest.TestCase):
 
     def test_is_multi_workspace(self):
         set_workspace_filter(None)
-        self.assertTrue(is_multi_workspace())  # no filter → account-wide
+        self.assertFalse(is_multi_workspace())  # default is the app workspace
         set_workspace_filter({"mode": "include", "workspace_ids": ["1"]})
         self.assertFalse(is_multi_workspace())
         set_workspace_filter({"mode": "include", "workspace_ids": ["1", "2"]})
@@ -99,3 +112,26 @@ class GenieDrillDownTest(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DefaultScopeRouteTest(unittest.IsolatedAsyncioTestCase):
+    async def test_bare_get_and_explicit_all_have_distinct_scopes(self):
+        from server.routes import assess
+
+        async def run():
+            return {"scope": wf.get_workspace_filter()}
+
+        with patch("server.config.WORKSPACE_ID", "123"), \
+             patch.object(assess, "run_assessment", side_effect=run), \
+             patch.object(assess, "_cache_get", return_value=None), \
+             patch.object(assess, "_cache_set"):
+            default = await assess.assess_get(x_forwarded_access_token=None)
+            all_workspaces = await assess.assess_get(x_forwarded_access_token=None, workspace_mode="all")
+            saved_default = assess._run_scope(None, None, None)
+            saved_all = assess._run_scope({"mode": "all"}, None, None)
+        self.assertEqual(default["scope"], {"mode": "include", "workspace_ids": ["123"]})
+        self.assertIsNone(all_workspaces["scope"])
+        self.assertEqual(saved_default["workspace_ids"], ["123"])
+        self.assertEqual(saved_all["workspace_ids"], [])
+        self.assertNotEqual(saved_default, saved_all)
+        set_workspace_filter(None)

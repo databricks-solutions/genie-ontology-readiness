@@ -22,7 +22,7 @@ from server.pdf import (
     pdf_export_unavailable_response,
     render_pdf_response,
 )
-from server.workspace_filter import set_workspace_filter, set_catalog_scope, set_schema_scope
+from server.workspace_filter import set_workspace_filter, set_catalog_scope, set_schema_scope, resolve_workspace_filter
 from server.scope import normalize_scope
 from server import snapshots
 
@@ -41,13 +41,13 @@ _MAX_ASSESS_TITLE = 200
 
 
 class WorkspaceFilterModel(BaseModel):
-    mode: str = "include"  # "include" | "exclude"
+    mode: str = "include"  # "include" | "exclude" | "all"
     workspace_ids: list[str] = []
 
 
 class AssessRequest(BaseModel):
     # Which workspaces the activity-based signals (Genie/Adoption/lineage) should
-    # scope to. None / empty ids → all workspaces. Metastore-scoped pillars ignore it.
+    # scope to. None / empty ids → the app workspace; mode="all" opts out. Metastore-scoped pillars ignore it.
     workspace_filter: Optional[WorkspaceFilterModel] = None
     # Which catalogs the metadata pillars should assess. Empty → derive from the
     # selected workspaces' bindings (or enumerate all visible catalogs).
@@ -68,19 +68,20 @@ async def assess_get(
     """Quick technical-only assessment. Cached briefly. Not persisted.
 
     Optional ``?workspace_ids=<comma,sep>&workspace_mode=include|exclude`` scopes the
-    activity signals and ``?catalogs=<comma,sep>`` scopes the metadata pillars (mainly
+    activity signals (``workspace_mode=all`` explicitly includes all workspaces;
+    omitted/empty ids default to the app workspace). ``?catalogs=<comma,sep>`` scopes the metadata pillars (mainly
     for headless/testing; the UI uses the stream body). ``?schemas=<comma,sep>``
     further scopes those pillars when a single catalog is in scope."""
     set_user_token(x_forwarded_access_token)
     ids = [w.strip() for w in (workspace_ids or "").split(",") if w.strip()]
     cat_scope = [c.strip() for c in (catalogs or "").split(",") if c.strip()]
     sch_scope = [s.strip() for s in (schemas or "").split(",") if s.strip()]
-    set_workspace_filter({"mode": workspace_mode, "workspace_ids": ids} if ids else None)
+    set_workspace_filter({"mode": workspace_mode, "workspace_ids": ids})
     set_catalog_scope(cat_scope or None)
     set_schema_scope(sch_scope or None)
     # Only cache the SP-run result with no filter; a per-user (OBO) or filtered/scoped
     # run is scoped and must not be shared from the cache.
-    cacheable = not x_forwarded_access_token and not ids and not cat_scope and not sch_scope
+    cacheable = not x_forwarded_access_token and not ids and workspace_mode != "all" and not cat_scope and not sch_scope
     if cacheable:
         cached = _cache_get("assess:technical")
         if cached is not None:
@@ -104,7 +105,8 @@ def _run_scope(wsf: Optional[dict], cat_scope: Optional[list[str]], sch_scope: O
     catalogs > workspace bindings, captured by the workspace ids > ASSESS_CATALOGS >
     all), not the final readable-catalog list, which would change whenever a catalog
     is created."""
-    return normalize_scope(cat_scope, sch_scope, wsf, env_catalogs=ASSESS_CATALOGS)
+    resolved = resolve_workspace_filter(wsf)
+    return normalize_scope(cat_scope, sch_scope, resolved, env_catalogs=ASSESS_CATALOGS)
 
 
 # SSE responses must reach the browser as they are written, not buffered.
