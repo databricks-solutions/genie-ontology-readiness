@@ -18,7 +18,7 @@ class GenieAuditCountsTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_scopes_audit_scan_to_selected_workspaces_and_lookback(self):
         execute = AsyncMock(return_value=_counts_row(total=3, active=2, users=5, questions=40, dashboard=1))
-        set_workspace_filter({"mode": "include", "workspace_ids": ["1444828305810485"]})
+        set_workspace_filter({"mode": "include", "workspace_ids": ["111"]})
 
         with patch.object(probes, "execute_sql", execute):
             result = await probes._genie_audit_counts()
@@ -32,7 +32,7 @@ class GenieAuditCountsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(query.count("CAST(workspace_id AS STRING) IN (:wsf_0)"), 2)
         self.assertIn("event_date >= current_date() - INTERVAL 30 DAYS", query)
         self.assertIn("dashboard_embedded = 1", query)
-        self.assertEqual(execute.await_args.kwargs["parameters"], {"wsf_0": "1444828305810485"})
+        self.assertEqual(execute.await_args.kwargs["parameters"], {"wsf_0": "111"})
 
     async def test_derives_recency_days_from_last_active_date(self):
         three_days_ago = (datetime.date.today() - datetime.timedelta(days=3)).isoformat()
@@ -82,9 +82,9 @@ class GenieAuditRowsTest(unittest.IsolatedAsyncioTestCase):
         # The query COALESCEs the resolved name over the id; a space with no name in
         # the window falls back to its id (the row's `agent` == `space_id`). Each row
         # carries its agent type and 30-day conversation usage.
-        set_workspace_filter({"mode": "include", "workspace_ids": ["7474644235756678"]})  # single ws
+        set_workspace_filter({"mode": "include", "workspace_ids": ["222"]})  # single ws
         execute = AsyncMock(return_value=[
-            {"agent": "TD US Portfolio Assistant", "space_id": "01f1a", "events": "1158",
+            {"agent": "Portfolio Assistant", "space_id": "01f1a", "events": "1158",
              "questions": "42", "users": "7", "active_30d": 1, "dashboard_embedded": 0},
             {"agent": "01f1b", "space_id": "01f1b", "events": "5",
              "questions": "0", "users": "0", "active_30d": 0, "dashboard_embedded": 1},
@@ -97,14 +97,14 @@ class GenieAuditRowsTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("COALESCE(nm.space_name, a.space_id) AS agent", query)
         self.assertIn("request_params.space_id <> 'new'", query)  # drop the placeholder
         self.assertIn("dashboard_refs", query)  # classification source
-        self.assertEqual(rows[0], {"agent": "TD US Portfolio Assistant", "space_id": "01f1a",
+        self.assertEqual(rows[0], {"agent": "Portfolio Assistant", "space_id": "01f1a",
                                    "type": "Standalone", "questions": 42, "users": 7,
                                    "events": 1158, "active_30d": "Yes"})
         self.assertEqual(rows[1]["agent"], rows[1]["space_id"])    # fallback to id
         self.assertEqual(rows[1]["type"], "Dashboard-embedded")    # seen in a dashboard-genie response
 
     async def test_scopes_name_window_to_selected_workspaces(self):
-        set_workspace_filter({"mode": "include", "workspace_ids": ["7474644235756678"]})
+        set_workspace_filter({"mode": "include", "workspace_ids": ["222"]})
         execute = AsyncMock(return_value=[])
         with patch.object(probes, "execute_sql", execute):
             await probes._genie_audit_rows()
@@ -113,7 +113,7 @@ class GenieAuditRowsTest(unittest.IsolatedAsyncioTestCase):
         # The workspace predicate is applied to the names CTE, the dashboard-refs CTE,
         # and the activity scan.
         self.assertEqual(query.count("CAST(workspace_id AS STRING) IN (:wsf_0)"), 3)
-        self.assertEqual(execute.await_args.kwargs["parameters"], {"wsf_0": "7474644235756678"})
+        self.assertEqual(execute.await_args.kwargs["parameters"], {"wsf_0": "222"})
 
 
 def _drill_row(agent, space_id, **over):
