@@ -1,5 +1,6 @@
 """Lakebase connection: Provisioned (`database`) and Autoscaling (`postgres`) lakebase-db resources."""
 import asyncio
+import logging
 import os
 import ssl
 import time
@@ -517,6 +518,67 @@ class CredentialMintSdkTest(unittest.IsolatedAsyncioTestCase):
             token = await lc._fetch_db_credential()
         self.assertIsNone(token)
         client.assert_not_awaited()  # no client built, no mint attempted
+
+    async def test_sdk_debug_response_body_logging_cannot_leak_the_token(self):
+        # The real risk the aiohttp->SDK migration introduced: with the
+        # `databricks.sdk` logger at DEBUG, the SDK transport logs the full HTTP
+        # response body, and its redactor does NOT mask the credential `token`
+        # field. Simulate that transport log and assert the guard suppresses it.
+        SECRET = "dapi-leaky-token-from-sdk-transport-123"
+        sdk_logger = logging.getLogger("databricks.sdk")
+
+        def _generate(*args, **kwargs):
+            # Mimic databricks/sdk/_base_client.py::_record_request_log emitting the
+            # (unredacted) body on the databricks.sdk logger at DEBUG.
+            sdk_logger.debug('< {\n<   "token": "%s"\n< }', SECRET)
+            return types.SimpleNamespace(token=SECRET)
+
+        wc = MagicMock()
+        wc.postgres.generate_database_credential.side_effect = _generate
+
+        captured = []
+
+        class _Capture(logging.Handler):
+            def emit(self, record):
+                captured.append(record)
+
+        handler = _Capture()
+        prior_level, prior_propagate = sdk_logger.level, sdk_logger.propagate
+        sdk_logger.addHandler(handler)
+        sdk_logger.setLevel(logging.DEBUG)   # SDK debug logging ENABLED — the risky config
+        sdk_logger.propagate = False
+        try:
+            client, patches = self._patch(wc)
+            with patches[0], patches[1]:
+                token = await lc._fetch_db_credential(endpoint_name=EP)
+            # The guard restored the level it found (DEBUG) — not left muted at INFO.
+            self.assertEqual(sdk_logger.getEffectiveLevel(), logging.DEBUG)
+        finally:
+            sdk_logger.removeHandler(handler)
+            sdk_logger.setLevel(prior_level)
+            sdk_logger.propagate = prior_propagate
+
+        self.assertEqual(token, SECRET)  # the caller still receives the real token
+        self.assertEqual(captured, [])   # but the SDK's DEBUG body log was suppressed
+        for r in captured:
+            self.assertNotIn(SECRET, r.getMessage())
+
+    async def test_the_guard_restores_the_sdk_logger_level_on_exception(self):
+        sdk_logger = logging.getLogger("databricks.sdk")
+        wc = MagicMock()
+        wc.postgres.generate_database_credential.side_effect = RuntimeError("boom")
+
+        prior_level = sdk_logger.level
+        sdk_logger.setLevel(logging.DEBUG)
+        try:
+            client, patches = self._patch(wc)
+            with patches[0], patches[1]:
+                token = await lc._fetch_db_credential(endpoint_name=EP)
+            self.assertIsNone(token)  # the error degrades gracefully to None
+            # Even though the SDK call raised, the guard's finally restored DEBUG.
+            self.assertEqual(sdk_logger.getEffectiveLevel(), logging.DEBUG)
+        finally:
+            sdk_logger.setLevel(prior_level)
 
     async def test_no_log_record_ever_contains_the_token_material(self):
         SECRET = "dapi-super-secret-credential-material-xyz"

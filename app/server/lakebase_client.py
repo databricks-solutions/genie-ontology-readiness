@@ -7,7 +7,7 @@ import socket
 import ssl
 import uuid
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from typing import Optional
 
 from server.history_schema import LEGACY_SCHEMA
@@ -21,6 +21,37 @@ _pool = None
 # the timeout error below. Preserves the 10 s total budget the hand-rolled aiohttp
 # POST used; it bounds the mint call only, not the client construction.
 _CREDENTIAL_TIMEOUT_SECONDS = 10
+
+# The Databricks SDK transport logs full HTTP response bodies at DEBUG on this
+# logger (databricks/sdk/_base_client.py::_record_request_log), and its redactor
+# (databricks/sdk/logger/round_trip_logger.py::_mask) masks only a fixed set of
+# field names — NOT the credential-response ``token`` field — so a mint response
+# would write a LIVE Lakebase credential to the app log whenever this logger is at
+# DEBUG (CWE-532). The old raw-aiohttp path never logged the body. The body log is
+# gated solely by ``logger.isEnabledFor(DEBUG)`` and no Config knob disables it, so
+# the mint runs under _suppress_sdk_body_logging to keep the token out of the log.
+_SDK_LOGGER_NAME = "databricks.sdk"
+
+
+@contextmanager
+def _suppress_sdk_body_logging():
+    """Lift the ``databricks.sdk`` logger above DEBUG for the duration of the block,
+    so the SDK transport cannot DEBUG-log the (unredacted) credential response body.
+
+    Narrow and reversible: it only raises the level to INFO when DEBUG is currently
+    effective (higher-severity SDK logging keeps flowing), and the prior level is
+    ALWAYS restored in ``finally`` — including on exception — so nothing is muted
+    globally or beyond this call. Applied inside the worker-thread mint (not on the
+    event loop) so that even a mint whose ``asyncio.wait_for`` times out and orphans
+    its worker thread still suppresses a late response-body log."""
+    sdk_logger = logging.getLogger(_SDK_LOGGER_NAME)
+    previous_level = sdk_logger.level
+    try:
+        if sdk_logger.getEffectiveLevel() < logging.INFO:
+            sdk_logger.setLevel(logging.INFO)
+        yield
+    finally:
+        sdk_logger.setLevel(previous_level)
 
 
 def _credential_shape(credential) -> str:
@@ -61,16 +92,23 @@ async def _fetch_db_credential(instance_name: str = "", endpoint_name: str = "")
         if endpoint_name:
             resource = f"endpoint '{endpoint_name}'"
 
-            def _mint():
+            def _sdk_mint():
                 return wc.postgres.generate_database_credential(endpoint_name)
         else:
             resource = f"instance '{instance_name}'"
             request_id = str(uuid.uuid4())
 
-            def _mint():
+            def _sdk_mint():
                 return wc.database.generate_database_credential(
                     request_id=request_id, instance_names=[instance_name]
                 )
+
+        def _mint():
+            # Suppress the SDK's DEBUG response-body logging IN THIS WORKER THREAD,
+            # so the credential token can never leak to the log (CWE-532) even if a
+            # timeout orphans this thread after the event loop moved on.
+            with _suppress_sdk_body_logging():
+                return _sdk_mint()
 
         logger.info(f"Fetching SP-scoped Lakebase credential for {resource}")
 
