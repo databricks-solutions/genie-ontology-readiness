@@ -75,7 +75,8 @@ function LegacyBreakdown({ rows }: { rows: UcSchemaCount[] }) {
   );
 }
 
-type GenieCountKey = 'instructions' | 'sample_questions' | 'example_sqls' | 'functions' | 'benchmarks' | 'tables';
+type GenieCountKey = 'instructions' | 'sample_questions' | 'example_sqls' | 'functions' | 'benchmarks' | 'tables'
+  | 'filters_snippets' | 'expressions_snippets' | 'measures_snippets';
 const GENIE_COLS: { key: GenieCountKey; label: string }[] = [
   { key: 'instructions', label: 'Instructions' },
   { key: 'sample_questions', label: 'Sample Q' },
@@ -83,6 +84,9 @@ const GENIE_COLS: { key: GenieCountKey; label: string }[] = [
   { key: 'functions', label: 'Functions' },
   { key: 'benchmarks', label: 'Benchmarks' },
   { key: 'tables', label: 'Tables' },
+  { key: 'filters_snippets', label: 'Filter snippets' },
+  { key: 'expressions_snippets', label: 'Expression / dimension snippets' },
+  { key: 'measures_snippets', label: 'Measure snippets' },
 ];
 
 // Per-agent curation, read "where visible": reading an agent's curation detail needs

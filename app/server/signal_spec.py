@@ -709,6 +709,17 @@ GENIE_AGENTS = _index({
         {"id": "questions_30d", "label": "Questions (30d)", "value": "`questions_30d`"},
         {"id": "dashboard_embedded", "label": "Dashboard-embedded", "value": "`dashboard_embedded`",
          "when": "counted separately; not scored in this pillar"},
+        *[
+            {"id": f"{category}_snippets", "label": f"{label} snippets (not scored)",
+             "value": f"Per-agent `metrics.spaces[].{category}_snippets` count",
+             "when": ("Deferred serialized-space inspection, where visible (CAN_EDIT); diagnostic only, not scored. "
+                      "Count entries in instructions.sql_snippets." + category +
+                      " with a non-empty SQL string array (structural validation only, no SQL execution). "
+                      "Missing categories count as 0 in a readable definition; unreadable definitions are null / "
+                      "not assessed. No table coverage inferred. Cache and return counts only, never snippet SQL or values.")}
+            for category, label in (("filters", "Filter"), ("expressions", "Expression / dimension"),
+                                    ("measures", "Measure"))
+        ],
     ],
     "gaps": [
         {

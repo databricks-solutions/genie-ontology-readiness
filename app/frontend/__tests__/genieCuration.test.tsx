@@ -49,11 +49,13 @@ function geniePillar(spaces: GenieSpaceCuration[]): PillarScore {
 const readable: GenieSpaceCuration = {
   title: 'Sales Agent', readable: true, type: 'standalone',
   instructions: 3, sample_questions: 4, example_sqls: 2, functions: 0, benchmarks: 1, tables: 5,
+  filters_snippets: 6, expressions_snippets: 7, measures_snippets: 8,
 };
 const notReadable: GenieSpaceCuration = {
   title: 'Gated Agent', readable: false, type: 'standalone',
   instructions: null, sample_questions: null, example_sqls: null,
   functions: null, benchmarks: null, tables: null,
+  filters_snippets: null, expressions_snippets: null, measures_snippets: null,
 };
 
 describe('GenieSpacesTable (per-agent curation, where visible)', () => {
@@ -65,6 +67,11 @@ describe('GenieSpacesTable (per-agent curation, where visible)', () => {
     expect(html).toContain('Sales Agent');
     expect(html).toContain('>3<'); // instructions count shown
     expect(html).toContain('where visible');
+    expect(html).toContain('not scored');
+    for (const label of ['Filter snippets', 'Expression / dimension snippets', 'Measure snippets']) {
+      expect(html).toContain(label);
+    }
+    for (const count of [6, 7, 8]) expect(html).toContain(`>${count}<`);
   });
 
   it('labels "Standalone" as an absence-of-evidence default (not a positive marker)', () => {

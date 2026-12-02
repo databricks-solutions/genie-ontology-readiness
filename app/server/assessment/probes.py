@@ -1358,6 +1358,20 @@ def _count(serialized: dict, *path: str) -> int:
         return 0
 
 
+def _count_sql_snippets(serialized: dict, category: str) -> int:
+    """Validate SQL string-array shape only; never execute or retain snippet SQL."""
+    instructions = serialized.get("instructions")
+    snippets = instructions.get("sql_snippets") if isinstance(instructions, dict) else None
+    entries = snippets.get(category) if isinstance(snippets, dict) else None
+    if not isinstance(entries, list):
+        return 0
+    return sum(
+        1 for entry in entries
+        if isinstance(entry, dict) and isinstance(entry.get("sql"), list)
+        and entry["sql"] and all(isinstance(line, str) and line.strip() for line in entry["sql"])
+    )
+
+
 def _serialized_counts(data: dict, sid: str, title: str) -> tuple[str, dict | None]:
     """Parse a genie-spaces GET body into curation counts (pure; no I/O, so the
     missing/malformed-payload degradation is unit-testable).
@@ -1385,6 +1399,8 @@ def _serialized_counts(data: dict, sid: str, title: str) -> tuple[str, dict | No
         "functions": _count(ss, "instructions", "sql_functions"),
         "benchmarks": _count(ss, "benchmarks", "questions"),
         "tables": _count(ss, "data_sources", "tables"),
+        **{f"{category}_snippets": _count_sql_snippets(ss, category)
+           for category in ("filters", "expressions", "measures")},
     }
 
 
@@ -1684,7 +1700,8 @@ def _curation_not_readable(title: str) -> dict:
     for a standalone agent whose serialized space the app can't fetch (#24)."""
     return {"title": title, "readable": False, "type": "standalone",
             "instructions": None, "sample_questions": None, "example_sqls": None,
-            "functions": None, "benchmarks": None, "tables": None}
+            "functions": None, "benchmarks": None, "tables": None,
+            "filters_snippets": None, "expressions_snippets": None, "measures_snippets": None}
 
 
 async def _genie_curation(standalone_rows: list[dict]) -> list[dict]:
@@ -1724,6 +1741,8 @@ async def _genie_curation(standalone_rows: list[dict]) -> list[dict]:
                 "functions": data["functions"],
                 "benchmarks": data["benchmarks"],
                 "tables": data["tables"],
+                **{f"{category}_snippets": data[f"{category}_snippets"]
+                   for category in ("filters", "expressions", "measures")},
             }
         return _curation_not_readable(title)
 
