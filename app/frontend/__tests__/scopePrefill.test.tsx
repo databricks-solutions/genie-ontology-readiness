@@ -260,7 +260,7 @@ describe('New-assessment scope prefill (stale / out-of-order responses)', () => 
 });
 
 describe('New-assessment scope prefill (freeze scope editing during restore)', () => {
-  it('disables the catalog picker, New, and Run through both restore phases, then re-enables them', async () => {
+  it('disables the catalog + schema pickers, New, and Run through both restore phases, then re-enables them', async () => {
     manual = true;
     mount([snapshot(9, { catalogs: ['sales'], schemas: ['orders'], workspace_mode: 'include', workspace_ids: ['1'] })]);
     await waitFor(() => expect(catalogCalls.length).toBe(1));
@@ -269,17 +269,20 @@ describe('New-assessment scope prefill (freeze scope editing during restore)', (
     await loadSnapshotRow(9);
     fireEvent.click(newButtons()[0]);
 
-    // Catalog-restore phase: scope editing + New + Run are all frozen.
+    // Catalog-restore phase: scope editing (catalog + schema) + New + Run all frozen.
     await waitFor(() => expect(screen.getByTestId('prefill-restoring')).toBeTruthy());
     expect(catalogTrigger().disabled).toBe(true);
+    expect(schemaTrigger().disabled).toBe(true);
     expect(newButtons().every((b) => b.disabled)).toBe(true);
     expect(runButton().disabled).toBe(true);
 
-    // Resolve catalogs → enter the schema-restore phase: still frozen.
+    // Resolve catalogs → enter the schema-restore phase (single catalog selected):
+    // the schema picker is frozen by `prefilling`, not merely locked, and stays so.
     await waitFor(() => expect(catalogCalls.length).toBe(2));
     catalogCalls[1].resolve(catalogData);
     await waitFor(() => expect(schemaCalls.length).toBe(1));
     expect(catalogTrigger().disabled).toBe(true);
+    expect(schemaTrigger().disabled).toBe(true);
     expect(newButtons().every((b) => b.disabled)).toBe(true);
     expect(runButton().disabled).toBe(true);
 
@@ -287,6 +290,7 @@ describe('New-assessment scope prefill (freeze scope editing during restore)', (
     schemaCalls[0].resolve(schemaData.sales);
     await waitFor(() => expect(runButton().disabled).toBe(false));
     expect(catalogTrigger().disabled).toBe(false);
+    expect(schemaTrigger().disabled).toBe(false);
     expect(newButtons().some((b) => !b.disabled)).toBe(true);
     expect(screen.queryByTestId('prefill-restoring')).toBeNull();
     expect(schemaTrigger().textContent).toMatch(/orders/);
@@ -320,9 +324,14 @@ describe('New-assessment scope prefill (freeze scope editing during restore)', (
     await waitFor(() => expect(screen.getByTestId('history-scope')).toBeTruthy());
     await loadSnapshotRow(9);
     fireEvent.click(newButtons()[0]);
-    await waitFor(() => expect(catalogTrigger().textContent).toMatch(/2 of 2 catalogs/));
+    // Both catalogs selected renders as "All 2 catalogs" (every-catalog summary).
+    await waitFor(() => expect(catalogTrigger().textContent).toMatch(/All 2 catalogs/));
     await waitFor(() => expect(runButton().disabled).toBe(false));
     expect(screen.queryByTestId('prefill-restoring')).toBeNull();
+    // Open the picker to confirm this is both explicitly selected (not the empty = all
+    // default): the dropdown reports "2 selected", not "assessing all".
+    fireEvent.click(catalogTrigger());
+    expect(screen.getByText(/2 selected/)).toBeTruthy();
   });
 });
 
@@ -344,10 +353,44 @@ describe('Schema request supersede (non-prefill catalog switching)', () => {
     fireEvent.click(screen.getByRole('button', { name: /^main$/i })); // → [main]
     await waitFor(() => expect(schemaCalls.length).toBe(2));
 
-    // The stale 'sales' response resolves first; it must NOT overwrite 'main'.
-    schemaCalls[0].resolve(schemaData.sales); // sales: 2 schemas
+    // Resolve the CURRENT ('main') request first so 'main' schemas land, THEN let the
+    // stale 'sales' response arrive late: the generation guard must drop it so it can't
+    // overwrite 'main'. (Resolving stale-first would pass even without the guard.)
     schemaCalls[1].resolve({ schemas: [{ name: 'events' }], available: true }); // main: 1 schema
     await waitFor(() => expect(schemaTrigger().textContent).toMatch(/All 1 schemas/));
+    schemaCalls[0].resolve(schemaData.sales); // sales: 2 schemas — stale, must be ignored
+    // Give the late resolution a chance to (wrongly) apply, then assert it did not.
+    await Promise.resolve();
+    expect(schemaTrigger().textContent).toMatch(/All 1 schemas/);
     expect(schemaTrigger().textContent).not.toMatch(/All 2 schemas/);
+  });
+});
+
+describe('Ordinary New does not strand an in-flight option fetch', () => {
+  it('(a) New from idle with a pending /catalogs still populates the picker', async () => {
+    manual = true;
+    mount([]); // idle, no history, no restore active
+    await waitFor(() => expect(catalogCalls.length).toBe(1)); // mount /catalogs pending
+    // New from idle: no restore is active, so it must neither invalidate the in-flight
+    // fetch (no generation bump) nor start a replacement request.
+    fireEvent.click(newButtons()[0]);
+    expect(catalogCalls.length).toBe(1);
+    // The original /catalogs response lands and populates the picker (no stuck loading).
+    catalogCalls[0].resolve(catalogData);
+    await waitFor(() => expect(catalogTrigger().textContent).toMatch(/All 2 catalogs/));
+    expect(catalogTrigger().textContent).not.toMatch(/Loading/);
+  });
+
+  it('(b) New from a null-scope snapshot with a pending /catalogs still populates the picker', async () => {
+    manual = true;
+    mount([snapshot(9, null)]); // snapshot predates recorded scopes
+    await waitFor(() => expect(catalogCalls.length).toBe(1)); // mount /catalogs pending
+    await waitFor(() => expect(screen.getByTestId('history-scope')).toBeTruthy());
+    await loadSnapshotRow(9); // load it (does not depend on /catalogs)
+    fireEvent.click(newButtons()[0]); // null scope → no restore → cancelPrefill is a no-op
+    expect(catalogCalls.length).toBe(1); // in-flight fetch not invalidated, no new request
+    catalogCalls[0].resolve(catalogData);
+    await waitFor(() => expect(catalogTrigger().textContent).toMatch(/All 2 catalogs/));
+    expect(catalogTrigger().textContent).not.toMatch(/Loading/);
   });
 });

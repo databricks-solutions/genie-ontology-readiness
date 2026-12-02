@@ -289,9 +289,12 @@ export default function Scorecard({
   // finishes or fails so a run can't go out broader than the recorded scope (#175).
   const [prefilling, setPrefilling] = useState(false);
   // Cancel any in-flight restore: forget the plan, invalidate pending catalog/schema
-  // responses (bump both generations), and ungate Run. Idempotent — safe to call on
-  // every New-assessment and whenever a restore must be abandoned.
+  // responses (bump both generations), and ungate Run. Idempotent and a NO-OP when no
+  // restore is active — otherwise it would bump the generation guards and strand the
+  // ordinary in-flight /catalogs (or /schemas) option fetch, whose response would then
+  // be discarded with no replacement request, leaving the picker stuck loading.
   function cancelPrefill() {
+    if (!pendingPrefillRef.current && !prefilling) return;
     pendingPrefillRef.current = null;
     catGenRef.current++;
     schemaGenRef.current++;
