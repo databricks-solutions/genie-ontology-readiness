@@ -103,6 +103,26 @@ async def run_obo_with_sp_fallback(
         if record is not None:
             record(label)
 
+    async def _attempt_sp(obo_err: Optional[BaseException] = None) -> T:
+        """Run the SP attempt and translate its failure consistently.
+
+        With ``sp_unavailable`` set (the Genie path), ONLY an authorization failure
+        (401/403 under Genie's predicate) maps to that error — matching the old
+        ``_post_with_identity``, which raised ``GenieIdentityUnavailable`` only when
+        the LAST identity was rejected 401/403 and let every other error (500,
+        timeout, …) propagate as its own exception. Without ``sp_unavailable`` (the
+        SQL path) the SP error propagates unchanged, chained from the OBO error when
+        the SP was a fallback. ``obo_err`` is the preceding OBO denial, if any — used
+        as the exception ``__cause__`` so it stays visible in the traceback."""
+        try:
+            return await attempt(True)
+        except Exception as sp_err:
+            if sp_unavailable is not None and authz_error(sp_err):
+                raise sp_unavailable() from (obo_err or sp_err)
+            if obo_err is not None:
+                raise sp_err from obo_err
+            raise
+
     # Override: SP only, no OBO attempt. Either the per-call override (force_sp) or
     # the deploy-time FORCE_SP knob (SP-only mode for the whole app). Recorded
     # before the attempt, so even a failed forced read keeps its attribution. When
@@ -112,14 +132,14 @@ async def run_obo_with_sp_fallback(
         if not allow_sp_fallback:
             raise sp_unavailable() if sp_unavailable else RuntimeError("no identity available")
         _record("sp_forced_env" if FORCE_SP else "sp_forced_call")
-        return await attempt(True)
+        return await _attempt_sp()
 
     # No forwarded viewer token → nothing to run OBO as; go straight to the SP.
     if not get_user_token():
         if not allow_sp_fallback:
             raise sp_unavailable() if sp_unavailable else RuntimeError("no identity available")
         _record("sp_no_token")
-        return await attempt(True)
+        return await _attempt_sp()
 
     # Default: try OBO (as the viewer). Fall back to the SP only when the failure
     # looks like an AUTHORIZATION gap (the case the SP can actually cover). Other
@@ -137,15 +157,7 @@ async def run_obo_with_sp_fallback(
                 raise sp_unavailable() from obo_err
             raise
         logger.warning(f"OBO read denied ({str(obo_err)[:160]}); falling back to app SP")
-        try:
-            sp_result = await attempt(True)
-        except Exception as sp_err:
-            # The SP fallback failed too (neither the viewer nor the app SP can
-            # read this). Chain the original OBO denial so it stays visible in the
-            # traceback. Do NOT record an identity: the read was served by no one.
-            if sp_unavailable:
-                raise sp_unavailable() from obo_err
-            raise sp_err from obo_err
+        sp_result = await _attempt_sp(obo_err)
         # Record the fallback only once the SP has actually served the read.
         _record("sp_fallback")
         return sp_result

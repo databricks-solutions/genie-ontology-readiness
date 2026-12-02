@@ -44,10 +44,15 @@ class RunOboWithSpFallbackTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.labels = []
         self.calls = []
+        # Snapshot of the recorded labels AT THE MOMENT each attempt was invoked,
+        # keyed by force_sp — lets tests assert attribution *timing*, not just the
+        # final label (forced/no-token record BEFORE the attempt; obo/fallback AFTER).
+        self.labels_at_call = []
 
     def _attempt_factory(self, *, obo_result=None, obo_exc=None, sp_result="SP", sp_exc=None):
         async def attempt(force_sp):
             self.calls.append(force_sp)
+            self.labels_at_call.append((force_sp, list(self.labels)))
             if force_sp:
                 if sp_exc is not None:
                     raise sp_exc
@@ -67,6 +72,8 @@ class RunOboWithSpFallbackTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(out, "SP")
         self.assertEqual(self.calls, [True])
         self.assertEqual(self.labels, ["sp_forced_call"])
+        # Attribution TIMING: the forced label is recorded BEFORE the SP attempt runs.
+        self.assertEqual(self.labels_at_call, [(True, ["sp_forced_call"])])
 
     async def test_force_sp_env_records_forced_env(self):
         with patch.object(identity, "FORCE_SP", True):
@@ -81,6 +88,8 @@ class RunOboWithSpFallbackTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(out, "SP")
         self.assertEqual(self.calls, [True])
         self.assertEqual(self.labels, ["sp_no_token"])
+        # Recorded BEFORE the SP attempt runs (so a failed forced/no-token read keeps it).
+        self.assertEqual(self.labels_at_call, [(True, ["sp_no_token"])])
 
     async def test_obo_success_records_obo(self):
         with patch.object(identity, "FORCE_SP", False), \
@@ -89,6 +98,8 @@ class RunOboWithSpFallbackTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(out, "OBO")
         self.assertEqual(self.calls, [False])
         self.assertEqual(self.labels, ["obo"])
+        # "obo" is recorded only AFTER the OBO read succeeds (nothing yet at call time).
+        self.assertEqual(self.labels_at_call, [(False, [])])
 
     async def test_obo_authz_error_falls_back_to_sp_and_records_fallback(self):
         with patch.object(identity, "FORCE_SP", False), \
@@ -97,6 +108,9 @@ class RunOboWithSpFallbackTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(out, "SP")
         self.assertEqual(self.calls, [False, True])  # OBO then SP
         self.assertEqual(self.labels, ["sp_fallback"])  # recorded only after SP served
+        # Attribution TIMING: at BOTH the OBO and the SP attempt nothing was recorded
+        # yet — "sp_fallback" lands only AFTER the SP actually serves the read.
+        self.assertEqual(self.labels_at_call, [(False, []), (True, [])])
 
     async def test_obo_non_authz_error_is_reraised_without_fallback(self):
         with patch.object(identity, "FORCE_SP", False), \
@@ -116,6 +130,8 @@ class RunOboWithSpFallbackTest(unittest.IsolatedAsyncioTestCase):
         self.assertIs(ctx.exception, sp)
         self.assertIs(ctx.exception.__cause__, obo)  # OBO denial stays visible
         self.assertEqual(self.labels, [])  # served by no one → no attribution
+        # Neither attempt saw a recorded label — nothing is attributed on either try.
+        self.assertEqual(self.labels_at_call, [(False, []), (True, [])])
 
     async def test_custom_authz_predicate_is_used(self):
         # A predicate that treats nothing as authz → an OBO error is re-raised, no fallback.

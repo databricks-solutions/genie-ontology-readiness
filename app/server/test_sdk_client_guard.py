@@ -71,20 +71,30 @@ class SuppressGuardRefcountTest(unittest.TestCase):
         self.addCleanup(sdk_logger.setLevel, prev)
         sdk_logger.setLevel(logging.DEBUG)
 
-        start = threading.Barrier(5)
+        n = 5
+        # Every thread must be INSIDE its guarded body simultaneously (refcount == n)
+        # before any exits — so this genuinely exercises concurrent refcount > 1, not a
+        # sequence of non-overlapping enter/exit pairs.
+        all_inside = threading.Barrier(n, timeout=5)
         seen = []
+        peak = {"count": 0}
+        lock = threading.Lock()
 
         def worker():
-            start.wait()
             with sdk_client._suppress_sdk_body_logging():
+                with lock:
+                    peak["count"] = max(peak["count"], sdk_client._sdk_log_state["count"])
                 seen.append(sdk_logger.getEffectiveLevel())
+                all_inside.wait()  # hold the guard open until all n are inside
 
-        threads = [threading.Thread(target=worker) for _ in range(5)]
+        threads = [threading.Thread(target=worker) for _ in range(n)]
         for t in threads:
             t.start()
         for t in threads:
             t.join()
+        self.assertEqual(len(seen), n)
         self.assertTrue(all(lvl >= logging.INFO for lvl in seen))
+        self.assertEqual(peak["count"], n)  # all n guards were held open at once
         self.assertEqual(sdk_logger.level, logging.DEBUG)  # restored after the last exit
 
 

@@ -486,6 +486,79 @@ class GenieFallbackTest(unittest.IsolatedAsyncioTestCase):
                 await genie_client._post_with_identity("/p", {})
         self.assertEqual(seen, ["obo"])  # a 500 is not retried as the SP
 
+    # --- Regression: SP error classification must be 401/403-ONLY (cross-review #184) --
+    async def test_no_token_sp_rejected_raises_identity_unavailable(self):
+        # (a) No viewer token, SP-only, SP returns 403 → the OLD walk raised
+        # GenieIdentityUnavailable (last identity 401/403); the raw SDK error must NOT escape.
+        from server import genie_client, identity as identity_mod
+        seen: list = []
+        with patch.object(identity_mod, "get_user_token", lambda: None), \
+             patch.object(identity_mod, "FORCE_SP", False), \
+             patch.object(genie_client, "GENIE_ALLOW_SP_FALLBACK", True), \
+             patch.object(genie_client, "workspace_client", self._builder([403], seen)):
+            with self.assertRaises(genie_client.GenieIdentityUnavailable):
+                await genie_client._post_with_identity("/p", {})
+        self.assertEqual(seen, ["service_principal"])
+
+    async def test_no_token_sp_non_authz_error_propagates_raw(self):
+        # (a') No viewer token, SP returns 500 → a non-401/403 must propagate as its
+        # own exception, NOT be masked as GenieIdentityUnavailable.
+        from databricks.sdk.errors import InternalError
+        from server import genie_client, identity as identity_mod
+        seen: list = []
+        with patch.object(identity_mod, "get_user_token", lambda: None), \
+             patch.object(identity_mod, "FORCE_SP", False), \
+             patch.object(genie_client, "GENIE_ALLOW_SP_FALLBACK", True), \
+             patch.object(genie_client, "workspace_client", self._builder([500], seen)):
+            with self.assertRaises(InternalError):
+                await genie_client._post_with_identity("/p", {})
+        self.assertEqual(seen, ["service_principal"])
+
+    async def test_obo_denied_then_sp_non_authz_error_propagates_raw(self):
+        # (b) OBO 403 then SP 500 → the OLD code raised a generic "Genie API error (500)",
+        # NOT GenieIdentityUnavailable. The SP 500 must propagate, not be re-mapped.
+        from databricks.sdk.errors import InternalError
+        from server import genie_client, identity as identity_mod
+        seen: list = []
+        with patch.object(identity_mod, "get_user_token", lambda: "viewer-token"), \
+             patch.object(identity_mod, "FORCE_SP", False), \
+             patch.object(genie_client, "GENIE_ALLOW_SP_FALLBACK", True), \
+             patch.object(genie_client, "workspace_client", self._builder([403, 500], seen)):
+            with self.assertRaises(InternalError):
+                await genie_client._post_with_identity("/p", {})
+        self.assertEqual(seen, ["obo", "service_principal"])
+
+    async def test_obo_denied_then_sp_also_denied_raises_identity_unavailable(self):
+        # (b') OBO 403 then SP 401 → both identities rejected 401/403 → GenieIdentityUnavailable.
+        from server import genie_client, identity as identity_mod
+        seen: list = []
+        with patch.object(identity_mod, "get_user_token", lambda: "viewer-token"), \
+             patch.object(identity_mod, "FORCE_SP", False), \
+             patch.object(genie_client, "GENIE_ALLOW_SP_FALLBACK", True), \
+             patch.object(genie_client, "workspace_client", self._builder([403, 401], seen)):
+            with self.assertRaises(genie_client.GenieIdentityUnavailable):
+                await genie_client._post_with_identity("/p", {})
+        self.assertEqual(seen, ["obo", "service_principal"])
+
+    async def test_genie_client_applies_per_request_timeout_bound(self):
+        # The Genie SDK client must carry an explicit per-request HTTP timeout
+        # (restored after the cross-review): otherwise a stalled upstream pins a worker.
+        from server import genie_client, identity as identity_mod
+        seen_kwargs: list = []
+
+        async def build(force_sp=False, **kwargs):
+            seen_kwargs.append(kwargs)
+            return GenieFallbackTest._FakeWC(GenieFallbackTest._FakeApi([200], [], "obo"))
+
+        with patch.object(identity_mod, "get_user_token", lambda: "viewer-token"), \
+             patch.object(identity_mod, "FORCE_SP", False), \
+             patch.object(genie_client, "GENIE_ALLOW_SP_FALLBACK", True), \
+             patch.object(genie_client, "workspace_client", build):
+            await genie_client._post_with_identity("/p", {})
+        self.assertTrue(seen_kwargs)
+        self.assertEqual(seen_kwargs[0].get("http_timeout_seconds"),
+                         genie_client._GENIE_HTTP_TIMEOUT_SECONDS)
+
 
 class ProbeFailureNoteTest(unittest.TestCase):
     """CWE-209 — a probe's note is returned to the browser AND persisted inside

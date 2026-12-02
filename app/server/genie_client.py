@@ -45,6 +45,13 @@ _QUESTION_DIGEST_LEN = 12
 _GENIE_POLL_TIMEOUT_SECONDS = 90
 _GENIE_POLL_INTERVAL_SECONDS = 2
 
+# Per-request HTTP timeout for the Genie SDK client. The old aiohttp path bounded each
+# call at connect=10 s / sock_read=60 s; the SDK exposes a single per-request timeout,
+# so use the dominant 60 s read bound. Without this the client would fall back to the
+# factory default and a stalled Genie upstream could pin a worker/connection (CWE-400);
+# the 2 s poll interval + 90 s loop counter are NOT a per-request limit.
+_GENIE_HTTP_TIMEOUT_SECONDS = 60
+
 
 def _question_ref(content: str) -> str:
     """A short, stable, non-reversible reference for one question."""
@@ -94,7 +101,7 @@ async def _post_with_identity(path: str, payload: dict) -> tuple[dict, object, s
     holder: dict = {}
 
     async def attempt(force_sp: bool) -> dict:
-        wc = await workspace_client(force_sp=force_sp)
+        wc = await workspace_client(force_sp=force_sp, http_timeout_seconds=_GENIE_HTTP_TIMEOUT_SECONDS)
         holder["wc"] = wc
         holder["identity"] = "service_principal" if force_sp else "obo"
         return await _genie_do(wc, "POST", path, body=payload)
