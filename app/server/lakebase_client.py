@@ -5,13 +5,12 @@ import time
 import logging
 import socket
 import ssl
+import threading
 import uuid
 import asyncio
-import aiohttp
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from typing import Optional
 
-from server.user_agent import with_ua
 from server.history_schema import LEGACY_SCHEMA
 
 logger = logging.getLogger(__name__)
@@ -19,74 +18,133 @@ logger = logging.getLogger(__name__)
 # Will be set during app lifespan
 _pool = None
 
+# How long a single credential mint may take (TCP, TLS, auth) before it surfaces as
+# the timeout error below. Preserves the 10 s total budget the hand-rolled aiohttp
+# POST used; it bounds the mint call only, not the client construction.
+_CREDENTIAL_TIMEOUT_SECONDS = 10
+
+# The Databricks SDK transport logs full HTTP response bodies at DEBUG on this
+# logger (databricks/sdk/_base_client.py::_record_request_log), and its redactor
+# (databricks/sdk/logger/round_trip_logger.py::_mask) masks only a fixed set of
+# field names — NOT the credential-response ``token`` field — so a mint response
+# would write a LIVE Lakebase credential to the app log whenever this logger is at
+# DEBUG (CWE-532). The old raw-aiohttp path never logged the body. The body log is
+# gated solely by ``logger.isEnabledFor(DEBUG)`` and no Config knob disables it, so
+# the mint runs under _suppress_sdk_body_logging to keep the token out of the log.
+_SDK_LOGGER_NAME = "databricks.sdk"
+
+# Reference-counted suppression state, guarded by a lock because credential mints
+# CAN overlap (multiple users, concurrent credential refreshes) and each runs the
+# guard in its own worker thread. The lock serializes the enter/exit bookkeeping so
+# the ``databricks.sdk`` level is lifted exactly once (on the first active mint) and
+# restored exactly once to its ORIGINAL value (after the last concurrent mint
+# exits) — never lifted mid-overlap, never left permanently changed. Without the
+# refcount, one mint restoring on exit would un-suppress the logger while another
+# mint is still in flight (leaking its token) and could strand the level at INFO.
+_sdk_log_lock = threading.Lock()
+_sdk_log_state = {"count": 0, "saved_level": logging.NOTSET}
+
+
+@contextmanager
+def _suppress_sdk_body_logging():
+    """Keep the ``databricks.sdk`` logger above DEBUG while ANY credential mint is
+    active, so the SDK transport cannot DEBUG-log the (unredacted) credential
+    response body — concurrency-safe across overlapping mints.
+
+    Reference-counted under ``_sdk_log_lock``: the first concurrent entrant records
+    the current level and (only if DEBUG is effective) raises it to INFO; the last
+    to exit restores that saved level. The restore in ``finally`` runs even on
+    exception. Higher-severity SDK logging keeps flowing and the logger is never
+    muted globally or left modified past the final mint. Applied inside the
+    worker-thread mint (not on the event loop) so that even a mint whose
+    ``asyncio.wait_for`` times out and orphans its worker thread still suppresses a
+    late response-body log."""
+    sdk_logger = logging.getLogger(_SDK_LOGGER_NAME)
+    with _sdk_log_lock:
+        if _sdk_log_state["count"] == 0:
+            _sdk_log_state["saved_level"] = sdk_logger.level
+            if sdk_logger.getEffectiveLevel() < logging.INFO:
+                sdk_logger.setLevel(logging.INFO)
+        _sdk_log_state["count"] += 1
+    try:
+        yield
+    finally:
+        with _sdk_log_lock:
+            _sdk_log_state["count"] -= 1
+            if _sdk_log_state["count"] == 0:
+                sdk_logger.setLevel(_sdk_log_state["saved_level"])
+
+
+def _credential_shape(credential) -> str:
+    """A non-sensitive description of a credential response for logging: the field
+    NAMES present, never any value. The token in a credentials response is live
+    secret material, and logging the body verbatim wrote a secret to the app log
+    (CWE-532); this only ever exposes key names / the type name."""
+    try:
+        fields = credential.as_dict()
+        if isinstance(fields, dict):
+            return str(sorted(fields.keys()))
+    except Exception:
+        pass
+    return type(credential).__name__
+
 
 async def _fetch_db_credential(instance_name: str = "", endpoint_name: str = "") -> Optional[str]:
-    """Fetch a Lakebase database credential from the Databricks API.
+    """Fetch a Lakebase database credential via the Databricks SDK.
 
-    Autoscaling uses POST /api/2.0/postgres/credentials with an endpoint resource
-    name. Provisioned Lakebase uses POST /api/2.0/database/credentials with an
-    instance name. Both calls use the app service principal credentials.
+    Autoscaling uses ``w.postgres.generate_database_credential(endpoint)`` with an
+    endpoint resource name. Provisioned Lakebase uses
+    ``w.database.generate_database_credential(request_id, instance_names)`` with an
+    instance name. Both run **SP-only** (``force_sp=True``, no OBO attempt) because
+    the app service principal owns the Postgres role.
 
     The returned token is typically valid for ~60 minutes.
     """
-    from server.config import get_workspace_host, get_auth_headers
+    from server.sdk_client import async_call, workspace_client
 
     if not endpoint_name and not instance_name:
         logger.warning("_fetch_db_credential: endpoint_name and instance_name are empty")
         return None
 
     try:
-        host = get_workspace_host()
-        if not host:
-            logger.warning("_fetch_db_credential: could not resolve workspace host")
-            return None
-
-        # Use SP credentials (force_sp=True) since the SP owns the Postgres role
-        auth_headers = get_auth_headers(force_sp=True)
-        if not auth_headers:
-            logger.warning("_fetch_db_credential: could not obtain auth headers")
-            return None
+        # SP-only (force_sp=True): the SP owns the Postgres role; never attempt OBO.
+        wc = await workspace_client(force_sp=True)
 
         if endpoint_name:
-            url = f"{host}/api/2.0/postgres/credentials"
-            payload = {"endpoint": endpoint_name}
             resource = f"endpoint '{endpoint_name}'"
-        else:
-            url = f"{host}/api/2.0/database/credentials"
-            payload = {
-                "request_id": str(uuid.uuid4()),
-                "instance_names": [instance_name],
-            }
-            resource = f"instance '{instance_name}'"
 
-        headers = {
-            **auth_headers,
-            "Content-Type": "application/json",
-        }
+            def _sdk_mint():
+                return wc.postgres.generate_database_credential(endpoint_name)
+        else:
+            resource = f"instance '{instance_name}'"
+            request_id = str(uuid.uuid4())
+
+            def _sdk_mint():
+                return wc.database.generate_database_credential(
+                    request_id=request_id, instance_names=[instance_name]
+                )
+
+        def _mint():
+            # Suppress the SDK's DEBUG response-body logging IN THIS WORKER THREAD,
+            # so the credential token can never leak to the log (CWE-532) even if a
+            # timeout orphans this thread after the event loop moved on.
+            with _suppress_sdk_body_logging():
+                return _sdk_mint()
 
         logger.info(f"Fetching SP-scoped Lakebase credential for {resource}")
 
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10), headers=with_ua()) as session:
-            async with session.post(url, json=payload, headers=headers) as response:
-                if response.status != 200:
-                    error_text = await response.text()
-                    logger.warning(
-                        f"Failed to fetch Lakebase credential (status {response.status}): {error_text[:200]}"
-                    )
-                    return None
+        # Run the synchronous SDK call off the event loop, bounded to the same total
+        # budget the aiohttp POST used; a timeout surfaces as asyncio.TimeoutError below.
+        credential = await asyncio.wait_for(async_call(_mint), timeout=_CREDENTIAL_TIMEOUT_SECONDS)
+        token = getattr(credential, "token", None)
+        if not token:
+            # Log the response SHAPE only — never the credential body (CWE-532).
+            logger.warning("No token in Lakebase credential response (shape: %s)",
+                           _credential_shape(credential))
+            return None
 
-                resp_json = await response.json()
-                token = resp_json.get("token")
-                if not token:
-                    # Log the response SHAPE only. The body of a credentials
-                    # response is credential material by definition, and logging
-                    # it verbatim wrote a live secret to the app log (CWE-532).
-                    logger.warning("No token in Lakebase credential response (keys: %s)",
-                                   sorted(resp_json.keys()) if isinstance(resp_json, dict) else type(resp_json).__name__)
-                    return None
-
-                logger.info("Successfully obtained instance-scoped Lakebase credential")
-                return token
+        logger.info("Successfully obtained instance-scoped Lakebase credential")
+        return token
 
     except asyncio.TimeoutError:
         logger.warning("Timeout fetching Lakebase credential")

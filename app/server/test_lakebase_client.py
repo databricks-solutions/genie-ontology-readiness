@@ -1,7 +1,9 @@
 """Lakebase connection: Provisioned (`database`) and Autoscaling (`postgres`) lakebase-db resources."""
 import asyncio
+import logging
 import os
 import ssl
+import threading
 import time
 import types
 import unittest
@@ -420,6 +422,247 @@ class PoolStartRetryTest(unittest.TestCase):
             self.assertIsNone(lc._pool)
             self.assertIsNone(lc._TARGET)
             self.assertEqual(e.create_pool.await_count, 3)
+
+
+class CredentialMintSdkTest(unittest.IsolatedAsyncioTestCase):
+    """The SDK-based, SP-only credential mint (``_fetch_db_credential``).
+
+    The rest of the module patches ``_fetch_db_credential`` wholesale; these tests
+    exercise the real SDK transport by faking ``server.sdk_client`` instead."""
+
+    INSTANCE = "ontos-lakebase"
+
+    @staticmethod
+    def _wc(token="tok"):
+        """A fake WorkspaceClient whose both credential APIs return ``token``."""
+        wc = MagicMock()
+        cred = types.SimpleNamespace(token=token)
+        wc.postgres.generate_database_credential.return_value = cred
+        wc.database.generate_database_credential.return_value = cred
+        return wc
+
+    @staticmethod
+    def _passthrough_async_call():
+        async def _call(fn, *args, **kwargs):  # mirrors sdk_client.async_call's contract
+            return fn(*args, **kwargs)
+        return _call
+
+    def _patch(self, wc, async_call=None):
+        client = AsyncMock(return_value=wc)
+        return client, [
+            patch("server.sdk_client.workspace_client", client),
+            patch("server.sdk_client.async_call", async_call or self._passthrough_async_call()),
+        ]
+
+    async def test_autoscaling_path_calls_postgres_generate_with_the_endpoint(self):
+        wc = self._wc()
+        client, patches = self._patch(wc)
+        with patches[0], patches[1]:
+            token = await lc._fetch_db_credential(endpoint_name=EP)
+        self.assertEqual(token, "tok")
+        wc.postgres.generate_database_credential.assert_called_once_with(EP)
+        wc.database.generate_database_credential.assert_not_called()
+
+    async def test_provisioned_path_calls_database_generate_with_instance_names(self):
+        wc = self._wc()
+        client, patches = self._patch(wc)
+        with patches[0], patches[1]:
+            token = await lc._fetch_db_credential(instance_name=self.INSTANCE)
+        self.assertEqual(token, "tok")
+        wc.database.generate_database_credential.assert_called_once()
+        kwargs = wc.database.generate_database_credential.call_args.kwargs
+        self.assertEqual(kwargs["instance_names"], [self.INSTANCE])
+        self.assertTrue(kwargs.get("request_id"))  # a request id is always sent
+        wc.postgres.generate_database_credential.assert_not_called()
+
+    async def test_the_mint_is_sp_only_no_obo_on_both_paths(self):
+        for kwargs in ({"endpoint_name": EP}, {"instance_name": self.INSTANCE}):
+            with self.subTest(**kwargs):
+                client, patches = self._patch(self._wc())
+                with patches[0], patches[1]:
+                    await lc._fetch_db_credential(**kwargs)
+                # force_sp=True → the SP identity, never an OBO attempt.
+                client.assert_awaited_once_with(force_sp=True)
+
+    async def test_a_timeout_surfaces_as_the_existing_error(self):
+        async def slow_call(fn, *args, **kwargs):
+            await asyncio.sleep(0.05)
+            return fn(*args, **kwargs)
+
+        client, patches = self._patch(self._wc(), async_call=slow_call)
+        with patches[0], patches[1], patch.object(lc, "_CREDENTIAL_TIMEOUT_SECONDS", 0.01), \
+                self.assertLogs(lc.logger, "WARNING") as logs:
+            token = await lc._fetch_db_credential(endpoint_name=EP)
+        self.assertIsNone(token)  # the 10s bound surfaces as None, as the aiohttp path did
+        self.assertTrue(any("Timeout fetching Lakebase credential" in r.getMessage() for r in logs.records))
+
+    async def test_a_missing_token_logs_shape_only_never_the_body(self):
+        class _Cred:  # a credentials response that carries no usable token
+            token = ""
+
+            def as_dict(self):
+                return {"expire_time": "2026-01-01T00:00:00Z"}
+
+        wc = MagicMock()
+        wc.postgres.generate_database_credential.return_value = _Cred()
+        client, patches = self._patch(wc)
+        with patches[0], patches[1], self.assertLogs(lc.logger, "WARNING") as logs:
+            token = await lc._fetch_db_credential(endpoint_name=EP)
+        self.assertIsNone(token)
+        msg = logs.records[-1].getMessage()
+        self.assertIn("expire_time", msg)  # the field NAMES (shape) are logged
+        self.assertNotIn("token", msg.replace("No token", ""))  # never the token key's value/material
+
+    async def test_both_args_empty_mints_nothing(self):
+        client, patches = self._patch(self._wc())
+        with patches[0], patches[1]:
+            token = await lc._fetch_db_credential()
+        self.assertIsNone(token)
+        client.assert_not_awaited()  # no client built, no mint attempted
+
+    async def test_sdk_debug_response_body_logging_cannot_leak_the_token(self):
+        # The real risk the aiohttp->SDK migration introduced: with the
+        # `databricks.sdk` logger at DEBUG, the SDK transport logs the full HTTP
+        # response body, and its redactor does NOT mask the credential `token`
+        # field. Simulate that transport log and assert the guard suppresses it.
+        SECRET = "dapi-leaky-token-from-sdk-transport-123"
+        sdk_logger = logging.getLogger("databricks.sdk")
+
+        def _generate(*args, **kwargs):
+            # Mimic databricks/sdk/_base_client.py::_record_request_log emitting the
+            # (unredacted) body on the databricks.sdk logger at DEBUG.
+            sdk_logger.debug('< {\n<   "token": "%s"\n< }', SECRET)
+            return types.SimpleNamespace(token=SECRET)
+
+        wc = MagicMock()
+        wc.postgres.generate_database_credential.side_effect = _generate
+
+        captured = []
+
+        class _Capture(logging.Handler):
+            def emit(self, record):
+                captured.append(record)
+
+        handler = _Capture()
+        prior_level, prior_propagate = sdk_logger.level, sdk_logger.propagate
+        sdk_logger.addHandler(handler)
+        sdk_logger.setLevel(logging.DEBUG)   # SDK debug logging ENABLED — the risky config
+        sdk_logger.propagate = False
+        try:
+            client, patches = self._patch(wc)
+            with patches[0], patches[1]:
+                token = await lc._fetch_db_credential(endpoint_name=EP)
+            # The guard restored the level it found (DEBUG) — not left muted at INFO.
+            self.assertEqual(sdk_logger.getEffectiveLevel(), logging.DEBUG)
+        finally:
+            sdk_logger.removeHandler(handler)
+            sdk_logger.setLevel(prior_level)
+            sdk_logger.propagate = prior_propagate
+
+        self.assertEqual(token, SECRET)  # the caller still receives the real token
+        self.assertEqual(captured, [])   # but the SDK's DEBUG body log was suppressed
+        for r in captured:
+            self.assertNotIn(SECRET, r.getMessage())
+
+    def test_overlapping_mints_never_leak_and_restore_the_level(self):
+        # Mints CAN overlap (multiple users / credential refreshes), and the guard
+        # mutates the process-wide `databricks.sdk` logger level, so it must be
+        # concurrency-safe. This models two _mint() calls on separate threads whose
+        # guard windows overlap: A enters first (so A is the thread that lifts the
+        # level), B enters while A is still inside, A exits, then B emits its
+        # token-bearing body log while still in-flight. A racy (non-refcounted)
+        # guard both leaks B's token (A's exit restored DEBUG mid-overlap) and
+        # leaves the logger permanently at INFO (A's saved level lost).
+        SECRET = "dapi-overlap-race-token-abc"
+        sdk_logger = logging.getLogger("databricks.sdk")
+
+        append_lock = threading.Lock()
+        captured = []
+
+        class _Capture(logging.Handler):
+            def emit(self, record):
+                with append_lock:
+                    captured.append(record)
+
+        a_entered = threading.Event()
+        b_entered = threading.Event()
+        a_exited = threading.Event()
+        errors = []
+
+        def thread_a():
+            try:
+                with lc._suppress_sdk_body_logging():
+                    a_entered.set()                 # A entered first → A lifts the level
+                    if not b_entered.wait(timeout=5):
+                        errors.append("B never entered its guard")
+                # A's guard has now exited.
+            except Exception as exc:  # pragma: no cover - surfaced via errors
+                errors.append(f"A: {exc!r}")
+            finally:
+                a_exited.set()
+
+        def thread_b():
+            try:
+                if not a_entered.wait(timeout=5):
+                    errors.append("A never entered its guard")
+                with lc._suppress_sdk_body_logging():
+                    b_entered.set()                 # B enters while A is still inside
+                    if not a_exited.wait(timeout=5):
+                        errors.append("A's guard never exited")
+                    # A has exited; a racy guard is back at DEBUG here, so this
+                    # token-bearing body log would leak.
+                    sdk_logger.debug('< {\n<   "token": "%s"\n< }', SECRET)
+            except Exception as exc:  # pragma: no cover - surfaced via errors
+                errors.append(f"B: {exc!r}")
+
+        handler = _Capture()
+        prior_level, prior_propagate = sdk_logger.level, sdk_logger.propagate
+        sdk_logger.addHandler(handler)
+        sdk_logger.setLevel(logging.DEBUG)   # SDK debug logging ENABLED
+        sdk_logger.propagate = False
+        try:
+            ta, tb = threading.Thread(target=thread_a), threading.Thread(target=thread_b)
+            tb.start()
+            ta.start()
+            ta.join(10)
+            tb.join(10)
+            final_level = sdk_logger.level
+        finally:
+            sdk_logger.removeHandler(handler)
+            sdk_logger.setLevel(prior_level)
+            sdk_logger.propagate = prior_propagate
+
+        self.assertEqual(errors, [])
+        self.assertEqual(captured, [], "overlapping mint leaked the token into SDK DEBUG logs")
+        self.assertEqual(final_level, logging.DEBUG, "guard left the databricks.sdk level corrupted")
+
+    async def test_the_guard_restores_the_sdk_logger_level_on_exception(self):
+        sdk_logger = logging.getLogger("databricks.sdk")
+        wc = MagicMock()
+        wc.postgres.generate_database_credential.side_effect = RuntimeError("boom")
+
+        prior_level = sdk_logger.level
+        sdk_logger.setLevel(logging.DEBUG)
+        try:
+            client, patches = self._patch(wc)
+            with patches[0], patches[1]:
+                token = await lc._fetch_db_credential(endpoint_name=EP)
+            self.assertIsNone(token)  # the error degrades gracefully to None
+            # Even though the SDK call raised, the guard's finally restored DEBUG.
+            self.assertEqual(sdk_logger.getEffectiveLevel(), logging.DEBUG)
+        finally:
+            sdk_logger.setLevel(prior_level)
+
+    async def test_no_log_record_ever_contains_the_token_material(self):
+        SECRET = "dapi-super-secret-credential-material-xyz"
+        for kwargs in ({"endpoint_name": EP}, {"instance_name": self.INSTANCE}):
+            with self.subTest(**kwargs):
+                client, patches = self._patch(self._wc(token=SECRET))
+                with patches[0], patches[1], self.assertLogs(lc.logger, "INFO") as logs:
+                    token = await lc._fetch_db_credential(**kwargs)
+                self.assertEqual(token, SECRET)  # the caller still receives the real token
+                for r in logs.records:
+                    self.assertNotIn(SECRET, r.getMessage())  # but it is never logged (CWE-532)
 
 
 class ProvisionedTest(unittest.TestCase):
