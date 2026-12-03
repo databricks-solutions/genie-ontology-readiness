@@ -1317,7 +1317,7 @@ async def probe_metrics() -> dict:
 _MAX_INSPECT = 30  # cap how many spaces we deep-inspect to bound latency
 _GENIE_AUDIT_LOOKBACK_DAYS = GENIE_AUDIT_LOOKBACK_DAYS  # the spec's window (its SQL and gap text use it too)
 # Poll budget for the audit-log scans (system.access.audit over the lookback). On a
-# busy, large account the 90-day scan can run well past the 180 s default, more so
+# busy, large account the 30-day scan can run well past the 180 s default, more so
 # while other pillars load the same warehouse. Background runs (#128) aren't bound
 # by the Apps proxy's stream cut, so give these queries room; the run cap still applies.
 _GENIE_AUDIT_POLL_SECONDS = 600

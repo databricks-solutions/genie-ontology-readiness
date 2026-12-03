@@ -10,6 +10,8 @@ Pure and free of I/O so it unit-tests without Lakebase.
 import hashlib
 import json
 
+from server.signal_spec import GENIE_AUDIT_LOOKBACK_DAYS
+
 
 def normalize_scope(
     catalogs: list[str] | None,
@@ -31,7 +33,9 @@ def normalize_scope(
     * schemas only apply when exactly one catalog is selected, so they are dropped
       otherwise;
     * the workspace mode is "exclude" only for exactly "exclude", else "include";
-      an empty id list means "all workspaces" (no mode).
+      an empty id list means "all workspaces" (no mode);
+    * the Genie audit population window versions new scopes; persisted legacy
+      scopes and their hashes are never normalized again or rewritten.
     """
     wf = workspace_filter or {}
     ids = sorted({str(i).strip() for i in (wf.get("workspace_ids") or []) if str(i).strip()})
@@ -41,7 +45,8 @@ def normalize_scope(
         requested = [c for c in (env_catalogs or []) if c and c.strip()]
     cats = sorted({c.strip().lower() for c in requested})
     schs = sorted({s.strip().lower() for s in (schemas or []) if s and s.strip()}) if len(cats) == 1 else []
-    return {"catalogs": cats, "schemas": schs, "workspace_mode": mode, "workspace_ids": ids}
+    return {"catalogs": cats, "schemas": schs, "workspace_mode": mode, "workspace_ids": ids,
+            "genie_audit_lookback_days": GENIE_AUDIT_LOOKBACK_DAYS}
 
 
 def scope_hash(scope: dict | None) -> str | None:

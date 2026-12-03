@@ -501,9 +501,9 @@ METRICS = _index({
 # 5. Genie Agents (graded real-usage score from the audit log)
 # ---------------------------------------------------------------------------
 # Existence: every space with aibiGenie audit events over this full lookback (not
-# trashed). active_30d / questions_30d / distinct_users_30d are measured over the
-# shorter 30-day window; a stale agent is counted but is not active (#120).
-GENIE_AUDIT_LOOKBACK_DAYS = 90
+# trashed). active_30d / questions_30d / distinct_users_30d use the same
+# 30-day usage window; polling-only agents count as existing but not active.
+GENIE_AUDIT_LOOKBACK_DAYS = 30
 GENIE_ACTIVE_WINDOW_DAYS = 30
 # Resolve each space's display_name over a wider window (names only appear on
 # create/update events, not on query/conversation events that drive 30-day usage).
@@ -614,69 +614,60 @@ GENIE_AGENTS = _index({
                 f"{GENIE_ACTIVE_WINDOW_DAYS} days; last_active_date is the most recent conversation "
                 "over the full lookback."
             ),
-            "sql": (
-                "WITH genie_events AS (\n"
-                "  SELECT request_params.space_id AS space_id, action_name, event_date,\n"
-                "         user_identity.email AS user_email, response.status_code AS status_code\n"
-                "  FROM system.access.audit\n"
-                "  WHERE service_name = 'aibiGenie'\n"
-                "    AND request_params.space_id IS NOT NULL\n"
-                "    AND request_params.space_id <> 'new'\n"
-                f"    AND event_date >= current_date() - INTERVAL {GENIE_AUDIT_LOOKBACK_DAYS} DAYS"
-                "{workspace_filter}\n"
-                "),\n"
-                "dashboard_refs AS (\n"
-                "  -- own_sid: the dashboard-genie row's OWN wrapper space_id (itself a dashboard\n"
-                "  -- construct, not a standalone agent). sid1/sid2: the EMBEDDED genie space id\n"
-                "  -- parsed from response.result. All are dashboard-embedded.\n"
-                "  SELECT request_params.space_id AS own_sid,\n"
-                "         get_json_object(response.result, '$.space_id') AS sid1,\n"
-                "         get_json_object(response.result, '$.genie_space_id') AS sid2\n"
-                "  FROM system.access.audit\n"
-                f"  WHERE lower(action_name) IN ({_GENIE_DASH_SQL})\n"
-                f"    AND event_date >= current_date() - INTERVAL {GENIE_AUDIT_LOOKBACK_DAYS} DAYS"
-                "{workspace_filter}\n"
-                "),\n"
-                "dashboard_space_ids AS (\n"
-                "  SELECT own_sid AS space_id FROM dashboard_refs WHERE own_sid IS NOT NULL\n"
-                "  UNION SELECT sid1 FROM dashboard_refs WHERE sid1 IS NOT NULL\n"
-                "  UNION SELECT sid2 FROM dashboard_refs WHERE sid2 IS NOT NULL\n"
-                "),\n"
-                "per_space AS (\n"
-                "  SELECT space_id,\n"
-                "         MAX(CASE WHEN lower(action_name) = 'trashspace' THEN 1 ELSE 0 END) AS trashed,\n"
-                f"         SUM(CASE WHEN lower(action_name) IN ({_GENIE_CONV_SQL})\n"
-                "                   AND status_code BETWEEN 200 AND 299\n"
-                f"                   AND event_date >= current_date() - INTERVAL {GENIE_ACTIVE_WINDOW_DAYS} DAYS\n"
-                "                  THEN 1 ELSE 0 END) AS questions_30d,\n"
-                "         -- recency is conversation-only: polling (genieGetSpace) must not earn it\n"
-                f"         MAX(CASE WHEN lower(action_name) IN ({_GENIE_CONV_SQL})\n"
-                "                   AND status_code BETWEEN 200 AND 299\n"
-                "                  THEN event_date END) AS last_active_date\n"
-                "  FROM genie_events GROUP BY space_id\n"
-                "),\n"
-                "classified AS (\n"
-                "  SELECT space_id, trashed, questions_30d, last_active_date,\n"
-                "         CASE WHEN space_id IN (SELECT space_id FROM dashboard_space_ids)\n"
-                "              THEN 1 ELSE 0 END AS dashboard_embedded\n"
-                "  FROM per_space\n"
-                "),\n"
-                "standalone AS (\n"
-                "  SELECT * FROM classified WHERE trashed = 0 AND dashboard_embedded = 0\n"
-                ")\n"
-                "SELECT\n"
-                "  (SELECT COUNT(*) FROM standalone) AS total,\n"
-                "  (SELECT COUNT(*) FROM standalone WHERE questions_30d > 0) AS active_30d,\n"
-                "  (SELECT COALESCE(SUM(questions_30d), 0) FROM standalone) AS questions_30d,\n"
-                "  (SELECT COUNT(DISTINCT e.user_email) FROM genie_events e\n"
-                f"     WHERE lower(e.action_name) IN ({_GENIE_CONV_SQL})\n"
-                "       AND e.status_code BETWEEN 200 AND 299\n"
-                f"       AND e.event_date >= current_date() - INTERVAL {GENIE_ACTIVE_WINDOW_DAYS} DAYS\n"
-                "       AND e.space_id IN (SELECT space_id FROM standalone)) AS distinct_users_30d,\n"
-                "  (SELECT MAX(last_active_date) FROM standalone) AS last_active_date,\n"
-                "  (SELECT COUNT(*) FROM classified WHERE trashed = 0 AND dashboard_embedded = 1)"
-                " AS dashboard_embedded;"
-            ),
+            "sql": f"""WITH audit_source AS (
+  SELECT request_params.space_id AS own_sid,
+         service_name = 'aibiGenie' AND request_params.space_id IS NOT NULL
+           AND request_params.space_id <> 'new' AS is_population,
+         lower(action_name) IN ({_GENIE_DASH_SQL}) AS is_dashboard,
+         lower(action_name) AS action, event_date,
+         user_identity.email AS user_email, response.status_code AS status_code,
+         CASE WHEN lower(action_name) IN ({_GENIE_DASH_SQL})
+              THEN get_json_object(response.result, '$.space_id') END AS sid1,
+         CASE WHEN lower(action_name) IN ({_GENIE_DASH_SQL})
+              THEN get_json_object(response.result, '$.genie_space_id') END AS sid2
+  FROM system.access.audit
+  WHERE event_date >= current_date() - INTERVAL {GENIE_AUDIT_LOOKBACK_DAYS} DAYS{{workspace_filter}}
+    AND ((service_name = 'aibiGenie' AND request_params.space_id IS NOT NULL
+          AND request_params.space_id <> 'new')
+         OR lower(action_name) IN ({_GENIE_DASH_SQL}))
+), expanded AS (
+  -- Kind 0 carries the population event ONCE. Kinds 1..3 are zero-count
+  -- dashboard markers, including references to OTHER spaces, from ANY service.
+  SELECT CASE kind WHEN 0 THEN own_sid WHEN 1 THEN own_sid
+                   WHEN 2 THEN sid1 WHEN 3 THEN sid2 END AS space_id,
+         CASE WHEN kind = 0 AND is_population THEN 1 ELSE 0 END AS population,
+         CASE WHEN kind > 0 THEN 1 ELSE 0 END AS dashboard_embedded,
+         action, event_date, user_email, status_code
+  FROM audit_source
+  LATERAL VIEW explode(CASE WHEN is_dashboard THEN array(0, 1, 2, 3) ELSE array(0) END) markers AS kind
+), per_space AS (
+  SELECT space_id, MAX(population) AS population, MAX(dashboard_embedded) AS dashboard_embedded,
+         MAX(CASE WHEN population = 1 AND action = 'trashspace' THEN 1 ELSE 0 END) AS trashed,
+         SUM(CASE WHEN population = 1 AND action IN ({_GENIE_CONV_SQL})
+                   AND status_code BETWEEN 200 AND 299
+                   AND event_date >= current_date() - INTERVAL {GENIE_ACTIVE_WINDOW_DAYS} DAYS
+                  THEN 1 ELSE 0 END) AS questions_30d,
+         MAX(CASE WHEN population = 1 AND action IN ({_GENIE_CONV_SQL})
+                   AND status_code BETWEEN 200 AND 299 THEN event_date END) AS last_active_date,
+         collect_set(CASE WHEN population = 1 AND action IN ({_GENIE_CONV_SQL})
+                   AND status_code BETWEEN 200 AND 299
+                   AND event_date >= current_date() - INTERVAL {GENIE_ACTIVE_WINDOW_DAYS} DAYS
+                  THEN user_email END) AS question_users
+  FROM expanded WHERE space_id IS NOT NULL GROUP BY space_id
+), classified AS (
+  SELECT *, trashed = 0 AND dashboard_embedded = 0 AS standalone
+  FROM per_space WHERE population = 1
+)
+SELECT COUNT(CASE WHEN standalone THEN 1 END) AS total,
+       COUNT(CASE WHEN standalone AND questions_30d > 0 THEN 1 END) AS active_30d,
+       COALESCE(SUM(CASE WHEN standalone THEN questions_30d ELSE 0 END), 0) AS questions_30d,
+       -- Exact GLOBAL union, not the sum of per-space distinct counts. Emails never leave SQL.
+       size(array_distinct(flatten(collect_list(CASE WHEN standalone THEN question_users
+                                                   ELSE array() END)))) AS distinct_users_30d,
+       MAX(CASE WHEN standalone THEN last_active_date END) AS last_active_date,
+       COUNT(CASE WHEN trashed = 0 AND dashboard_embedded = 1 THEN 1 END) AS dashboard_embedded
+FROM classified;
+""",
             "shared": True,
             "app_impl": "adds the viewer's workspace filter as bound parameters; derives recency_days "
                         "from last_active_date",
@@ -725,7 +716,8 @@ GENIE_AGENTS = _index({
         {
             "id": "no_genie_agents",
             "when": "total == 0",
-            "text": ("No standalone Genie Agents found in the audit log — create a curated Genie Agent "
+            "text": (f"No evidence of standalone Genie Agents within {GENIE_AUDIT_LOOKBACK_DAYS} days in the audit log — "
+                     "create or use a curated Genie Agent "
                      "as the entry point to natural-language analytics."),
         },
         {

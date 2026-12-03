@@ -152,7 +152,7 @@ class DeferredGenieTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(initial["type"], "pillar_progress")
                 self.assertEqual(heartbeat["type"], "pillar_progress")
                 self.assertEqual(heartbeat["key"], "genie_agents")
-                self.assertIn("Scanning 90 days", heartbeat["detail"])
+                self.assertIn("Scanning 30 days", heartbeat["detail"])
                 self.assertRegex(heartbeat["detail"], r"\(\d+s\)")
                 self.assertFalse(task.done())
                 release.set()

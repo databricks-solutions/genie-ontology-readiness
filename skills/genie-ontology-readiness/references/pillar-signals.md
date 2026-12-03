@@ -317,65 +317,61 @@ earns **no** recency, rather than being dropped from the count.
 **Signals**
 
 ```sql
--- Graded usage for STANDALONE Genie Agents, from the audit log over the last 90 days (aibiGenie), minus trashed spaces. A space is DASHBOARD-EMBEDDED (counted separately, not scored) when its space_id is either the OWN request_params.space_id of a getDashboardGenie/updateDashboardGenie row (the dashboard-genie wrapper construct itself) or EXACTLY equals the space_id/genie_space_id value parsed from such a row's response.result JSON (exact match, not a substring); otherwise STANDALONE (absence-of-evidence default). POPULATION vs USAGE: total counts agents that EXIST (any aibiGenie event is evidence of existence), but every USAGE signal — active_30d, active-share, distinct_users_30d, questions_30d and recency (last_active_date) — is derived from SUCCESSFUL (2xx) CONVERSATION / Agent-mode question actions only (never raw events, which overstate via genieGetSpace polling and service/eval accounts). So an existing-but-never-conversed agent lowers active-share and earns no recency rather than being dropped. questions_30d/distinct_users_30d/active_30d are over the last 30 days; last_active_date is the most recent conversation over the full lookback.
-WITH genie_events AS (
-  SELECT request_params.space_id AS space_id, action_name, event_date,
-         user_identity.email AS user_email, response.status_code AS status_code
-  FROM system.access.audit
-  WHERE service_name = 'aibiGenie'
-    AND request_params.space_id IS NOT NULL
-    AND request_params.space_id <> 'new'
-    AND event_date >= current_date() - INTERVAL 90 DAYS
-),
-dashboard_refs AS (
-  -- own_sid: the dashboard-genie row's OWN wrapper space_id (itself a dashboard
-  -- construct, not a standalone agent). sid1/sid2: the EMBEDDED genie space id
-  -- parsed from response.result. All are dashboard-embedded.
+-- Graded usage for STANDALONE Genie Agents, from the audit log over the last 30 days (aibiGenie), minus trashed spaces. A space is DASHBOARD-EMBEDDED (counted separately, not scored) when its space_id is either the OWN request_params.space_id of a getDashboardGenie/updateDashboardGenie row (the dashboard-genie wrapper construct itself) or EXACTLY equals the space_id/genie_space_id value parsed from such a row's response.result JSON (exact match, not a substring); otherwise STANDALONE (absence-of-evidence default). POPULATION vs USAGE: total counts agents that EXIST (any aibiGenie event is evidence of existence), but every USAGE signal — active_30d, active-share, distinct_users_30d, questions_30d and recency (last_active_date) — is derived from SUCCESSFUL (2xx) CONVERSATION / Agent-mode question actions only (never raw events, which overstate via genieGetSpace polling and service/eval accounts). So an existing-but-never-conversed agent lowers active-share and earns no recency rather than being dropped. questions_30d/distinct_users_30d/active_30d are over the last 30 days; last_active_date is the most recent conversation over the full lookback.
+WITH audit_source AS (
   SELECT request_params.space_id AS own_sid,
-         get_json_object(response.result, '$.space_id') AS sid1,
-         get_json_object(response.result, '$.genie_space_id') AS sid2
+         service_name = 'aibiGenie' AND request_params.space_id IS NOT NULL
+           AND request_params.space_id <> 'new' AS is_population,
+         lower(action_name) IN ('getdashboardgenie', 'updatedashboardgenie') AS is_dashboard,
+         lower(action_name) AS action, event_date,
+         user_identity.email AS user_email, response.status_code AS status_code,
+         CASE WHEN lower(action_name) IN ('getdashboardgenie', 'updatedashboardgenie')
+              THEN get_json_object(response.result, '$.space_id') END AS sid1,
+         CASE WHEN lower(action_name) IN ('getdashboardgenie', 'updatedashboardgenie')
+              THEN get_json_object(response.result, '$.genie_space_id') END AS sid2
   FROM system.access.audit
-  WHERE lower(action_name) IN ('getdashboardgenie', 'updatedashboardgenie')
-    AND event_date >= current_date() - INTERVAL 90 DAYS
-),
-dashboard_space_ids AS (
-  SELECT own_sid AS space_id FROM dashboard_refs WHERE own_sid IS NOT NULL
-  UNION SELECT sid1 FROM dashboard_refs WHERE sid1 IS NOT NULL
-  UNION SELECT sid2 FROM dashboard_refs WHERE sid2 IS NOT NULL
-),
-per_space AS (
-  SELECT space_id,
-         MAX(CASE WHEN lower(action_name) = 'trashspace' THEN 1 ELSE 0 END) AS trashed,
-         SUM(CASE WHEN lower(action_name) IN ('geniestartconversationmessage', 'createconversationmessage', 'geniecreateconversationmessage', 'createagenticresponse', 'geniecreateagenticresponse')
+  WHERE event_date >= current_date() - INTERVAL 30 DAYS
+    AND ((service_name = 'aibiGenie' AND request_params.space_id IS NOT NULL
+          AND request_params.space_id <> 'new')
+         OR lower(action_name) IN ('getdashboardgenie', 'updatedashboardgenie'))
+), expanded AS (
+  -- Kind 0 carries the population event ONCE. Kinds 1..3 are zero-count
+  -- dashboard markers, including references to OTHER spaces, from ANY service.
+  SELECT CASE kind WHEN 0 THEN own_sid WHEN 1 THEN own_sid
+                   WHEN 2 THEN sid1 WHEN 3 THEN sid2 END AS space_id,
+         CASE WHEN kind = 0 AND is_population THEN 1 ELSE 0 END AS population,
+         CASE WHEN kind > 0 THEN 1 ELSE 0 END AS dashboard_embedded,
+         action, event_date, user_email, status_code
+  FROM audit_source
+  LATERAL VIEW explode(CASE WHEN is_dashboard THEN array(0, 1, 2, 3) ELSE array(0) END) markers AS kind
+), per_space AS (
+  SELECT space_id, MAX(population) AS population, MAX(dashboard_embedded) AS dashboard_embedded,
+         MAX(CASE WHEN population = 1 AND action = 'trashspace' THEN 1 ELSE 0 END) AS trashed,
+         SUM(CASE WHEN population = 1 AND action IN ('geniestartconversationmessage', 'createconversationmessage', 'geniecreateconversationmessage', 'createagenticresponse', 'geniecreateagenticresponse')
                    AND status_code BETWEEN 200 AND 299
                    AND event_date >= current_date() - INTERVAL 30 DAYS
                   THEN 1 ELSE 0 END) AS questions_30d,
-         -- recency is conversation-only: polling (genieGetSpace) must not earn it
-         MAX(CASE WHEN lower(action_name) IN ('geniestartconversationmessage', 'createconversationmessage', 'geniecreateconversationmessage', 'createagenticresponse', 'geniecreateagenticresponse')
+         MAX(CASE WHEN population = 1 AND action IN ('geniestartconversationmessage', 'createconversationmessage', 'geniecreateconversationmessage', 'createagenticresponse', 'geniecreateagenticresponse')
+                   AND status_code BETWEEN 200 AND 299 THEN event_date END) AS last_active_date,
+         collect_set(CASE WHEN population = 1 AND action IN ('geniestartconversationmessage', 'createconversationmessage', 'geniecreateconversationmessage', 'createagenticresponse', 'geniecreateagenticresponse')
                    AND status_code BETWEEN 200 AND 299
-                  THEN event_date END) AS last_active_date
-  FROM genie_events GROUP BY space_id
-),
-classified AS (
-  SELECT space_id, trashed, questions_30d, last_active_date,
-         CASE WHEN space_id IN (SELECT space_id FROM dashboard_space_ids)
-              THEN 1 ELSE 0 END AS dashboard_embedded
-  FROM per_space
-),
-standalone AS (
-  SELECT * FROM classified WHERE trashed = 0 AND dashboard_embedded = 0
+                   AND event_date >= current_date() - INTERVAL 30 DAYS
+                  THEN user_email END) AS question_users
+  FROM expanded WHERE space_id IS NOT NULL GROUP BY space_id
+), classified AS (
+  SELECT *, trashed = 0 AND dashboard_embedded = 0 AS standalone
+  FROM per_space WHERE population = 1
 )
-SELECT
-  (SELECT COUNT(*) FROM standalone) AS total,
-  (SELECT COUNT(*) FROM standalone WHERE questions_30d > 0) AS active_30d,
-  (SELECT COALESCE(SUM(questions_30d), 0) FROM standalone) AS questions_30d,
-  (SELECT COUNT(DISTINCT e.user_email) FROM genie_events e
-     WHERE lower(e.action_name) IN ('geniestartconversationmessage', 'createconversationmessage', 'geniecreateconversationmessage', 'createagenticresponse', 'geniecreateagenticresponse')
-       AND e.status_code BETWEEN 200 AND 299
-       AND e.event_date >= current_date() - INTERVAL 30 DAYS
-       AND e.space_id IN (SELECT space_id FROM standalone)) AS distinct_users_30d,
-  (SELECT MAX(last_active_date) FROM standalone) AS last_active_date,
-  (SELECT COUNT(*) FROM classified WHERE trashed = 0 AND dashboard_embedded = 1) AS dashboard_embedded;
+SELECT COUNT(CASE WHEN standalone THEN 1 END) AS total,
+       COUNT(CASE WHEN standalone AND questions_30d > 0 THEN 1 END) AS active_30d,
+       COALESCE(SUM(CASE WHEN standalone THEN questions_30d ELSE 0 END), 0) AS questions_30d,
+       -- Exact GLOBAL union, not the sum of per-space distinct counts. Emails never leave SQL.
+       size(array_distinct(flatten(collect_list(CASE WHEN standalone THEN question_users
+                                                   ELSE array() END)))) AS distinct_users_30d,
+       MAX(CASE WHEN standalone THEN last_active_date END) AS last_active_date,
+       COUNT(CASE WHEN trashed = 0 AND dashboard_embedded = 1 THEN 1 END) AS dashboard_embedded
+FROM classified;
+
 ```
 
 `recency_days` = days since `last_active_date` (the most recent standalone-agent conversation);
@@ -397,7 +393,7 @@ Dashboard-embedded agents (AI/BI Dashboard agents) are classified out of this po
 **Signals to display:** Genie Agents (standalone) (`total`), Active agents (30d) (`active_30d`), Users (30d) (`distinct_users_30d`), Questions (30d) (`questions_30d`), Dashboard-embedded (`dashboard_embedded`) counted separately; not scored in this pillar, Filter snippets (not scored) (Per-agent `metrics.spaces[].filters_snippets` count) Deferred serialized-space inspection, where visible (CAN_EDIT); diagnostic only, not scored. Count entries in instructions.sql_snippets.filters with a non-empty SQL string array (structural validation only, no SQL execution). Missing categories count as 0 in a readable definition; unreadable definitions are null / not assessed. No table coverage inferred. Cache and return counts only, never snippet SQL or values., Expression / dimension snippets (not scored) (Per-agent `metrics.spaces[].expressions_snippets` count) Deferred serialized-space inspection, where visible (CAN_EDIT); diagnostic only, not scored. Count entries in instructions.sql_snippets.expressions with a non-empty SQL string array (structural validation only, no SQL execution). Missing categories count as 0 in a readable definition; unreadable definitions are null / not assessed. No table coverage inferred. Cache and return counts only, never snippet SQL or values., and Measure snippets (not scored) (Per-agent `metrics.spaces[].measures_snippets` count) Deferred serialized-space inspection, where visible (CAN_EDIT); diagnostic only, not scored. Count entries in instructions.sql_snippets.measures with a non-empty SQL string array (structural validation only, no SQL execution). Missing categories count as 0 in a readable definition; unreadable definitions are null / not assessed. No table coverage inferred. Cache and return counts only, never snippet SQL or values..
 
 **Gaps:**
-- `total == 0` → "No standalone Genie Agents found in the audit log — create a curated Genie Agent as the entry point to natural-language analytics."
+- `total == 0` → "No evidence of standalone Genie Agents within 30 days in the audit log — create or use a curated Genie Agent as the entry point to natural-language analytics."
 - `total > 0 and active_30d == 0` → "`{total}` standalone Genie Agent(s) exist but none had a conversation in the last 30 days — drive adoption or retire stale agents."
 <!-- END GENERATED: pillar-genie_agents -->
 

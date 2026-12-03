@@ -55,6 +55,17 @@ class NormalizeScopeTest(unittest.TestCase):
         self.assertEqual(normalize_scope([], None, {"mode": "exclude", "workspace_ids": ["1"]},
                                          env_catalogs=["sales"])["catalogs"], ["sales"])
 
+    def test_genie_window_versions_scope_without_rewriting_legacy(self):
+        from server.signal_spec import GENIE_AUDIT_LOOKBACK_DAYS
+        current = normalize_scope([], None, None)
+        self.assertEqual(current["genie_audit_lookback_days"], GENIE_AUDIT_LOOKBACK_DAYS)
+        self.assertEqual(GENIE_AUDIT_LOOKBACK_DAYS, 30)
+        legacy = {k: v for k, v in current.items() if k != "genie_audit_lookback_days"}
+        original = dict(legacy)
+        self.assertNotEqual(scope_hash(current), scope_hash(legacy))
+        self.assertEqual(legacy, original)
+        self.assertNotEqual(scope_hash(current), scope_hash({**legacy, "genie_audit_lookback_days": 90}))
+
     def test_unknown_scope(self):
         self.assertIsNone(scope_hash(None))
         self.assertIsNone(same_scope(None, "abc"))
