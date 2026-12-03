@@ -254,18 +254,40 @@ history is on by default**: a single dedicated, long-lived Lakebase Autoscaling 
 (`--lakebase-project` / `PREVIEW_LAKEBASE_PROJECT`, default `gor-previews`) is created-or-reused,
 and each preview gets its own cheap copy-on-write **branch** off it (`gor-pr-<slug>`) with its own
 database — so a preview exercises the app's per-user assessment/plan history. Pass `--no-lakebase`
-(or `PREVIEW_LAKEBASE=off`) for a pure-stateless **deploy** (only a SQL warehouse resource; any
-already-attached `lakebase-db` is detached). Lakebase provisioning is best-effort and
-**failure-isolated**: if anything fails (provision, attach, or role) the git deploy still runs and
-the app still reaches RUNNING — just stateless, with no `lakebase-db` left attached. You need
-permission to deploy Databricks Apps (and, for history, to create Lakebase projects/branches), CLI
-authentication, a SQL warehouse you can use in that same workspace, and the branch pushed to the
-repo (Databricks clones it to build). Resolving the branch from `--pr` needs the GitHub CLI (`gh`)
-installed and authenticated; otherwise pass `--branch <git-branch>` (and `--git-url` for a fork):
+(or `PREVIEW_LAKEBASE=off`) for a pure-stateless **deploy** (only the dedicated SQL warehouse
+resource, no `lakebase-db`; any already-attached `lakebase-db` is detached). Lakebase provisioning
+is best-effort and **failure-isolated**: if anything fails (provision, attach, or role) the git
+deploy still runs and the app still reaches RUNNING — just stateless, with no `lakebase-db` left
+attached.
+
+**Each preview provisions its own dedicated SQL warehouse** named `gor-pr-<slug>` (the same name
+as the app) rather than borrowing a shared one — so a preview is never throttled by, or in
+contention with, another project's warehouse. On deploy it is **created-or-reused** by exact name
+(never duplicated): serverless `PRO`, a single small cluster (`--warehouse-size` /
+`PREVIEW_WAREHOUSE_SIZE`, default `Small`) with a short idle auto-stop (`--warehouse-auto-stop-mins`
+/ `PREVIEW_WAREHOUSE_AUTO_STOP_MINS`, default `10` minutes); its id is attached as the
+`sql-warehouse` resource. The managed warehouse also carries a durable **ownership tag**
+(`tags.custom_tags` `{gor_preview_managed: gor-pr-<slug>}`) — the authoritative proof the tool
+created it, used to guard teardown (below). Unlike Lakebase, a warehouse is **required** — if
+managed creation fails and you did not bring your own, the deploy **fails** (before the app is
+created) with an actionable error; the create-or-reuse read also **fails closed** on an unreadable
+warehouse inventory rather than risk creating a duplicate. To **bring your own** existing warehouse
+instead, set `WAREHOUSE_ID=<existing warehouse id>`; the tool then never creates or deletes it (the
+bring-your-own path sets no ownership tag, so your warehouse is never reaped — even if its name
+happens to collide with `gor-pr-<slug>`). Destroy reaps the dedicated warehouse (see below).
+
+You need permission to deploy Databricks Apps, to **create SQL warehouses** (unless you bring your
+own via `WAREHOUSE_ID`), and — for history — to create Lakebase projects/branches; plus CLI
+authentication and the branch pushed to the repo (Databricks clones it to build). Resolving the
+branch from `--pr` needs the GitHub CLI (`gh`) installed and authenticated; otherwise pass
+`--branch <git-branch>` (and `--git-url` for a fork):
 
 ```bash
+# A dedicated gor-pr-<slug> warehouse is created automatically (needs create-warehouse permission):
+bash scripts/preview.sh deploy --profile <your-profile> --pr 159
+# …or bring your own existing warehouse (then never created or deleted by the tool):
 WAREHOUSE_ID=<your-warehouse-id> bash scripts/preview.sh deploy --profile <your-profile> --pr 159
-# Tear down (same workspace + deploying identity):
+# Tear down (same workspace + deploying identity) — also deletes the dedicated gor-pr-<slug> warehouse:
 bash scripts/preview.sh destroy --profile <your-profile> --pr 159 --yes
 ```
 
@@ -279,20 +301,28 @@ from the fork); otherwise it defaults to your `origin` remote. `--git-url` / `--
 override. If `gor-pr-<slug>` already exists, the deploy reconciles it: it redeploys the requested
 branch when the repo/provider/warehouse match, and otherwise stops with an actionable message
 (e.g. a legacy bundle-created preview with no Git source — destroy and redeploy). Destroy deletes
-the app **and always reaps the per-PR Lakebase branch + its database** (discovered from the app's
+the app, **always reaps the per-PR Lakebase branch + its database** (discovered from the app's
 `lakebase-db` resource, else derived from the slug) — but **never the shared project**, which other
-previews branch off. `--no-lakebase` is a **deploy-only** concept: destroy reaps the branch
-regardless, so branches never leak (the sweeper and manual teardown both rely on this). It is
-idempotent (tolerates an already-gone app or branch) and guarded so it can only ever delete a
-`gor-pr-<slug>` branch. Destroy needs no warehouse and prompts for confirmation unless `--yes`
-(alias `--auto-approve`) is passed (required for unattended/agent teardown).
+previews branch off — **and reaps the dedicated `gor-pr-<slug>` SQL warehouse** (discovered from the
+app's `sql-warehouse` resource, else by name) — but **only a warehouse carrying the
+`gor_preview_managed` ownership tag**, so a shared or bring-your-own warehouse is **never** deleted
+even if its name collides with `gor-pr-<slug>`. `--no-lakebase` is a **deploy-only** concept:
+destroy reaps the branch and the warehouse regardless, so neither leaks (the sweeper and manual
+teardown both rely on this). Both reaps are idempotent (tolerate an already-gone app, branch or
+warehouse); the branch reap is guarded to a `gor-pr-<slug>` branch, and the warehouse reap deletes
+only when the warehouse's name is exactly `gor-pr-<slug>` **and** it carries the ownership tag (the
+tag, not the name, is the authoritative ownership check). Destroy prompts for confirmation unless
+`--yes` (alias `--auto-approve`) is passed (required for unattended/agent teardown).
 
 `--profile` overrides `DATABRICKS_PROFILE`; if both are absent, normal CLI default auth applies,
 including `DATABRICKS_HOST` with credentials. No workspace or profile is built in. Optional env:
 `GIT_CREDENTIAL_ID` (a Databricks Git-credential id, if the repo needs auth to clone — a public
 repo usually does not); `SHARE_GROUP` (the all-users group to grant, default `account users`; set
 empty to skip sharing); `PREVIEW_LAKEBASE_PROJECT` (dedicated Lakebase project, default
-`gor-previews`); `PREVIEW_LAKEBASE=off` (stateless). The preview uses the **committed** `app.yaml`:
+`gor-previews`); `PREVIEW_LAKEBASE=off` (stateless); `WAREHOUSE_ID` (bring your own warehouse
+instead of the dedicated one — never created or deleted); `PREVIEW_WAREHOUSE_SIZE` (dedicated-
+warehouse size, default `Small`); `PREVIEW_WAREHOUSE_AUTO_STOP_MINS` (dedicated-warehouse idle
+auto-stop minutes, default `10`). The preview uses the **committed** `app.yaml`:
 this script renders nothing into it. History turns on purely from the attached `lakebase-db`
 resource plus the committed `USE_LAKEBASE: auto` + `LAKEBASE_HOST valueFrom: lakebase-db` (the
 running app resolves the endpoint, the underscore Postgres database name, and the user from the
