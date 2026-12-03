@@ -48,6 +48,15 @@ env:
   # as the SP, which needs account-level MANAGE DISCOVER). false: no Pages calls or signals.
   - name: ASSESS_UC_PAGES
     value: "false"
+  # true: run the opt-in, DIAGNOSTIC-ONLY live Genie-MCP answer-quality probe (#91) in the
+  # deferred Genie enrichment phase — ask a few of each agent's own sample/benchmark
+  # questions against its managed MCP server (the `query_space_*` tool) and record only
+  # structure-derived booleans/counts/latency (answered, tool-level failure, transport
+  # unavailable), never answer text or structured values. NOT scored. Needs the `genie`
+  # user scope (databricks.yml) and the workspace's Managed MCP preview; questions need
+  # CAN_EDIT. false (default): no MCP calls, no MCP signals, unchanged behavior.
+  - name: PROBE_GENIE_MCP
+    value: "false"
   # Empty = the app's own service principal (DATABRICKS_CLIENT_ID).
   - name: LAKEBASE_USER
     value: ""

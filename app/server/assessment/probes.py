@@ -108,7 +108,9 @@ from server.config import (
     ASSESS_CATALOGS,
     ASSESS_UC_PAGES,
     get_user_token,
+    PROBE_GENIE_MCP,
 )
+from server.assessment import genie_mcp
 from server.workspace_filter import (
     workspace_predicate,
     is_multi_workspace,
@@ -1772,6 +1774,37 @@ async def _genie_curation(standalone_rows: list[dict]) -> list[dict]:
         return await asyncio.gather(*(inspect(r) for r in standalone_rows[:_MAX_INSPECT]))
 
 
+async def _genie_questions(sid: str) -> list[str]:
+    """Best-effort: an agent's OWN sample + benchmark questions from its serialized
+    space, read as the app SP (the serialized read is gated behind CAN_EDIT). Returns
+    ``[]`` on any failure — the live MCP probe (#91) then reports 'no accessible
+    questions' for that agent rather than failing. Only the question text is returned;
+    nothing here is logged or persisted. Reuses the SP-scoped client built by
+    ``_genie_batch`` (shared when already inside a batch)."""
+    async with _genie_batch():
+        wc = _genie_client.get()
+        if wc is None or not sid:
+            return []
+
+        def _call():
+            # Serialized payloads carry curation text — keep the SDK's DEBUG body
+            # logging off (CWE-532) on the worker thread that makes the call.
+            return wc.api_client.do("GET", f"/api/2.0/genie/spaces/{sid}",
+                                    query={"include_serialized_space": "true"})
+
+        try:
+            payload = await asyncio.wait_for(async_call_protected(_call), timeout=15)
+        except Exception:
+            return []
+    ss = (payload or {}).get("serialized_space")
+    if isinstance(ss, str):
+        try:
+            ss = json.loads(ss)
+        except Exception:
+            return []
+    return genie_mcp.extract_questions(ss if isinstance(ss, dict) else {})
+
+
 def _genie_audit_signals(audit: dict) -> list:
     sig = []
     label = GENIE_SPEC["signal_labels"]
@@ -1911,15 +1944,68 @@ async def enrich_genie_probe(probe: dict) -> dict:
         drill_cols.insert(3, {"key": "workspace", "label": "Workspace"})
 
     _emit_progress("genie_agents", 0, 1, f"Enriching up to {_MAX_INSPECT} Genie agents…")
+    mcp_summary = None
     async with _genie_batch():
         unresolved = [r["space_id"] for r in rows if r.get("space_id") and r.get("agent") == r["space_id"]]
         names = await _resolve_genie_names_rest(unresolved)
         for row in rows:
             if row.get("agent") == row.get("space_id"):
                 row["agent"] = names.get(row.get("space_id"), row.get("agent"))
-        spaces = await _genie_curation([r for r in rows if r.get("type") == "Standalone"])
-    return {**probe, "metrics": {**probe["metrics"], "spaces": spaces, "enrichment_status": "complete"},
+        standalone = [r for r in rows if r.get("type") == "Standalone"]
+        spaces = await _genie_curation(standalone)
+        # Opt-in, DIAGNOSTIC-ONLY live Genie-MCP answer-quality probe (#91). Off by
+        # default → no MCP calls, no new columns/metrics, identical output. On → a
+        # best-effort, self-bounded probe whose results are NEVER scored (they live only
+        # in metrics.mcp_probe + the drill-down); a failure never replaces the enrichment.
+        if PROBE_GENIE_MCP and standalone:
+            _emit_progress("genie_agents", 0, 1, "Probing Genie agents over MCP (diagnostic, not scored)…")
+            try:
+                mcp = await genie_mcp.run_mcp_probes(standalone, _genie_questions, max_agents=_MAX_INSPECT)
+                mcp_summary = mcp["summary"]
+                _merge_mcp_into_rows(rows, mcp["per_space"])
+                drill_cols += _MCP_DRILL_COLS
+            except Exception:
+                mcp_summary = {"status": "unavailable",
+                               "note": "The live Genie MCP probe couldn't be completed. Not assessed."}
+    metrics = {**probe["metrics"], "spaces": spaces, "enrichment_status": "complete"}
+    if mcp_summary is not None:
+        metrics["mcp_probe"] = mcp_summary
+    return {**probe, "metrics": metrics,
             "drill_down": _drill("Genie Agents by audit activity", drill_cols, rows) or {"rows": []}}
+
+
+# Extra, NOT-SCORED drill-down columns added only when the live MCP probe (#91) runs.
+# Diagnostics only — answered / tool-level failure / latency, never answer content.
+_MCP_DRILL_COLS = [
+    {"key": "mcp_status", "label": "MCP probe"},
+    {"key": "mcp_answered", "label": "MCP answered"},
+    {"key": "mcp_tool_failures", "label": "MCP tool-fail"},
+    {"key": "mcp_latency_ms", "label": "MCP latency (ms)"},
+]
+
+
+def _merge_mcp_into_rows(rows: list[dict], per_space: dict[str, dict]) -> None:
+    """Attach the per-agent MCP diagnostics to the drill-down rows (counts/latency only,
+    never answer content). A probed agent shows answered/N and its tool-level failures;
+    an unavailable/not-assessed agent shows its status (never a misleading "0/N answered").
+    Mutates ``rows`` in place."""
+    for row in rows:
+        diag = per_space.get(row.get("space_id"))
+        if not diag:
+            continue
+        if diag.get("available"):
+            asked = diag.get("questions_asked", 0)
+            row["mcp_status"] = "Probed"
+            row["mcp_answered"] = f"{diag.get('answered', 0)}/{asked}"
+            row["mcp_tool_failures"] = diag.get("tool_failures", 0)
+            row["mcp_latency_ms"] = diag.get("latency_ms_avg")
+        else:
+            reason = diag.get("reason") or "unavailable"
+            row["mcp_status"] = {"forbidden": "No access", "not_found": "Not available",
+                                 "no_questions": "No questions", "budget": "Budget reached",
+                                 "error": "Unavailable"}.get(reason, "Unavailable")
+            for key in ("mcp_answered", "mcp_tool_failures", "mcp_latency_ms"):
+                row[key] = None
 
 
 # ---------------------------------------------------------------------------

@@ -742,7 +742,7 @@ def _apps_update_resources(app_name, app, resources, env, auth_args):
         print("  (warning) cannot resolve the app's git_repository to preserve on a full-replace "
               "apps update (sending the update would CLEAR it); refusing the resource update.")
         return False
-    body = {"name": app_name, "resources": resources, "user_api_scopes": ["sql"],
+    body = {"name": app_name, "resources": resources, "user_api_scopes": ["sql", "genie"],
             "git_repository": git_repository}
     try:
         r = _run(["databricks", "apps", "update", app_name, "--json", json.dumps(body), *auth_args],
@@ -1355,10 +1355,13 @@ def main(argv=None):
             "git_repository": {"url": git_url, "provider": args.git_provider, "auto_deploy": False},
             "git_source": {"branch": git_branch, "source_code_path": APP_SOURCE_PATH},
             # Always the SQL warehouse; the lakebase-db resource is appended below when Lakebase
-            # history is provisioned. user_api_scopes enables OBO.
+            # history is provisioned. user_api_scopes enables OBO: `sql` for warehouse/UC reads,
+            # `genie` for the opt-in live Genie-MCP probe (#91, off unless PROBE_GENIE_MCP is set
+            # on the branch). bundle deploy applies user_api_scopes on app CREATE only — mirrors
+            # the CLAUDE.md apps-update note.
             "resources": [{"name": "sql-warehouse",
                            "sql_warehouse": {"id": warehouse, "permission": "CAN_USE"}}],
-            "user_api_scopes": ["sql"],
+            "user_api_scopes": ["sql", "genie"],
         }
         cred = env.get("GIT_CREDENTIAL_ID", "").strip()
         if cred:

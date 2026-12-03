@@ -376,7 +376,7 @@ def test_deploy_creates_git_app_built_server_side(monkeypatch, capsys):
     # `apps update` (uniform for new + existing apps), BEFORE compute starts.
     assert body["resources"] == [{"name": "sql-warehouse",
                                   "sql_warehouse": {"id": "wh-123", "permission": "CAN_USE"}}]
-    assert body["user_api_scopes"] == ["sql"]
+    assert body["user_api_scopes"] == ["sql", "genie"]
     assert "caller_credential_id" not in body["git_repository"]
     update = next(c for c in cmds if c[:3] == ["databricks", "apps", "update"])
     payload = json.loads(update[update.index("--json") + 1])
@@ -395,7 +395,7 @@ def test_deploy_creates_git_app_built_server_side(monkeypatch, capsys):
     assert payload["git_repository"]["url"] == REPO_GIT_URL
     assert payload["git_repository"]["provider"] == "gitHub"
     assert "git_source" not in payload
-    assert payload["user_api_scopes"] == ["sql"]
+    assert payload["user_api_scopes"] == ["sql", "genie"]
     i_update = cmds.index(update)
     assert i_update < i_deploy  # attach precedes the git deploy, which then still runs
     # Dedicated project created-or-reused; per-PR branch/endpoint/database created off it.
@@ -959,7 +959,7 @@ def test_deploy_opt_out_detaches_existing_lakebase(monkeypatch, capsys):
     # The detach is ALSO a full-replace update: keep git_repository, omit git_source.
     assert payload["git_repository"]["url"] == REPO_GIT_URL
     assert "git_source" not in payload
-    assert payload["user_api_scopes"] == ["sql"]
+    assert payload["user_api_scopes"] == ["sql", "genie"]
     assert all(c[:2] != ["databricks", "postgres"] for c in cmds)  # no provisioning when off
     assert "detached" in capsys.readouterr().out
 
@@ -1254,7 +1254,7 @@ def test_attach_update_body_keeps_git_repository_omits_git_source(monkeypatch, c
     payload = json.loads(update[update.index("--json") + 1])
     assert payload["git_repository"]["url"] and payload["git_repository"]["provider"]  # (a) kept
     assert "git_source" not in payload                                                 # (b) omitted
-    assert payload["user_api_scopes"] == ["sql"]
+    assert payload["user_api_scopes"] == ["sql", "genie"]
     assert {"sql-warehouse", "lakebase-db"} <= {r["name"] for r in payload["resources"]}
     i_update = cmds.index(update)
     i_deploy = next(i for i, c in enumerate(cmds) if c[:3] == ["databricks", "apps", "deploy"])

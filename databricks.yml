@@ -53,13 +53,19 @@ resources:
       # metadata reads as the *viewing user* (their UC permissions) instead of the
       # app SP, so it inherits their catalog access. Requires the workspace admin
       # to enable user authorization (Public Preview). The app degrades to the SP
-      # when no user token is forwarded. `sql` covers warehouse/UC reads.
+      # when no user token is forwarded. `sql` covers warehouse/UC reads; `genie`
+      # lets the opt-in live Genie-MCP answer-quality probe (#91, PROBE_GENIE_MCP)
+      # call each agent's managed MCP server on-behalf-of the viewer (diagnostic
+      # only — off by default, never scored).
       # (iam.current-user:read / iam.access-control:read are auto-added defaults —
       # don't list them here; they aren't settable user_api_scopes.)
-      # NOTE: bundle deploy sets user_api_scopes on app *create*; to add it to an
-      # already-created app, run: databricks apps update <name> --json '{... "user_api_scopes":["sql"] ...}'.
+      # NOTE: bundle deploy sets user_api_scopes on app *create* ONLY; to add a scope
+      # to an already-created app, run:
+      #   databricks apps update <name> --json '{... "user_api_scopes":["sql","genie"] ...}'
+      # (preserve the warehouse resource and git config in that same body).
       user_api_scopes:
         - sql
+        - genie
       resources:
         - name: sql-warehouse
           sql_warehouse:

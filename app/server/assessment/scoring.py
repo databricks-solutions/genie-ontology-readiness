@@ -18,6 +18,8 @@ from server.pillars import (
     TOP_GAPS_LIMIT,
 )
 from server.assessment.probes import PROBES, prime_request_sources, _progress_sink, enrich_genie_probe
+from server.assessment.genie_mcp import GENIE_MCP_BUDGET_SECONDS
+from server.config import PROBE_GENIE_MCP
 from server.sql_client import (
     start_identity_capture,
     resolved_identity,
@@ -29,7 +31,12 @@ from server.impact import OVERALL_FRAMING, gap_impact, pillar_impact
 from server.security import safe_error
 
 logger = logging.getLogger(__name__)
-_GENIE_ENRICH_TIMEOUT_SECONDS = 45
+# The deferred Genie enrichment (names + curation) budget. When the opt-in live
+# MCP probe (#91) is enabled it runs inside the same deferred phase, so extend the
+# cap by its self-contained wall-clock budget — the default path (flag off) keeps
+# the exact 45 s it always had. The audit-based score is delivered before this runs,
+# so neither value delays the score.
+_GENIE_ENRICH_TIMEOUT_SECONDS = 45 + (GENIE_MCP_BUDGET_SECONDS if PROBE_GENIE_MCP else 0)
 
 
 def _error_probe(detail: str) -> dict:
