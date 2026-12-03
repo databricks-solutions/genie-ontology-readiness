@@ -95,13 +95,17 @@ def test_classify_is_content_free_answered_vs_tool_failure():
     assert "sql_generated" not in ok and "clarification" not in ok
 
 
-def test_select_query_tool_prefers_query_space_never_poll():
-    tools = [{"name": "poll_response_abc"}, {"name": "query_space_abc",
-             "inputSchema": {"required": ["query"]}}]
-    assert genie_mcp._select_query_tool(tools) == "query_space_abc"
-    assert genie_mcp._select_query_tool([{"name": "poll_response_abc"}]) is None  # no query_space → unavailable
-    assert genie_mcp._select_query_tool([]) is None
-    assert genie_mcp._select_query_tool("nope") is None
+def test_select_query_tool_exact_match_only():
+    tools = [{"name": "poll_response_abc"}, {"name": "query_space_other_operation"},
+             {"name": "query_space_abc", "inputSchema": {"required": ["query"]}}]
+    assert genie_mcp._select_query_tool(tools, "abc") == "query_space_abc"
+    assert genie_mcp._select_query_tool(tools, "ABC") == "query_space_abc"  # case-insensitive
+    # near-misses a bare `query_space` prefix would wrongly accept are NOT selected
+    assert genie_mcp._select_query_tool([{"name": "query_spaces"}], "abc") is None
+    assert genie_mcp._select_query_tool([{"name": "query_space_other_operation"}], "abc") is None
+    assert genie_mcp._select_query_tool([{"name": "poll_response_abc"}], "abc") is None
+    assert genie_mcp._select_query_tool([], "abc") is None
+    assert genie_mcp._select_query_tool("nope", "abc") is None
 
 
 # ---------------------------------------------------------------------------
@@ -147,6 +151,8 @@ def _fake_rpc(behaviors: dict, calls: list):
                 raise asyncio.TimeoutError()
             if mode == "http404":
                 return 404, None, {}
+            if mode == "http202":  # a 2xx that ISN'T 200, with a body → not a completed answer
+                return 202, {"result": {"content": [{"type": "text", "text": "x"}]}}, {}
             if mode == "malformed":
                 return 200, None, {}
             if mode == "rpc_error":
@@ -207,10 +213,10 @@ def test_tool_level_failure_is_measured_not_unavailable():
     assert out["summary"]["status"] == "ok"
 
 
-@pytest.mark.parametrize("mode", ["timeout", "http404", "malformed", "rpc_error", "noresult"])
+@pytest.mark.parametrize("mode", ["timeout", "http404", "http202", "malformed", "rpc_error", "noresult"])
 def test_transport_failure_during_call_is_unavailable_not_zero(mode):
-    # BLOCKING 1: a tools/call that times out / 404s / returns malformed / JSON-RPC error /
-    # missing result must NOT show as a measured "0 answered" — the agent is UNAVAILABLE.
+    # BLOCKING 1: a tools/call that times out / 404s / returns a non-200 2xx / malformed /
+    # JSON-RPC error / missing result must NOT show as a measured "0 answered" — UNAVAILABLE.
     rows = [{"space_id": "s1", "agent": "A", "type": "Standalone"}]
     out, _ = _run_probes({"s1": {"call": mode}}, rows, {"s1": ["q"]})
     diag = out["per_space"]["s1"]

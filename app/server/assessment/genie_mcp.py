@@ -15,10 +15,13 @@ benchmark questions the app can read:
   → ``tools/call``), tolerating both ``application/json`` and ``text/event-stream``
   responses and the ``Mcp-Session-Id`` / ``MCP-Protocol-Version`` session headers.
 * Asks up to ``_MCP_MAX_QUESTIONS_PER_AGENT`` of the agent's OWN questions and records
-  only **booleans / counts / latency** for each: answered, SQL generated, asked a
-  clarifying question, errored. It NEVER records, returns, or logs the answer text,
-  the generated SQL, or any result-set value (CWE-532 / CWE-209) — only the derived
-  diagnostics leave this module.
+  only **structure-derived booleans / counts / latency** for each: ``answered`` (a valid
+  result came back), a tool-level ``failure`` (the result reported ``isError`` / was
+  empty), or ``unavailable`` (a transport/protocol failure — kept separate from a measured
+  result). It does NOT derive SQL-generated / clarification (no reliable field in the
+  envelope, and scanning answer content would risk data exposure). It NEVER records,
+  returns, or logs the answer text, any structured value, or any result-set value
+  (CWE-532 / CWE-209) — only the derived diagnostics leave this module.
 
 Identity: each agent's exchange runs through the shared
 ``identity.run_obo_with_sp_fallback`` helper — the viewer (OBO) token first (the app
@@ -71,12 +74,14 @@ _MCP_PROTOCOL_VERSION = "2025-06-18"
 _MCP_HTTP_TIMEOUT = aiohttp.ClientTimeout(total=_MCP_CALL_TIMEOUT_SECONDS, connect=10,
                                           sock_connect=10, sock_read=_MCP_CALL_TIMEOUT_SECONDS)
 
-# The Genie managed-MCP server exposes TWO tools per space (observed live on a real
-# fins-canada space): `query_space_<space_id>` (the question tool; `query` arg) and
-# `poll_response_<space_id>` (async poll — NOT used for probing). Select the question
-# tool by this name prefix (never the poll tool, never merely "the first tool"), and
-# pass the question as the `query` argument. No `query_space_*` tool → unavailable.
-_QUERY_TOOL_PREFIX = "query_space"
+# The Genie managed-MCP server exposes TWO tools per space (observed live against a real
+# Genie space): `query_space_<space_id>` (the question tool; `query` arg) and
+# `poll_response_<space_id>` (async poll — NOT used for probing). Select the question tool
+# by its EXACT name `query_space_<space_id>` (never the poll tool, never merely "the first
+# tool", and — unlike a bare `query_space` prefix — never a near-miss like `query_spaces` or
+# `query_space_other_operation`), and pass the question as the `query` argument. No exact
+# `query_space_<space_id>` tool → unavailable.
+_QUERY_TOOL_PREFIX = "query_space_"
 _QUERY_ARG = "query"
 
 
@@ -280,19 +285,22 @@ def _classify(result: dict) -> dict:
     return {"answered": answered, "tool_failure": not answered}
 
 
-def _select_query_tool(tools) -> str | None:
-    """The name of the question tool from a ``tools/list`` result: the tool whose name
-    starts with ``query_space`` (``query_space_<space_id>``). NEVER the async
-    ``poll_response_<space_id>`` tool, and never merely "the first tool" — so a future
-    ordering change or an extra tool can't break selection. Returns None (→ the caller
-    reports the agent unavailable) when ``tools`` isn't a list or no ``query_space_*`` tool
-    is present. The question is always passed as the ``query`` argument."""
-    if not isinstance(tools, list):
+def _select_query_tool(tools, space_id: str) -> str | None:
+    """The name of the question tool from a ``tools/list`` result: the tool named EXACTLY
+    ``query_space_<space_id>`` (case-insensitive). This is the documented real tool name,
+    so an exact match selects it precisely while excluding the async
+    ``poll_response_<space_id>`` tool, "the first tool", and near-misses a bare
+    ``query_space`` prefix would wrongly accept (``query_spaces``,
+    ``query_space_other_operation``). Returns None (→ the caller reports the agent
+    unavailable) when ``tools`` isn't a list or the exact tool isn't present. The question
+    is always passed as the ``query`` argument."""
+    if not isinstance(tools, list) or not space_id:
         return None
+    want = f"{_QUERY_TOOL_PREFIX}{space_id}".lower()
     for tool in tools:
         if isinstance(tool, dict):
             name = tool.get("name")
-            if isinstance(name, str) and name.startswith(_QUERY_TOOL_PREFIX):
+            if isinstance(name, str) and name.lower() == want:
                 return name
     return None
 
@@ -356,7 +364,7 @@ async def _exchange(space_id: str, questions: list[str], force_sp: bool, holder:
             return _unavailable("error", "The Genie MCP endpoint's tool list couldn't be read.")
         result = parsed.get("result")
         tools = result.get("tools") if isinstance(result, dict) else None
-        tool_name = _select_query_tool(tools)
+        tool_name = _select_query_tool(tools, space_id)
         if not tool_name:
             return _unavailable("error", "The Genie MCP endpoint exposed no query_space tool to probe.")
 
@@ -381,10 +389,11 @@ async def _exchange(space_id: str, questions: list[str], force_sp: bool, holder:
             if status in (401, 403):
                 raise _McpAuthzError(status)
             # Validate the HTTP status AND the JSON-RPC/result envelope BEFORE classifying:
-            # a non-2xx, a top-level JSON-RPC `error`, an unparseable body, or a missing
-            # result envelope is a transport/protocol failure → unavailable, not measured.
+            # require EXACTLY 200 (a 202/other 2xx with a body is NOT a completed answer),
+            # and reject a top-level JSON-RPC `error`, an unparseable body, or a missing
+            # result envelope — each is a transport/protocol failure → unavailable, not measured.
             result = parsed.get("result") if isinstance(parsed, dict) else None
-            if not (200 <= status < 300) or not isinstance(parsed, dict) \
+            if status != 200 or not isinstance(parsed, dict) \
                     or parsed.get("error") is not None or not isinstance(result, dict):
                 transport_unavailable += 1
                 continue
