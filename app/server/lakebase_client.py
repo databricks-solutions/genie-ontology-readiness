@@ -5,13 +5,16 @@ import time
 import logging
 import socket
 import ssl
-import threading
 import uuid
 import asyncio
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager
 from typing import Optional
 
 from server.history_schema import LEGACY_SCHEMA
+# CWE-532 guard — concurrency-safe, refcounted. Lifted into sdk_client (phase 5)
+# so every sensitive SDK call site (credential mints here, SQL rows, Genie
+# results) shares ONE guard. Re-exported below for the existing lakebase tests.
+from server.sdk_client import _suppress_sdk_body_logging
 
 logger = logging.getLogger(__name__)
 
@@ -23,56 +26,11 @@ _pool = None
 # POST used; it bounds the mint call only, not the client construction.
 _CREDENTIAL_TIMEOUT_SECONDS = 10
 
-# The Databricks SDK transport logs full HTTP response bodies at DEBUG on this
-# logger (databricks/sdk/_base_client.py::_record_request_log), and its redactor
-# (databricks/sdk/logger/round_trip_logger.py::_mask) masks only a fixed set of
-# field names — NOT the credential-response ``token`` field — so a mint response
-# would write a LIVE Lakebase credential to the app log whenever this logger is at
-# DEBUG (CWE-532). The old raw-aiohttp path never logged the body. The body log is
-# gated solely by ``logger.isEnabledFor(DEBUG)`` and no Config knob disables it, so
-# the mint runs under _suppress_sdk_body_logging to keep the token out of the log.
-_SDK_LOGGER_NAME = "databricks.sdk"
-
-# Reference-counted suppression state, guarded by a lock because credential mints
-# CAN overlap (multiple users, concurrent credential refreshes) and each runs the
-# guard in its own worker thread. The lock serializes the enter/exit bookkeeping so
-# the ``databricks.sdk`` level is lifted exactly once (on the first active mint) and
-# restored exactly once to its ORIGINAL value (after the last concurrent mint
-# exits) — never lifted mid-overlap, never left permanently changed. Without the
-# refcount, one mint restoring on exit would un-suppress the logger while another
-# mint is still in flight (leaking its token) and could strand the level at INFO.
-_sdk_log_lock = threading.Lock()
-_sdk_log_state = {"count": 0, "saved_level": logging.NOTSET}
-
-
-@contextmanager
-def _suppress_sdk_body_logging():
-    """Keep the ``databricks.sdk`` logger above DEBUG while ANY credential mint is
-    active, so the SDK transport cannot DEBUG-log the (unredacted) credential
-    response body — concurrency-safe across overlapping mints.
-
-    Reference-counted under ``_sdk_log_lock``: the first concurrent entrant records
-    the current level and (only if DEBUG is effective) raises it to INFO; the last
-    to exit restores that saved level. The restore in ``finally`` runs even on
-    exception. Higher-severity SDK logging keeps flowing and the logger is never
-    muted globally or left modified past the final mint. Applied inside the
-    worker-thread mint (not on the event loop) so that even a mint whose
-    ``asyncio.wait_for`` times out and orphans its worker thread still suppresses a
-    late response-body log."""
-    sdk_logger = logging.getLogger(_SDK_LOGGER_NAME)
-    with _sdk_log_lock:
-        if _sdk_log_state["count"] == 0:
-            _sdk_log_state["saved_level"] = sdk_logger.level
-            if sdk_logger.getEffectiveLevel() < logging.INFO:
-                sdk_logger.setLevel(logging.INFO)
-        _sdk_log_state["count"] += 1
-    try:
-        yield
-    finally:
-        with _sdk_log_lock:
-            _sdk_log_state["count"] -= 1
-            if _sdk_log_state["count"] == 0:
-                sdk_logger.setLevel(_sdk_log_state["saved_level"])
+# Re-exported for the lakebase tests that reference ``lc._suppress_sdk_body_logging``.
+# The credential mint response is live secret material: the SDK transport DEBUG-logs
+# full response bodies and its redactor does NOT mask the credential ``token``
+# (CWE-532), so the mint runs under the shared guard (now in sdk_client).
+__all__ = ["_suppress_sdk_body_logging"]
 
 
 def _credential_shape(credential) -> str:

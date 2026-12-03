@@ -41,9 +41,13 @@ class GenieAuditCountsTest(unittest.IsolatedAsyncioTestCase):
                                   "distinct_users_30d": 5, "dashboard_embedded": 1,
                                   "last_active_date": None, "recency_days": None})
         query = execute.await_args.args[0]
-        # The workspace predicate scopes both the genie-events scan and the dashboard-refs scan.
-        self.assertEqual(query.count("CAST(workspace_id AS STRING) IN (:wsf_0)"), 2)
+        # The single source scan applies the workspace predicate once.
+        self.assertEqual(query.count("CAST(workspace_id AS STRING) IN (:wsf_0)"), 1)
+        from server.signal_spec import GENIE_ACTIVE_WINDOW_DAYS, GENIE_AUDIT_LOOKBACK_DAYS, GENIE_NAME_LOOKBACK_DAYS
+        self.assertEqual((GENIE_AUDIT_LOOKBACK_DAYS, GENIE_ACTIVE_WINDOW_DAYS, GENIE_NAME_LOOKBACK_DAYS), (30, 30, 90))
         self.assertIn("event_date >= current_date() - INTERVAL 30 DAYS", query)
+        self.assertNotIn("INTERVAL 90 DAYS", query)
+        self.assertEqual(query.count("FROM system.access.audit"), 1)
         self.assertIn("dashboard_embedded = 1", query)
         self.assertEqual(execute.await_args.kwargs["parameters"], {"wsf_0": "111"})
 
@@ -70,7 +74,7 @@ class GenieAuditCountsTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_unset_filter_scopes_to_the_app_workspace(self):
         # Post-#176: an UNSET filter defaults to THIS app's own workspace, never
-        # account-wide. The predicate carries the app workspace id (both scans).
+        # account-wide. The predicate carries the app workspace id (one scan).
         execute = AsyncMock(return_value=_counts_row(total=0, active=0))
         set_workspace_filter(None)
 
@@ -78,7 +82,7 @@ class GenieAuditCountsTest(unittest.IsolatedAsyncioTestCase):
             await probes._genie_audit_counts()
 
         query = execute.await_args.args[0]
-        self.assertEqual(query.count("CAST(workspace_id AS STRING) IN (:wsf_0)"), 2)
+        self.assertEqual(query.count("CAST(workspace_id AS STRING) IN (:wsf_0)"), 1)
         self.assertEqual(execute.await_args.kwargs["parameters"], {"wsf_0": _APP_WS})
 
     async def test_omits_workspace_predicate_only_for_explicit_all(self):
@@ -210,33 +214,32 @@ class GenieNameRestEnrichmentTest(unittest.IsolatedAsyncioTestCase):
 class ResolveGenieNamesRestTest(unittest.IsolatedAsyncioTestCase):
     async def test_resolves_titles_sp_only_and_skips_non_hex(self):
         titles = {"01f1aaaa": "Sales", "01f1bbbb": None}
-        title = AsyncMock(side_effect=lambda host, headers, sid: titles.get(sid))
-        with patch.object(probes, "get_workspace_host", return_value="https://ws"), \
-             patch.object(probes, "get_auth_headers", return_value={"Authorization": "Bearer sp"}) as gah, \
+        title = AsyncMock(side_effect=lambda sid: titles.get(sid))
+        wc = AsyncMock(return_value=object())
+        with patch.object(probes, "workspace_client", wc), \
              patch.object(probes, "_genie_space_title", title):
             out = await probes._resolve_genie_names_rest(["01f1aaaa", "01f1bbbb", "new", ""])
         self.assertEqual(out, {"01f1aaaa": "Sales"})       # only the one with a title
-        gah.assert_called_once_with(force_sp=True)          # SP-only, never OBO
-        looked_up = {c.args[2] for c in title.await_args_list}
+        # SP-only, never OBO: the Genie REST client is always built force_sp=True.
+        self.assertTrue(wc.await_args_list)
+        self.assertTrue(all(c.kwargs.get("force_sp") is True for c in wc.await_args_list))
+        looked_up = {c.args[0] for c in title.await_args_list}
         self.assertEqual(looked_up, {"01f1aaaa", "01f1bbbb"})  # 'new' / '' are not hex-shaped
 
     async def test_caps_the_number_of_lookups(self):
         ids = [f"01f1{i:04x}" for i in range(probes._GENIE_NAME_REST_MAX + 10)]
         title = AsyncMock(return_value="x")
-        with patch.object(probes, "get_workspace_host", return_value="https://ws"), \
-             patch.object(probes, "get_auth_headers", return_value={"Authorization": "Bearer sp"}), \
+        with patch.object(probes, "workspace_client", AsyncMock(return_value=object())), \
              patch.object(probes, "_genie_space_title", title):
             await probes._resolve_genie_names_rest(ids)
         self.assertEqual(title.await_count, probes._GENIE_NAME_REST_MAX)
 
-    async def test_degrades_when_no_host_or_headers(self):
-        title = AsyncMock(return_value="x")
-        with patch.object(probes, "get_workspace_host", return_value=""), \
-             patch.object(probes, "get_auth_headers", return_value=None), \
-             patch.object(probes, "_genie_space_title", title):
+    async def test_degrades_when_no_client(self):
+        # The SP-only client can't be built (no workspace host): every lookup degrades
+        # to no title, and the map is empty — no name leaks and nothing crashes.
+        with patch.object(probes, "workspace_client", AsyncMock(side_effect=RuntimeError("no host"))):
             out = await probes._resolve_genie_names_rest(["01f1aaaa"])
         self.assertEqual(out, {})
-        title.assert_not_awaited()
 
     async def test_empty_input_makes_no_calls(self):
         title = AsyncMock()

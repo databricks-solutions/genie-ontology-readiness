@@ -152,7 +152,7 @@ class DeferredGenieTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(initial["type"], "pillar_progress")
                 self.assertEqual(heartbeat["type"], "pillar_progress")
                 self.assertEqual(heartbeat["key"], "genie_agents")
-                self.assertIn("Scanning 90 days", heartbeat["detail"])
+                self.assertIn("Scanning 30 days", heartbeat["detail"])
                 self.assertRegex(heartbeat["detail"], r"\(\d+s\)")
                 self.assertFalse(task.done())
                 release.set()
@@ -207,18 +207,17 @@ class DeferredGenieTest(unittest.IsolatedAsyncioTestCase):
             probes._progress_sink.reset(token)
 
 
-class FakeResponse:
-    def __init__(self, status, data):
-        self.status, self.data = status, data
+class _FakeGenieWC:
+    """Stands in for the SP-scoped ``WorkspaceClient`` built by ``_genie_batch``.
+    ``handler(path)`` returns the response dict or raises an SDK error (401/403 →
+    forbidden, 429/503 → transient)."""
 
-    async def __aenter__(self):
-        return self
+    def __init__(self, handler):
+        class _ApiClient:
+            def do(self, method, path, query=None):
+                return handler(path)
 
-    async def __aexit__(self, *args):
-        pass
-
-    async def json(self):
-        return self.data
+        self.api_client = _ApiClient()
 
 
 class GenieBatchTest(unittest.IsolatedAsyncioTestCase):
@@ -226,30 +225,28 @@ class GenieBatchTest(unittest.IsolatedAsyncioTestCase):
         probes._genie_cache.clear()
         self.addCleanup(probes._genie_cache.clear)
 
-    async def test_session_reuse_permission_isolation_cache_expiry_and_identity(self):
+    async def test_client_reuse_permission_isolation_cache_expiry_and_identity(self):
+        from databricks.sdk.errors import PermissionDenied
+
         calls = []
         status = {"01f1aaaa": 403, "01f1bbbb": 200}
 
-        class Session:
-            async def __aenter__(self):
-                return self
+        def handler(path):
+            sid = path.rsplit("/", 1)[-1]
+            calls.append(sid)
+            if status[sid] == 403:
+                raise PermissionDenied("no CAN_EDIT")
+            return {"title": "Readable", "serialized_space": {}}
 
-            async def __aexit__(self, *args):
-                pass
-
-            def get(self, url, **kwargs):
-                sid = url.rsplit("/", 1)[-1]
-                calls.append(sid)
-                return FakeResponse(status[sid], {"title": "Readable", "serialized_space": {}})
-
+        builder = AsyncMock(return_value=_FakeGenieWC(handler))
         rows = [{"space_id": sid, "agent": sid} for sid in status]
-        with patch.object(probes.aiohttp, "ClientSession", return_value=Session()) as sessions, \
+        with patch.object(probes, "workspace_client", builder), \
              patch.object(probes, "get_workspace_host", return_value="https://example.com"), \
-             patch.object(probes, "get_auth_headers", return_value={"Authorization": "test"}), \
              patch.dict(probes.os.environ, {"DATABRICKS_CLIENT_ID": "test-sp"}), \
              patch.object(probes.time, "monotonic", return_value=100) as now:
             first = await probes._genie_curation(rows)
-            self.assertEqual(sessions.call_count, 1)  # two agents, one session
+            self.assertEqual(builder.await_count, 1)  # two agents, one SP client built per batch
+            self.assertTrue(all(c.kwargs.get("force_sp") is True for c in builder.await_args_list))
             self.assertFalse(first[0]["readable"])
             self.assertTrue(first[1]["readable"])
             second = await probes._genie_curation(rows)
@@ -268,43 +265,42 @@ class GenieBatchTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(calls), 8)
 
     async def test_titles_cache_success_and_permission_failure(self):
-        class Session:
-            async def __aenter__(self):
-                return self
+        from databricks.sdk.errors import PermissionDenied
 
-            async def __aexit__(self, *args):
-                pass
+        blocked = {"n": False}
 
-            def get(self, url, **kwargs):
-                return FakeResponse(403 if url.endswith("aaaa") else 200, {"title": "Title"})
+        def handler(path):
+            if blocked["n"]:
+                raise AssertionError("cache miss")
+            if path.endswith("aaaa"):
+                raise PermissionDenied("denied")
+            return {"title": "Title"}
 
-        with patch.object(probes.aiohttp, "ClientSession", return_value=Session()), \
-             patch.object(probes, "get_workspace_host", return_value="https://example.com"), \
-             patch.object(probes, "get_auth_headers", return_value={"Authorization": "test"}):
+        with patch.object(probes, "workspace_client", AsyncMock(return_value=_FakeGenieWC(handler))), \
+             patch.object(probes, "get_workspace_host", return_value="https://example.com"):
             first = await probes._resolve_genie_names_rest(["01f1aaaa", "01f1bbbb"])
             self.assertEqual(first, {"01f1bbbb": "Title"})
-            self.assertEqual(len(probes._genie_cache), 2)
-            with patch.object(Session, "get", side_effect=AssertionError("cache miss")):
-                self.assertEqual(await probes._resolve_genie_names_rest(["01f1aaaa", "01f1bbbb"]), first)
+            self.assertEqual(len(probes._genie_cache), 2)  # ok AND forbidden cached independently
+            blocked["n"] = True  # any further call would raise — proves the cache serves both
+            self.assertEqual(await probes._resolve_genie_names_rest(["01f1aaaa", "01f1bbbb"]), first)
 
     async def test_throttle_backoff_and_transient_failures_are_not_cached(self):
-        responses = [FakeResponse(429, {}), FakeResponse(200, {"title": "Recovered"}),
-                     FakeResponse(503, {}), FakeResponse(503, {})]
+        from databricks.sdk.errors import TemporarilyUnavailable, TooManyRequests
 
-        class Session:
-            async def __aenter__(self):
-                return self
+        responses = [TooManyRequests("429"), {"title": "Recovered"},
+                     TemporarilyUnavailable("503"), TemporarilyUnavailable("503")]
 
-            async def __aexit__(self, *args):
-                pass
+        def handler(path):
+            item = responses.pop(0)
+            if isinstance(item, BaseException):
+                raise item
+            return item
 
-            def get(self, *args, **kwargs):
-                return responses.pop(0)
-
-        with patch.object(probes.aiohttp, "ClientSession", return_value=Session()), \
+        with patch.object(probes, "workspace_client", AsyncMock(return_value=_FakeGenieWC(handler))), \
+             patch.object(probes, "get_workspace_host", return_value="https://example.com"), \
              patch.object(probes.asyncio, "sleep", AsyncMock()) as backoff:
-            self.assertEqual(await probes._genie_space_title("https://example.com", {}, "01f1aaaa"), "Recovered")
-            self.assertIsNone(await probes._genie_space_title("https://example.com", {}, "01f1bbbb"))
+            self.assertEqual(await probes._genie_space_title("01f1aaaa"), "Recovered")
+            self.assertIsNone(await probes._genie_space_title("01f1bbbb"))
         self.assertEqual(backoff.await_count, 2)
         backoff.assert_awaited_with(0.5)
-        self.assertEqual(len(probes._genie_cache), 1)
+        self.assertEqual(len(probes._genie_cache), 1)  # only the recovered success is cached

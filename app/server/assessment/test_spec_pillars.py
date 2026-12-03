@@ -548,13 +548,14 @@ def _genie_routes(counts):
     when the audit read is refused. The per-agent drill-down and curation reads return
     nothing in these unit runs (no row matches, no standalone agents to inspect)."""
     answer = counts if isinstance(counts, Exception) else [counts]
-    return ((lambda q: "AS total" in q and "FROM standalone" in q, answer),)
+    return ((lambda q: "AS total" in q and "FROM classified" in q, answer),)
 
 
 class GenieAgentsGoldenTest(unittest.TestCase):
     """probe_genie_agents output, pinned for the graded real-usage score (#24)."""
 
-    _NONE = ("No standalone Genie Agents found in the audit log — create a curated Genie Agent "
+    _NONE = ("No evidence of standalone Genie Agents within 30 days in the audit log — "
+             "create or use a curated Genie Agent "
              "as the entry point to natural-language analytics.")
 
     def test_curated_and_heavily_used(self):
@@ -668,6 +669,16 @@ class GenieUsageBandsTest(unittest.TestCase):
         self.assertEqual(S.genie_recency_points(None), 0.0)
 
 
+def _duckdb_genie_sql(sql):
+    """Translate only Spark array/aggregate spelling; retain the query's data flow."""
+    import re
+    sql = re.sub(r"array\(([0-9, ]*)\)", r"[\1]", sql)
+    sql = sql.replace(
+        "LATERAL VIEW explode(CASE WHEN is_dashboard THEN [0, 1, 2, 3] ELSE [0] END) markers AS kind",
+        "CROSS JOIN unnest(CASE WHEN is_dashboard THEN [0, 1, 2, 3] ELSE [0] END) markers(kind)")
+    return sql.replace("system.access.audit", "audit")
+
+
 class GenieClassificationTest(unittest.TestCase):
     """The audit query classifies dashboard-embedded agents out of the scored standalone
     population and counts them separately (#24). Skipped when duckdb is not installed."""
@@ -686,6 +697,9 @@ class GenieClassificationTest(unittest.TestCase):
         # The spec SQL uses Databricks' get_json_object(json, '$.path'); map it to DuckDB's
         # json_extract_string (identical JSONPath) so the shared SQL runs unchanged here.
         con.execute("CREATE OR REPLACE MACRO get_json_object(j, p) AS json_extract_string(j, p)")
+        con.execute("CREATE OR REPLACE MACRO collect_set(x) AS coalesce(list(DISTINCT x) FILTER (WHERE x IS NOT NULL), [])")
+        con.execute("CREATE OR REPLACE MACRO collect_list(x) AS coalesce(list(x) FILTER (WHERE x IS NOT NULL), [])")
+        con.execute("CREATE OR REPLACE MACRO size(x) AS len(x)")
         con.execute("CREATE TABLE audit (event_date DATE, service_name VARCHAR, action_name VARCHAR, "
                     "request_params STRUCT(space_id VARCHAR, display_name VARCHAR), "
                     "user_identity STRUCT(email VARCHAR), response STRUCT(result VARCHAR, status_code INTEGER), workspace_id BIGINT)")
@@ -694,7 +708,7 @@ class GenieClassificationTest(unittest.TestCase):
             # standalone, active: two distinct users ask questions in the last 30 days
             "(current_date() - 3, 'aibiGenie', 'createConversationMessage', {'space_id': 'fresh', 'display_name': 'Fresh'}, {'email': 'alice@example.com'}, {'result': NULL, 'status_code': 200}, 1), "
             "(current_date() - 3, 'aibiGenie', 'genieStartConversationMessage', {'space_id': 'fresh', 'display_name': 'Fresh'}, {'email': 'bob@example.com'}, {'result': NULL, 'status_code': 200}, 1), "
-            # standalone, stale: a conversation 60 days ago (counted, not active)
+            # standalone, stale: a conversation 60 days ago (outside population window)
             "(current_date() - 60, 'aibiGenie', 'createConversationMessage', {'space_id': 'stale', 'display_name': 'Stale'}, {'email': 'alice@example.com'}, {'result': NULL, 'status_code': 200}, 1), "
             # trashed: excluded entirely
             "(current_date() - 5, 'aibiGenie', 'trashSpace', {'space_id': 'gone', 'display_name': NULL}, {'email': 'alice@example.com'}, {'result': NULL, 'status_code': 200}, 1), "
@@ -726,7 +740,7 @@ class GenieClassificationTest(unittest.TestCase):
                         [action, f"user{i}@example.com", status])
 
         async def execute(sql, **kwargs):
-            result = con.execute(sql.replace("system.access.audit", "audit"))
+            result = con.execute(_duckdb_genie_sql(sql))
             return [dict(zip([d[0] for d in result.description], row)) for row in result.fetchall()]
 
         with patch.object(probes, "execute_sql", side_effect=execute), \
@@ -737,6 +751,49 @@ class GenieClassificationTest(unittest.TestCase):
         self.assertIsNotNone(audit["total"])  # a SQL error must not pass as graceful degradation
         self.assertEqual(len(rows), 1)
         return audit, rows[0]
+
+    def test_single_pass_matches_legacy_query_for_edge_cases(self):
+        from pathlib import Path
+        import datetime
+        con = self._audit_table()
+        # Shared users, marker-only ids, non-Genie dashboard service, duplicate
+        # markers, null emails, failed questions, and both sides of the date boundary.
+        extra = [
+            (0, 'aibiGenie', 'createConversationMessage', 'second', 'alice@example.com', None, 200, 1),
+            (0, 'aibiGenie', 'createConversationMessage', 'second', None, None, 200, 1),
+            (0, 'aibiGenie', 'createConversationMessage', 'second', 'failed@example.com', None, 403, 1),
+            (30, 'aibiGenie', 'createConversationMessage', 'boundary', 'alice@example.com', None, 299, 1),
+            (31, 'aibiGenie', 'createConversationMessage', 'old31', 'old@example.com', None, 200, 1),
+            (90, 'aibiGenie', 'createConversationMessage', 'old90', 'old@example.com', None, 200, 1),
+            (0, 'aibiGenie', 'createConversationMessage', 'gone', 'gone@example.com', None, 200, 1),
+            (0, 'dashboards', 'GETDASHBOARDGENIE', 'marker-only', None,
+             '{"space_id":"dash","genie_space_id":"marker-only"}', 200, 1),
+            (0, 'dashboards', 'updateDashboardGenie', None, None,
+             '{"space_id":"dash","genie_space_id":"dash"}', 200, 1),
+            (0, 'aibiGenie', 'createConversationMessage', 'foreign', 'other@example.com', None, 200, 2),
+        ]
+        for days, service, action, sid, email, result, status, ws in extra:
+            con.execute("INSERT INTO audit VALUES (current_date() - CAST(? AS INTEGER), ?, ?, "
+                        "{'space_id': ?, 'display_name': NULL}, {'email': ?}, "
+                        "{'result': ?, 'status_code': ?}, ?)",
+                        [days, service, action, sid, email, result, status, ws])
+        legacy = (Path(__file__).parent / 'fixtures/genie_audit_counts_legacy.sql').read_text()
+        current = S.render_sql(S.GENIE_AGENTS['queries_by_id']['audit_counts']['sql'], workspace_filter='')
+        self.assertEqual(current.count('FROM system.access.audit'), 1)
+        self.assertEqual(current.count('get_json_object('), 2)
+        self.assertNotIn('INTERVAL 90 DAYS', current)
+        self.assertEqual(current.count('INTERVAL 30 DAYS'), 3)  # population + question count + users
+        for suffix in ('', ' WHERE workspace_id = 1', ' WHERE workspace_id = 999'):
+            # Filter the fixture table itself for the oracle and the rewritten query.
+            con.execute('CREATE OR REPLACE VIEW selected_audit AS SELECT * FROM audit' + suffix)
+            def execute(query):
+                return con.execute(_duckdb_genie_sql(query).replace('FROM audit\n', 'FROM selected_audit\n')).fetchone()
+            actual = execute(current)
+            self.assertEqual(actual, execute(legacy))
+            if not suffix:
+                self.assertEqual(actual, (5, 4, 6, 3, datetime.date.today(), 2))
+            if '999' in suffix:
+                self.assertEqual(actual, (0, 0, 0, 0, None, 0))
 
     def test_agent_mode_only_questions_are_used_in_aggregate_and_drill_down(self):
         for action in ("createAgenticResponse", "genieCreateAgenticResponse"):
@@ -766,12 +823,12 @@ class GenieClassificationTest(unittest.TestCase):
     def test_dashboard_embedded_excluded_from_scored_population(self):
         con = self._audit_table()
         sql = S.render_sql(S.GENIE_AGENTS["queries_by_id"]["audit_counts"]["sql"], workspace_filter="")
-        sql = sql.replace("system.access.audit", "audit").rstrip(";")
+        sql = _duckdb_genie_sql(sql).rstrip(";")
         cols = [d[0] for d in con.execute(sql).description]
         row = dict(zip(cols, con.execute(sql).fetchone()))
-        # Standalone population is fresh + stale + poll. Both 'dash' (embedded via response.result)
+        # Standalone population is fresh + poll; stale is outside 30 days. Both 'dash' (embedded via response.result)
         # and 'wrap' (the dashboard-genie row's own wrapper space_id) are dashboard-embedded.
-        self.assertEqual(row["total"], 3)             # fresh + stale + poll
+        self.assertEqual(row["total"], 2)             # fresh + poll; stale is outside 30d
         self.assertEqual(row["active_30d"], 1)        # only fresh had a conversation in 30d
         self.assertEqual(row["questions_30d"], 2)     # fresh's two conversation messages
         self.assertEqual(row["distinct_users_30d"], 2)  # alice@example.com + bob@example.com
@@ -785,12 +842,12 @@ class GenieClassificationTest(unittest.TestCase):
         import datetime
         con = self._audit_table()
         sql = S.render_sql(S.GENIE_AGENTS["queries_by_id"]["audit_counts"]["sql"], workspace_filter="")
-        sql = sql.replace("system.access.audit", "audit").rstrip(";")
+        sql = _duckdb_genie_sql(sql).rstrip(";")
         cols = [d[0] for d in con.execute(sql).description]
         row = dict(zip(cols, con.execute(sql).fetchone()))
         self.assertEqual(row["last_active_date"], datetime.date.today() - datetime.timedelta(days=3))
         # 'poll' exists in the population but contributes no activity.
-        self.assertEqual(row["total"], 3)
+        self.assertEqual(row["total"], 2)
         self.assertEqual(row["active_30d"], 1)
 
     def test_classification_is_exact_match_not_substring(self):
@@ -804,6 +861,9 @@ class GenieClassificationTest(unittest.TestCase):
             self.skipTest("duckdb not installed")
         con = duckdb.connect()
         con.execute("CREATE OR REPLACE MACRO get_json_object(j, p) AS json_extract_string(j, p)")
+        con.execute("CREATE OR REPLACE MACRO collect_set(x) AS coalesce(list(DISTINCT x) FILTER (WHERE x IS NOT NULL), [])")
+        con.execute("CREATE OR REPLACE MACRO collect_list(x) AS coalesce(list(x) FILTER (WHERE x IS NOT NULL), [])")
+        con.execute("CREATE OR REPLACE MACRO size(x) AS len(x)")
         con.execute("CREATE TABLE audit (event_date DATE, service_name VARCHAR, action_name VARCHAR, "
                     "request_params STRUCT(space_id VARCHAR, display_name VARCHAR), "
                     "user_identity STRUCT(email VARCHAR), response STRUCT(result VARCHAR, status_code INTEGER), workspace_id BIGINT)")
@@ -816,7 +876,7 @@ class GenieClassificationTest(unittest.TestCase):
             # also mentions 'abcd' as a substring, which must NOT classify 'abcd'.
             "(current_date() - 1, 'aibiGenie', 'getDashboardGenie', {'space_id': 'wrap', 'display_name': NULL}, {'email': 'alice@example.com'}, {'result': '{\"space_id\":\"abc\",\"note\":\"linked from abcd dashboard\"}', 'status_code': 200}, 1)")
         sql = S.render_sql(S.GENIE_AGENTS["queries_by_id"]["audit_counts"]["sql"], workspace_filter="")
-        sql = sql.replace("system.access.audit", "audit").rstrip(";")
+        sql = _duckdb_genie_sql(sql).rstrip(";")
         cols = [d[0] for d in con.execute(sql).description]
         row = dict(zip(cols, con.execute(sql).fetchone()))
         # 'abc' is embedded (exact $.space_id match) and 'wrap' is the dashboard-genie wrapper's
@@ -836,6 +896,9 @@ class GenieClassificationTest(unittest.TestCase):
             self.skipTest("duckdb not installed")
         con = duckdb.connect()
         con.execute("CREATE OR REPLACE MACRO get_json_object(j, p) AS json_extract_string(j, p)")
+        con.execute("CREATE OR REPLACE MACRO collect_set(x) AS coalesce(list(DISTINCT x) FILTER (WHERE x IS NOT NULL), [])")
+        con.execute("CREATE OR REPLACE MACRO collect_list(x) AS coalesce(list(x) FILTER (WHERE x IS NOT NULL), [])")
+        con.execute("CREATE OR REPLACE MACRO size(x) AS len(x)")
         con.execute("CREATE TABLE audit (event_date DATE, service_name VARCHAR, action_name VARCHAR, "
                     "request_params STRUCT(space_id VARCHAR, display_name VARCHAR), "
                     "user_identity STRUCT(email VARCHAR), response STRUCT(result VARCHAR, status_code INTEGER), workspace_id BIGINT)")
@@ -846,7 +909,7 @@ class GenieClassificationTest(unittest.TestCase):
             # wrapper-only: a getDashboardGenie row with NULL response.result; its own space_id is the wrapper
             "(current_date() - 1, 'aibiGenie', 'getDashboardGenie', {'space_id': 'wraponly', 'display_name': NULL}, {'email': 'carol@example.com'}, {'result': NULL, 'status_code': 200}, 1)")
         sql = S.render_sql(S.GENIE_AGENTS["queries_by_id"]["audit_counts"]["sql"], workspace_filter="")
-        sql = sql.replace("system.access.audit", "audit").rstrip(";")
+        sql = _duckdb_genie_sql(sql).rstrip(";")
         cols = [d[0] for d in con.execute(sql).description]
         row = dict(zip(cols, con.execute(sql).fetchone()))
         # 'wraponly' is dashboard-embedded via its own id (no response payload needed); only 'solo' is scored.
@@ -863,6 +926,9 @@ class GenieClassificationTest(unittest.TestCase):
             self.skipTest("duckdb not installed")
         con = duckdb.connect()
         con.execute("CREATE OR REPLACE MACRO get_json_object(j, p) AS json_extract_string(j, p)")
+        con.execute("CREATE OR REPLACE MACRO collect_set(x) AS coalesce(list(DISTINCT x) FILTER (WHERE x IS NOT NULL), [])")
+        con.execute("CREATE OR REPLACE MACRO collect_list(x) AS coalesce(list(x) FILTER (WHERE x IS NOT NULL), [])")
+        con.execute("CREATE OR REPLACE MACRO size(x) AS len(x)")
         con.execute("CREATE TABLE audit (event_date DATE, service_name VARCHAR, action_name VARCHAR, "
                     "request_params STRUCT(space_id VARCHAR, display_name VARCHAR), "
                     "user_identity STRUCT(email VARCHAR), response STRUCT(result VARCHAR, status_code INTEGER), workspace_id BIGINT)")
@@ -878,7 +944,7 @@ class GenieClassificationTest(unittest.TestCase):
             # d2 embedded via updateDashboardGenie, id duplicated across BOTH json paths (wrapper 'w2')
             "(current_date() - 1, 'aibiGenie', 'updateDashboardGenie', {'space_id': 'w2', 'display_name': NULL}, {'email': 'bob@example.com'}, {'result': '{\"space_id\":\"d2\",\"genie_space_id\":\"d2\"}', 'status_code': 200}, 1)")
         sql = S.render_sql(S.GENIE_AGENTS["queries_by_id"]["audit_counts"]["sql"], workspace_filter="")
-        sql = sql.replace("system.access.audit", "audit").rstrip(";")
+        sql = _duckdb_genie_sql(sql).rstrip(";")
         cols = [d[0] for d in con.execute(sql).description]
         row = dict(zip(cols, con.execute(sql).fetchone()))
         # Embedded set = {d1, d2 (counted once despite appearing in both json paths), w1, w2
@@ -923,8 +989,7 @@ class GenieCurationTest(unittest.IsolatedAsyncioTestCase):
             return "forbidden", None
 
         rows = [{"space_id": str(i), "agent": f"Agent {i}"} for i in range(40)]
-        with patch.object(probes, "get_workspace_host", return_value="https://example.com"), \
-             patch.object(probes, "get_auth_headers", return_value={"Authorization": "test"}), \
+        with patch.object(probes, "workspace_client", AsyncMock(return_value=object())), \
              patch.object(probes, "_inspect_space", side_effect=inspect):
             result = await probes._genie_curation(rows)
         self.assertEqual(peak, 10)
@@ -932,8 +997,7 @@ class GenieCurationTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(r["instructions"] is None for r in result))
 
     async def test_inspection_timeout_degrades_to_not_assessed(self):
-        with patch.object(probes, "get_workspace_host", return_value="https://example.com"), \
-             patch.object(probes, "get_auth_headers", return_value={"Authorization": "test"}), \
+        with patch.object(probes, "workspace_client", AsyncMock(return_value=object())), \
              patch.object(probes, "_inspect_space", AsyncMock()), \
              patch.object(probes.asyncio, "wait_for", side_effect=self._timeout) as wait:
             result = await probes._genie_curation([{"space_id": "slow", "agent": "Slow"}])
@@ -946,8 +1010,7 @@ class GenieCurationTest(unittest.IsolatedAsyncioTestCase):
         raise TimeoutError
 
     async def test_readable_agent_gets_counts(self):
-        with patch.object(probes, "get_workspace_host", lambda: "https://ws"), \
-             patch.object(probes, "get_auth_headers", lambda force_sp=False: {"Authorization": "Bearer x"}), \
+        with patch.object(probes, "workspace_client", AsyncMock(return_value=object())), \
              patch.object(probes, "_inspect_space",
                           AsyncMock(return_value=("ok", {"title": "Sales", "instructions": 3,
                                                          "sample_questions": 4, "example_sqls": 2,
@@ -961,8 +1024,7 @@ class GenieCurationTest(unittest.IsolatedAsyncioTestCase):
                                    "filters_snippets": 0, "expressions_snippets": 0, "measures_snippets": 0}])
 
     async def test_unreadable_agent_degrades_to_not_assessed_not_zero(self):
-        with patch.object(probes, "get_workspace_host", lambda: "https://ws"), \
-             patch.object(probes, "get_auth_headers", lambda force_sp=False: {"Authorization": "Bearer x"}), \
+        with patch.object(probes, "workspace_client", AsyncMock(return_value=object())), \
              patch.object(probes, "_inspect_space", AsyncMock(return_value=("forbidden", None))):
             spaces = await probes._genie_curation([{"space_id": "s1", "agent": "Gated"}])
         row = spaces[0]
@@ -973,16 +1035,16 @@ class GenieCurationTest(unittest.IsolatedAsyncioTestCase):
         for key in ("instructions", "sample_questions", "example_sqls", "functions", "benchmarks", "tables"):
             self.assertIsNone(row[key])
 
-    async def test_no_host_degrades_without_network(self):
-        with patch.object(probes, "get_workspace_host", lambda: ""), \
+    async def test_no_client_degrades_without_network(self):
+        # The SP-only Genie client can't be built → no serialized-space fetch is attempted.
+        with patch.object(probes, "workspace_client", AsyncMock(side_effect=RuntimeError("no host"))), \
              patch.object(probes, "_inspect_space", AsyncMock(side_effect=AssertionError("must not fetch"))):
             spaces = await probes._genie_curation([{"space_id": "s1", "agent": "Nameless"}])
         self.assertEqual(len(spaces), 1)
         self.assertFalse(spaces[0]["readable"])
 
     async def test_transient_error_degrades_to_not_assessed(self):
-        with patch.object(probes, "get_workspace_host", lambda: "https://ws"), \
-             patch.object(probes, "get_auth_headers", lambda force_sp=False: {"Authorization": "Bearer x"}), \
+        with patch.object(probes, "workspace_client", AsyncMock(return_value=object())), \
              patch.object(probes, "_inspect_space", AsyncMock(return_value=("error", None))):
             spaces = await probes._genie_curation([{"space_id": "s1", "agent": "Flaky"}])
         self.assertFalse(spaces[0]["readable"])
@@ -1101,7 +1163,7 @@ class AdoptionParityTest(unittest.TestCase):
 
 
 class GenieAuditBudgetTest(unittest.TestCase):
-    """The 90-day audit scan gets a longer poll budget, and a timeout isn't reported
+    """The 30-day audit scan gets a longer poll budget, and a timeout isn't reported
     as a missing grant (live finding while merging #119 after #128)."""
 
     def test_audit_queries_get_the_long_budget(self):
@@ -1121,7 +1183,7 @@ class GenieAuditBudgetTest(unittest.TestCase):
             with patch.object(probes, "_genie_audit_counts", AsyncMock(return_value=audit)):
                 out = asyncio.run(probes.probe_genie_agents())
         self.assertFalse(out["available"])
-        self.assertIn("timed out", out["note"])
+        self.assertIn("30-day audit-log scan timed out", out["note"])
         self.assertNotIn("needs SELECT", out["note"])
 
 

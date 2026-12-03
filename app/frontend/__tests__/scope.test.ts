@@ -100,3 +100,17 @@ describe('resolveTrendScope', () => {
     expect(resolveTrendScope(null, opts, 'c')).toBe('c');
   });
 });
+
+
+describe('Genie audit window scope', () => {
+  it('describes current and legacy windows and names the Compare difference', () => {
+    const legacy = scope(['a']);
+    const current = { ...legacy, genie_audit_lookback_days: 30 };
+    expect(scopeDetail(current)).toContain('Genie audit window: 30 days');
+    expect(scopeDetail(legacy)).toContain('90 days (legacy; window not recorded)');
+    expect(scopeDifference(legacy, current)).toContain(
+      'Genie audit window: 90 days (legacy; window not recorded) vs 30 days');
+    expect(trendRuns([run(2, 2, 'new', current), run(1, 1, 'old', legacy)], 'new')
+      .map((h) => h.id)).toEqual([2]);
+  });
+});
