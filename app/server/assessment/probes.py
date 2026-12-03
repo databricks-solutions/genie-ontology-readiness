@@ -1975,20 +1975,20 @@ async def enrich_genie_probe(probe: dict) -> dict:
 
 
 # Extra, NOT-SCORED drill-down columns added only when the live MCP probe (#91) runs.
+# Diagnostics only — answered / tool-level failure / latency, never answer content.
 _MCP_DRILL_COLS = [
     {"key": "mcp_status", "label": "MCP probe"},
     {"key": "mcp_answered", "label": "MCP answered"},
-    {"key": "mcp_sql", "label": "MCP SQL"},
-    {"key": "mcp_clarify", "label": "MCP clarify"},
-    {"key": "mcp_errors", "label": "MCP errors"},
+    {"key": "mcp_tool_failures", "label": "MCP tool-fail"},
     {"key": "mcp_latency_ms", "label": "MCP latency (ms)"},
 ]
 
 
 def _merge_mcp_into_rows(rows: list[dict], per_space: dict[str, dict]) -> None:
     """Attach the per-agent MCP diagnostics to the drill-down rows (counts/latency only,
-    never answer content). Available agents show counts; unavailable/not-assessed agents
-    show their status. Mutates ``rows`` in place."""
+    never answer content). A probed agent shows answered/N and its tool-level failures;
+    an unavailable/not-assessed agent shows its status (never a misleading "0/N answered").
+    Mutates ``rows`` in place."""
     for row in rows:
         diag = per_space.get(row.get("space_id"))
         if not diag:
@@ -1997,16 +1997,14 @@ def _merge_mcp_into_rows(rows: list[dict], per_space: dict[str, dict]) -> None:
             asked = diag.get("questions_asked", 0)
             row["mcp_status"] = "Probed"
             row["mcp_answered"] = f"{diag.get('answered', 0)}/{asked}"
-            row["mcp_sql"] = f"{diag.get('sql_generated', 0)}/{asked}"
-            row["mcp_clarify"] = diag.get("clarifications", 0)
-            row["mcp_errors"] = diag.get("errors", 0)
+            row["mcp_tool_failures"] = diag.get("tool_failures", 0)
             row["mcp_latency_ms"] = diag.get("latency_ms_avg")
         else:
             reason = diag.get("reason") or "unavailable"
             row["mcp_status"] = {"forbidden": "No access", "not_found": "Not available",
                                  "no_questions": "No questions", "budget": "Budget reached",
                                  "error": "Unavailable"}.get(reason, "Unavailable")
-            for key in ("mcp_answered", "mcp_sql", "mcp_clarify", "mcp_errors", "mcp_latency_ms"):
+            for key in ("mcp_answered", "mcp_tool_failures", "mcp_latency_ms"):
                 row[key] = None
 
 

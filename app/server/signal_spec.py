@@ -718,11 +718,15 @@ FROM classified;
          "value": "`metrics.mcp_probe` summary + per-agent drill-down diagnostics",
          "when": ("Opt-in via PROBE_GENIE_MCP (default off). In the DEFERRED enrichment phase only, ask up to a "
                   "few of each standalone agent's OWN sample/benchmark questions against its per-agent managed MCP "
-                  "server (POST /api/2.0/mcp/genie/{space_id}), on-behalf-of the viewer with a service-principal "
-                  "fallback. Record ONLY booleans/counts/latency per question — answered, SQL generated, asked a "
-                  "clarifying question, errored — never the answer text, generated SQL, or any result-set value. "
-                  "Needs the `genie` user scope and the workspace's Managed MCP preview; questions need CAN_EDIT. "
-                  "Unavailable (404/401/403/timeout) → not assessed, never a zero, never affects the score.")},
+                  "server (POST /api/2.0/mcp/genie/{space_id}); select the `query_space_*` tool (never "
+                  "poll_response), on-behalf-of the viewer with a service-principal fallback. Record ONLY the solid, "
+                  "STRUCTURE-derived booleans/counts/latency per question — answered (HTTP 200 + a valid JSON-RPC "
+                  "result with isError not truthy and non-empty content), tool-level failure (isError), and "
+                  "transport/protocol unavailable (non-2xx / JSON-RPC error / missing result / timeout) kept "
+                  "SEPARATE from a measured result. Never read, store, or log the answer text or structured values, "
+                  "and do NOT guess SQL-generated / clarification from answer content (no reliable field; privacy "
+                  "risk). Needs the `genie` user scope and the workspace's Managed MCP preview; questions need "
+                  "CAN_EDIT. Unavailable (404/401/403/timeout) → not assessed, never a zero, never affects the score.")},
     ],
     "gaps": [
         {

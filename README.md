@@ -103,9 +103,11 @@ and [Add resources to a Databricks app](https://docs.databricks.com/aws/en/dev-t
    `PROBE_GENIE_MCP=true` (default `false`). It is **diagnostic-only and never scored**: in the
    deferred enrichment phase the app asks a few of each standalone agent's **own** sample/benchmark
    questions against that agent's per-agent **managed MCP server**
-   (`POST /api/2.0/mcp/genie/{space_id}`), on-behalf-of the viewer with a service-principal fallback,
-   and records **only** booleans/counts/latency (answered, SQL generated, clarification, error) —
-   never answer text, SQL, or row values. It needs the app's **`genie` user scope** (step 6), the
+   (`POST /api/2.0/mcp/genie/{space_id}`, the `query_space_*` tool), on-behalf-of the viewer with a
+   service-principal fallback, and records **only** structure-derived booleans/counts/latency —
+   answered, tool-level failure (`isError`), and transport/protocol **unavailable** (kept separate
+   from a measured result). It never reads/stores/logs answer text or structured values, and does
+   not guess SQL-generated/clarification. It needs the app's **`genie` user scope** (step 6), the
    workspace's Genie **Managed MCP preview** enabled, `CAN_RUN` on the agent, and `CAN_EDIT` for the
    questions to be readable. A 404/401/403/timeout → the agent is "not assessed / unavailable" and
    never lowers the score. When off, the app makes **no** MCP calls and behaves exactly as before.
@@ -537,7 +539,7 @@ live-MCP row below and the deploy notes.
 | Domains (Discover domains and subdomains; needed to score this pillar) | Domains REST API (Beta) | `MANAGE DISCOVER` on the **SP**, granted by an **account admin**: Discover → ⋮ → **Manage Domains** → **Permissions** → **Grant Permissions**. Account and workspace admins hold it by default; the docs name account admins as the ones who grant it. The viewer's `sql`-scoped token can't call this API, so the app retries as the SP. Without it, the Domains pillar is **not scored**: it's left out of the overall score, and domains aren't guessed from tags |
 | UC Pages (opt-in Domains signal — `ASSESS_UC_PAGES=true`; off by default) | Knowledge Pages REST API (Beta) | The **same account-level `MANAGE DISCOVER`** on the **SP** as Domains. Pages are listed **as the SP** (the viewer's `sql`-scoped token can't call the knowledge API). Without it (or with Pages not enabled) Pages is reported **unavailable** with an actionable message — it never lowers the Domains score. Not auto-granted by the deploy scripts |
 | Genie Agents (count + activity) | `system.access.audit` (`aibiGenie` events) | `USE`+`SELECT` on `system.access` |
-| Genie live MCP answer-quality probe (opt-in — `PROBE_GENIE_MCP=true`; off by default; **diagnostic only, never scored**) | each agent's per-agent managed MCP server (`POST /api/2.0/mcp/genie/{space_id}`) | The app's `genie` user scope (`databricks.yml`; added on app **create** — on an existing app run `databricks apps update <name> --json '{... "user_api_scopes":["sql","genie"] ...}'`), the workspace's Genie **Managed MCP preview** enabled, `CAN_RUN` on the agent to probe it, and `CAN_EDIT` for its sample/benchmark questions to be readable. Probed **on-behalf-of the viewer first, SP fallback**; a 404/401/403/timeout → that agent is "not assessed / unavailable" and never lowers the score. Only booleans/counts/latency are recorded — never answer text, SQL, or row values |
+| Genie live MCP answer-quality probe (opt-in — `PROBE_GENIE_MCP=true`; off by default; **diagnostic only, never scored**) | each agent's per-agent managed MCP server (`POST /api/2.0/mcp/genie/{space_id}`) | The app's `genie` user scope (`databricks.yml`; added on app **create** — on an existing app run `databricks apps update <name> --json '{... "user_api_scopes":["sql","genie"] ...}'`), the workspace's Genie **Managed MCP preview** enabled, `CAN_RUN` on the agent to probe it, and `CAN_EDIT` for its sample/benchmark questions to be readable. Probed **on-behalf-of the viewer first, SP fallback** via the `query_space_*` tool; a 404/401/403/timeout (or any transport/protocol failure) → that agent is "not assessed / unavailable" (distinct from a measured answer), and never lowers the score. Only structure-derived booleans/counts/latency are recorded (answered, tool-level failure, unavailable) — never answer text, structured values, or row data |
 | Adoption & Activity | `system.access.audit`, `system.query.history` | `USE`+`SELECT` on `system.access` and `system.query` |
 | Top‑10 most‑accessed + certified | `system.access.table_lineage` + `information_schema.table_tags` | `USE`+`SELECT` on `system.access` + catalog metadata |
 | Plan / Assistant (LLM) | Foundation Model API | model serving / FMAPI enabled for the workspace |

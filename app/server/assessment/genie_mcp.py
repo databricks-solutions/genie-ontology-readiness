@@ -42,7 +42,6 @@ by never passing answer content to a logger or into the returned diagnostics.
 
 import asyncio
 import logging
-import re
 import time
 
 import aiohttp
@@ -72,11 +71,13 @@ _MCP_PROTOCOL_VERSION = "2025-06-18"
 _MCP_HTTP_TIMEOUT = aiohttp.ClientTimeout(total=_MCP_CALL_TIMEOUT_SECONDS, connect=10,
                                           sock_connect=10, sock_read=_MCP_CALL_TIMEOUT_SECONDS)
 
-# Detect a SQL statement inside a (non-retained) text block — used ONLY to set the
-# `sql_generated` boolean; the matched text is never stored or logged.
-_SQL_HINT_RE = re.compile(r"```sql|\bSELECT\b.+?\bFROM\b", re.IGNORECASE | re.DOTALL)
-# Keys in a tool result's structured content that carry generated SQL.
-_SQL_STRUCT_KEYS = ("sql", "query", "statement", "generated_sql")
+# The Genie managed-MCP server exposes TWO tools per space (observed live on a real
+# fins-canada space): `query_space_<space_id>` (the question tool; `query` arg) and
+# `poll_response_<space_id>` (async poll — NOT used for probing). Select the question
+# tool by this name prefix (never the poll tool, never merely "the first tool"), and
+# pass the question as the `query` argument. No `query_space_*` tool → unavailable.
+_QUERY_TOOL_PREFIX = "query_space"
+_QUERY_ARG = "query"
 
 
 class _McpAuthzError(Exception):
@@ -145,109 +146,155 @@ def extract_questions(serialized: dict, limit: int = _MCP_MAX_QUESTIONS_PER_AGEN
 # ---------------------------------------------------------------------------
 # MCP streamable-HTTP JSON-RPC client (minimal, tolerant, body never retained)
 # ---------------------------------------------------------------------------
-def _parse_jsonrpc_body(text: str, content_type: str) -> dict | None:
-    """One JSON-RPC response object from a managed-MCP reply, accepting either a plain
-    JSON body or an SSE (``text/event-stream``) body whose ``data:`` lines carry the
-    JSON. Returns the last object that has a ``result``/``error`` (the response), or
-    None if nothing parseable is present. Tolerant by design — the server may frame the
-    reply either way."""
+def _jsonrpc_matches(obj, expected_id) -> bool:
+    """A parsed object is THE response we're waiting for when it's a JSON-RPC dict that
+    either carries the request id we sent, or (when we didn't track one) a top-level
+    ``result``/``error`` envelope."""
+    if not isinstance(obj, dict):
+        return False
+    if expected_id is not None:
+        return obj.get("id") == expected_id
+    return "result" in obj or "error" in obj
+
+
+def _parse_sse_event(data_lines: list[str], expected_id) -> dict | None:
+    """Parse one accumulated SSE event's ``data:`` payload into the matching JSON-RPC
+    response, or None if it isn't valid / isn't the one we want."""
+    import json
+
+    payload = "\n".join(data_lines).strip()
+    if not payload:
+        return None
+    try:
+        obj = json.loads(payload)
+    except Exception:
+        return None
+    return obj if _jsonrpc_matches(obj, expected_id) else None
+
+
+def _parse_jsonrpc_body(text: str, content_type: str, expected_id=None) -> dict | None:
+    """One JSON-RPC response object from a FULLY-BUFFERED managed-MCP reply (plain JSON,
+    or an SSE body whose ``data:`` lines carry the JSON). Returns the object matching
+    ``expected_id`` (the id we sent), or — when ``expected_id`` is None — the last object
+    carrying a ``result``/``error`` envelope. None if nothing matching is present.
+
+    This is the buffered-fallback path; the streaming SSE reader (``_read_sse_response``)
+    is preferred for live responses so we finish as soon as the matching id arrives."""
     import json
 
     text = (text or "").strip()
     if not text:
         return None
     if "text/event-stream" in (content_type or "") or text.startswith("event:") or "\ndata:" in text:
-        chosen = None
+        chosen, data_lines = None, []
         for line in text.splitlines():
-            line = line.strip()
-            if not line.startswith("data:"):
+            line = line.rstrip("\r")
+            if line == "":  # event boundary
+                obj = _parse_sse_event(data_lines, expected_id)
+                data_lines = []
+                if obj is not None:
+                    if expected_id is not None:
+                        return obj  # the id we wanted — stop early
+                    chosen = obj
                 continue
-            chunk = line[len("data:"):].strip()
-            if not chunk:
-                continue
-            try:
-                obj = json.loads(chunk)
-            except Exception:
-                continue
-            if isinstance(obj, dict) and ("result" in obj or "error" in obj):
-                chosen = obj
-        return chosen
+            if line.startswith("data:"):
+                data_lines.append(line[len("data:"):].lstrip())
+        return chosen if chosen is not None else _parse_sse_event(data_lines, expected_id)
     try:
         obj = json.loads(text)
     except Exception:
         return None
-    return obj if isinstance(obj, dict) else None
+    if not isinstance(obj, dict):
+        return None
+    # A single plain-JSON body is the response; honour an id mismatch only when the body
+    # actually carries an id (tolerant of servers that omit it on a single response).
+    if expected_id is not None and "id" in obj and obj.get("id") != expected_id:
+        return None
+    return obj
 
 
-async def _rpc(session: aiohttp.ClientSession, url: str, headers: dict, payload: dict):
+async def _read_sse_response(resp, expected_id) -> dict | None:
+    """Stream an SSE response line-by-line and return the JSON-RPC response as soon as the
+    matching ``expected_id`` (or, when None, the first ``result``/``error`` envelope)
+    arrives — so we do NOT wait for EOF / a server that holds the stream open. Returns
+    None if the matching response never arrives before the stream ends."""
+    data_lines: list[str] = []
+    async for raw in resp.content:
+        line = raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+        line = line.rstrip("\n").rstrip("\r")
+        if line == "":  # event boundary — try to parse what we have
+            obj = _parse_sse_event(data_lines, expected_id)
+            data_lines = []
+            if obj is not None:
+                return obj
+            continue
+        if line.startswith(":"):  # SSE comment / heartbeat
+            continue
+        if line.startswith("data:"):
+            data_lines.append(line[len("data:"):].lstrip())
+    return _parse_sse_event(data_lines, expected_id)  # trailing event at EOF, if any
+
+
+async def _rpc(session: aiohttp.ClientSession, url: str, headers: dict, payload: dict,
+               *, expect_response: bool = True):
     """POST one JSON-RPC message. Returns ``(status, parsed_or_None, response_headers)``.
-    Never raises on an HTTP status; a transport error propagates to the caller."""
+    Never raises on an HTTP status; a transport error (connection/timeout) propagates to
+    the caller. ``expect_response=False`` is for notifications (no id, no result): the
+    body is not awaited/parsed, so a kept-open stream can't hang the notification."""
+    expected_id = payload.get("id")
     async with session.post(url, json=payload, headers=headers) as resp:
+        resp_headers = resp.headers
+        if not expect_response:
+            return resp.status, None, resp_headers
+        if "text/event-stream" in resp_headers.get("Content-Type", ""):
+            parsed = await _read_sse_response(resp, expected_id)
+            return resp.status, parsed, resp_headers
         body = await resp.text()
-        parsed = _parse_jsonrpc_body(body, resp.headers.get("Content-Type", ""))
-        return resp.status, parsed, resp.headers
+        return resp.status, _parse_jsonrpc_body(body, resp_headers.get("Content-Type", ""), expected_id), resp_headers
 
 
 def _classify(result: dict) -> dict:
-    """Derive the per-question diagnostics from a ``tools/call`` result, returning ONLY
-    booleans — the result object (answer text / SQL / rows) is discarded by the caller
-    immediately after.
+    """Classify ONE genuinely-returned ``tools/call`` result — EXACT to the observed Genie
+    managed-MCP envelope — returning ONLY booleans. The result object is discarded by the
+    caller immediately after; this function reads solely the STRUCTURE
+    (``isError`` + the *presence* of ``content``/``structuredContent``), never any answer
+    text or structured value (so no customer data is read, stored, or logged).
 
-    * ``answered`` — the call returned non-error content with some text.
-    * ``sql_generated`` — generated SQL is present (a structured ``sql``/``query`` field,
-      or a SQL statement in the text). Boolean only; the SQL itself is never kept.
-    * ``clarification`` — no SQL and the reply reads as a clarifying question.
-    * ``error`` — the tool reported ``isError`` or returned nothing usable.
+    The live envelope exposes no reliable, clearly-named ``generated_sql`` or
+    ``needs_clarification`` field, and scanning the answer text to guess them is both
+    unreliable and a privacy risk — so those two sub-signals are deliberately NOT derived.
+    The two solid outcomes:
+
+    * ``answered`` — ``isError`` not truthy AND some content/structuredContent is present.
+    * ``tool_failure`` — a genuinely-returned result that reported ``isError`` truthy, or
+      came back empty (no content and no structuredContent). A REAL measured answer
+      failure — distinct from a transport/protocol *unavailable* (handled by the caller).
     """
-    if not isinstance(result, dict):
-        return {"answered": False, "sql_generated": False, "clarification": False, "error": True}
-    if result.get("isError"):
-        return {"answered": False, "sql_generated": False, "clarification": False, "error": True}
-
-    text_parts: list[str] = []
+    if not isinstance(result, dict) or result.get("isError"):
+        return {"answered": False, "tool_failure": True}
     content = result.get("content")
-    if isinstance(content, list):
-        for item in content:
-            if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str):
-                text_parts.append(item["text"])
-    text_blob = "\n".join(text_parts)
-
-    sql_generated = False
     structured = result.get("structuredContent")
-    if isinstance(structured, dict):
-        for key in _SQL_STRUCT_KEYS:
-            val = structured.get(key)
-            if isinstance(val, str) and val.strip():
-                sql_generated = True
-                break
-    if not sql_generated and text_blob and _SQL_HINT_RE.search(text_blob):
-        sql_generated = True
-
-    answered = bool(text_blob.strip()) or sql_generated
-    stripped = text_blob.strip()
-    clarification = (not sql_generated) and bool(stripped) and stripped.endswith("?")
-    return {"answered": answered, "sql_generated": sql_generated,
-            "clarification": clarification, "error": not answered}
+    has_content = isinstance(content, list) and len(content) > 0
+    has_structured = isinstance(structured, dict) and len(structured) > 0
+    answered = has_content or has_structured
+    return {"answered": answered, "tool_failure": not answered}
 
 
-def _tool_and_arg(tools: list) -> tuple[str | None, str]:
-    """Pick the tool to call and the name of its text argument from a ``tools/list``
-    result. Genie's managed MCP server exposes one tool per space; take the first and
-    read its input schema's first required string property (default ``query``)."""
-    if not isinstance(tools, list) or not tools:
-        return None, "query"
-    tool = tools[0] if isinstance(tools[0], dict) else {}
-    name = tool.get("name")
-    arg = "query"
-    schema = tool.get("inputSchema") or tool.get("input_schema")
-    if isinstance(schema, dict):
-        props = schema.get("properties")
-        required = schema.get("required")
-        if isinstance(required, list) and required and isinstance(required[0], str):
-            arg = required[0]
-        elif isinstance(props, dict) and props:
-            arg = next(iter(props))
-    return name, arg
+def _select_query_tool(tools) -> str | None:
+    """The name of the question tool from a ``tools/list`` result: the tool whose name
+    starts with ``query_space`` (``query_space_<space_id>``). NEVER the async
+    ``poll_response_<space_id>`` tool, and never merely "the first tool" — so a future
+    ordering change or an extra tool can't break selection. Returns None (→ the caller
+    reports the agent unavailable) when ``tools`` isn't a list or no ``query_space_*`` tool
+    is present. The question is always passed as the ``query`` argument."""
+    if not isinstance(tools, list):
+        return None
+    for tool in tools:
+        if isinstance(tool, dict):
+            name = tool.get("name")
+            if isinstance(name, str) and name.startswith(_QUERY_TOOL_PREFIX):
+                return name
+    return None
 
 
 async def _exchange(space_id: str, questions: list[str], force_sp: bool, holder: dict) -> dict:
@@ -291,65 +338,82 @@ async def _exchange(space_id: str, questions: list[str], force_sp: bool, holder:
         if sid_header:
             session_headers["Mcp-Session-Id"] = sid_header
 
-        # 2) notifications/initialized (a notification — no id, no response expected)
+        # 2) notifications/initialized (a notification — no id, no response expected;
+        #    expect_response=False so a kept-open stream can't hang the notification).
         try:
             await _rpc(session, url, session_headers,
-                       {"jsonrpc": "2.0", "method": "notifications/initialized"})
+                       {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                       expect_response=False)
         except Exception:
             pass  # best-effort; some servers 202/204 or close early
 
-        # 3) tools/list → pick the tool + its text argument
+        # 3) tools/list → select the `query_space_*` question tool (never poll_response).
         status, parsed, _ = await _rpc(session, url, session_headers,
                                        {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
         if status in (401, 403):
             raise _McpAuthzError(status)
-        tools = ((parsed or {}).get("result") or {}).get("tools") if isinstance(parsed, dict) else None
-        tool_name, arg_name = _tool_and_arg(tools or [])
+        if status != 200 or not isinstance(parsed, dict) or parsed.get("error"):
+            return _unavailable("error", "The Genie MCP endpoint's tool list couldn't be read.")
+        result = parsed.get("result")
+        tools = result.get("tools") if isinstance(result, dict) else None
+        tool_name = _select_query_tool(tools)
         if not tool_name:
-            return _unavailable("error", "The Genie MCP endpoint exposed no callable tool.")
+            return _unavailable("error", "The Genie MCP endpoint exposed no query_space tool to probe.")
 
-        # 4) tools/call per question — booleans only, answers discarded
-        counts = {"questions_asked": 0, "answered": 0, "sql_generated": 0,
-                  "clarifications": 0, "errors": 0}
+        # 4) tools/call per question. Separate a TRANSPORT/PROTOCOL failure (unavailable —
+        #    we couldn't probe) from a genuinely-returned tool result (measured). A valid
+        #    result is classified (answered, or a tool-level failure); only valid results
+        #    count toward answered/tool_failures. No answer content is read/stored/logged.
+        measured = answered = tool_failures = transport_unavailable = 0
         latencies: list[int] = []
         for n, question in enumerate(questions[:_MCP_MAX_QUESTIONS_PER_AGENT]):
             started = time.monotonic()
             try:
                 status, parsed, _ = await _rpc(session, url, session_headers, {
                     "jsonrpc": "2.0", "id": 100 + n, "method": "tools/call",
-                    "params": {"name": tool_name, "arguments": {arg_name: question}},
+                    "params": {"name": tool_name, "arguments": {_QUERY_ARG: question}},
                 })
+            except _McpAuthzError:
+                raise
             except Exception:
-                counts["questions_asked"] += 1
-                counts["errors"] += 1
-                latencies.append(int((time.monotonic() - started) * 1000))
+                transport_unavailable += 1  # connection error / timeout → unavailable, NOT a 0 answer
                 continue
-            latencies.append(int((time.monotonic() - started) * 1000))
-            counts["questions_asked"] += 1
             if status in (401, 403):
                 raise _McpAuthzError(status)
-            result = (parsed or {}).get("result") if isinstance(parsed, dict) else None
-            diag = _classify(result if isinstance(result, dict) else {})
-            if diag["answered"]:
-                counts["answered"] += 1
-            if diag["sql_generated"]:
-                counts["sql_generated"] += 1
-            if diag["clarification"]:
-                counts["clarifications"] += 1
-            if diag["error"]:
-                counts["errors"] += 1
+            # Validate the HTTP status AND the JSON-RPC/result envelope BEFORE classifying:
+            # a non-2xx, a top-level JSON-RPC `error`, an unparseable body, or a missing
+            # result envelope is a transport/protocol failure → unavailable, not measured.
+            result = parsed.get("result") if isinstance(parsed, dict) else None
+            if not (200 <= status < 300) or not isinstance(parsed, dict) \
+                    or parsed.get("error") is not None or not isinstance(result, dict):
+                transport_unavailable += 1
+                continue
+            # A genuinely-returned tool result — this one is MEASURED.
+            latencies.append(int((time.monotonic() - started) * 1000))
+            measured += 1
+            diag = _classify(result)
+            answered += 1 if diag["answered"] else 0
+            tool_failures += 1 if diag["tool_failure"] else 0
+
+        # Every attempt was a transport/protocol failure → we could not probe this agent.
+        # Report unavailable (NOT "0/N answered"), kept separate from a measured bad answer.
+        if measured == 0:
+            return _unavailable("error",
+                                "The agent's MCP probes could not be completed (transport/protocol "
+                                "failure — connection, timeout, non-2xx, or an invalid response).")
 
         return {"available": True, "reason": None,
+                "questions_asked": measured, "answered": answered, "tool_failures": tool_failures,
+                "unavailable": transport_unavailable,
                 "latency_ms_avg": round(sum(latencies) / len(latencies)) if latencies else None,
-                "latency_ms_max": max(latencies) if latencies else None,
-                **counts}
+                "latency_ms_max": max(latencies) if latencies else None}
 
 
 def _unavailable(reason: str, note: str) -> dict:
     """A per-agent 'not assessed / unavailable' diagnostics record (never scored)."""
     return {"available": False, "reason": reason, "note": note,
-            "questions_asked": 0, "answered": 0, "sql_generated": 0,
-            "clarifications": 0, "errors": 0, "latency_ms_avg": None, "latency_ms_max": None}
+            "questions_asked": 0, "answered": 0, "tool_failures": 0, "unavailable": 0,
+            "latency_ms_avg": None, "latency_ms_max": None}
 
 
 async def _probe_one(space_id: str, questions: list[str]) -> dict:
@@ -387,11 +451,12 @@ def _summarize(per_space: dict[str, dict]) -> dict:
         "status": "ok" if probed else "unavailable",
         "agents_selected": len(per_space),
         "agents_probed": len(probed),
+        "agents_unavailable": len(per_space) - len(probed),
         "questions_asked": sum(d.get("questions_asked", 0) for d in probed),
         "answered": sum(d.get("answered", 0) for d in probed),
-        "sql_generated": sum(d.get("sql_generated", 0) for d in probed),
-        "clarifications": sum(d.get("clarifications", 0) for d in probed),
-        "errors": sum(d.get("errors", 0) for d in probed),
+        "tool_failures": sum(d.get("tool_failures", 0) for d in probed),
+        # transport/protocol failures among probed agents' individual questions
+        "questions_unavailable": sum(d.get("unavailable", 0) for d in probed),
     }
     if not probed:
         # Surface the most actionable shared reason so the UI shows a real note, not a 0.
@@ -441,23 +506,29 @@ async def run_mcp_probes(standalone_rows: list[dict], question_source, *,
 
     tasks = {asyncio.ensure_future(_one(r)): r for r in candidates}
     try:
-        done, pending = await asyncio.wait(tasks.keys(), timeout=GENIE_MCP_BUDGET_SECONDS)
-    except Exception:
-        done, pending = set(), set(tasks.keys())
-    for task in done:
-        try:
-            sid, diag = task.result()
-            per_space[sid] = diag
-        except Exception:
-            continue
-    for task in pending:
-        task.cancel()
-        row = tasks[task]
-        sid = row.get("space_id")
-        if sid and sid not in per_space:
-            per_space[sid] = _unavailable("budget",
-                                          "Not assessed — the live MCP probe's time budget was reached.")
-    if pending:
-        await asyncio.gather(*pending, return_exceptions=True)
+        # Wait up to the wall-clock budget for all agents.
+        done, pending = await asyncio.wait(set(tasks), timeout=GENIE_MCP_BUDGET_SECONDS)
+        for task in done:
+            try:
+                sid, diag = task.result()
+                per_space[sid] = diag
+            except Exception:
+                continue
+        # Budget reached: the still-pending agents are "not assessed (budget)".
+        for task in pending:
+            sid = tasks[task].get("space_id")
+            if sid and sid not in per_space:
+                per_space[sid] = _unavailable("budget",
+                                              "Not assessed — the live MCP probe's time budget was reached.")
+    finally:
+        # ALWAYS cancel + await every outstanding child task — including on a
+        # CancelledError (the deferred-enrichment outer timeout, or a user Stop). Without
+        # this, in-flight AND queued agent MCP calls would keep running past the budget;
+        # cancelling a queued task (still awaiting the semaphore) means it never starts a
+        # new MCP call, and awaiting lets each cancellation settle before we return/propagate.
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     return {"per_space": per_space, "summary": _summarize(per_space)}

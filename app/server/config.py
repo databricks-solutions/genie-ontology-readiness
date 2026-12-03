@@ -96,8 +96,10 @@ FORCE_SP = os.environ.get("FORCE_SP", "false").lower() == "true"
 # critical path): for each standalone agent it asks a few of the agent's own sample /
 # benchmark questions against the agent's per-agent managed MCP server
 # (POST /api/2.0/mcp/genie/{space_id}), on-behalf-of the viewer with an SP fallback,
-# and records only booleans / counts / latency (answered, SQL generated, clarification,
-# error) — never any answer text, SQL, or row values. The results are NOT scored: they
+# selecting the agent's `query_space_*` tool, and records only solid, structure-derived
+# booleans / counts / latency per question (answered, a tool-level failure, or a
+# transport/protocol unavailable) — never any answer text, structured value, or row
+# values, and it does not guess SQL-generated / clarification. The results are NOT scored: they
 # never change genie_usage_score or the pillar score. Requires the `genie` user scope
 # on the app (databricks.yml) and, for the question source, CAN_EDIT on the agent; the
 # workspace must have the Genie managed-MCP preview enabled. See README / CLAUDE.md.
