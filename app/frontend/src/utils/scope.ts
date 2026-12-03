@@ -25,6 +25,7 @@ export function scopeDetail(scope: AssessmentScope | null | undefined): string {
   if (scope.workspace_ids.length) {
     parts.push(`Workspaces (${scope.workspace_mode ?? 'include'}): ${scope.workspace_ids.join(', ')}`);
   }
+  parts.push(`Genie audit window: ${genieWindow(scope)}`);
   return parts.join('\n');
 }
 
@@ -60,11 +61,20 @@ export function resolveTrendScope(
   return picked && options.some((o) => o.hash === picked) ? picked : fallback;
 }
 
-/** Wording for Compare when two scopes differ; names the difference when the
- *  short labels alone would read the same. */
+/** Scopes recorded before the window field used the original 90-day lookback. */
+function genieWindow(scope: AssessmentScope): string {
+  return scope.genie_audit_lookback_days === undefined
+    ? '90 days (legacy; window not recorded)'
+    : `${scope.genie_audit_lookback_days} days`;
+}
+
+/** Name the audit-window difference even when catalog labels match. */
 export function scopeDifference(a: AssessmentScope | null | undefined, b: AssessmentScope | null | undefined): string {
   const la = scopeLabel(a);
   const lb = scopeLabel(b);
+  if (a && b && a.genie_audit_lookback_days !== b.genie_audit_lookback_days) {
+    return `${la} vs ${lb}; Genie audit window: ${genieWindow(a)} vs ${genieWindow(b)}`;
+  }
   return la !== lb ? `${la} vs ${lb}` : `both "${la}", but not the same catalogs, schemas or workspaces`;
 }
 

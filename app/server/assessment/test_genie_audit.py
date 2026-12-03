@@ -41,9 +41,13 @@ class GenieAuditCountsTest(unittest.IsolatedAsyncioTestCase):
                                   "distinct_users_30d": 5, "dashboard_embedded": 1,
                                   "last_active_date": None, "recency_days": None})
         query = execute.await_args.args[0]
-        # The workspace predicate scopes both the genie-events scan and the dashboard-refs scan.
-        self.assertEqual(query.count("CAST(workspace_id AS STRING) IN (:wsf_0)"), 2)
+        # The single source scan applies the workspace predicate once.
+        self.assertEqual(query.count("CAST(workspace_id AS STRING) IN (:wsf_0)"), 1)
+        from server.signal_spec import GENIE_ACTIVE_WINDOW_DAYS, GENIE_AUDIT_LOOKBACK_DAYS, GENIE_NAME_LOOKBACK_DAYS
+        self.assertEqual((GENIE_AUDIT_LOOKBACK_DAYS, GENIE_ACTIVE_WINDOW_DAYS, GENIE_NAME_LOOKBACK_DAYS), (30, 30, 90))
         self.assertIn("event_date >= current_date() - INTERVAL 30 DAYS", query)
+        self.assertNotIn("INTERVAL 90 DAYS", query)
+        self.assertEqual(query.count("FROM system.access.audit"), 1)
         self.assertIn("dashboard_embedded = 1", query)
         self.assertEqual(execute.await_args.kwargs["parameters"], {"wsf_0": "111"})
 
@@ -70,7 +74,7 @@ class GenieAuditCountsTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_unset_filter_scopes_to_the_app_workspace(self):
         # Post-#176: an UNSET filter defaults to THIS app's own workspace, never
-        # account-wide. The predicate carries the app workspace id (both scans).
+        # account-wide. The predicate carries the app workspace id (one scan).
         execute = AsyncMock(return_value=_counts_row(total=0, active=0))
         set_workspace_filter(None)
 
@@ -78,7 +82,7 @@ class GenieAuditCountsTest(unittest.IsolatedAsyncioTestCase):
             await probes._genie_audit_counts()
 
         query = execute.await_args.args[0]
-        self.assertEqual(query.count("CAST(workspace_id AS STRING) IN (:wsf_0)"), 2)
+        self.assertEqual(query.count("CAST(workspace_id AS STRING) IN (:wsf_0)"), 1)
         self.assertEqual(execute.await_args.kwargs["parameters"], {"wsf_0": _APP_WS})
 
     async def test_omits_workspace_predicate_only_for_explicit_all(self):

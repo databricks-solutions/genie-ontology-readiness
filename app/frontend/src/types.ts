@@ -203,6 +203,7 @@ export interface Scorecard {
 // What a run covered (#89). Lower-cased, sorted names; [] catalogs = all catalogs,
 // [] workspace_ids = all workspaces. null on snapshots saved before scopes existed.
 export interface AssessmentScope {
+  genie_audit_lookback_days?: number;
   catalogs: string[];
   schemas: string[];
   workspace_mode: 'include' | 'exclude' | null;
