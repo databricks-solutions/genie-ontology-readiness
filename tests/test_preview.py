@@ -110,7 +110,8 @@ def _mock(monkeypatch, env, *, existing=None, auth_ok=True, isatty=True, confirm
           pre_deploy_ids=(), deploy_emits_id=True, reveal_new=True, snapshot_bad=None,
           hang=None, sp_client_id="sp-abc-123", lb_existing=(), pg_db_name=None,
           attached_branch=None, pg_fail=None, branch_missing=False, pg_conflict=None,
-          create_sp_empty=False):
+          create_sp_empty=False, wh_list=(), wh_get=None, created_wh_id="wh-created",
+          wh_create_fail=False, wh_create_no_id=False, wh_delete_missing=False):
     """Install a fake subprocess.run + stdin and return the recorded (cmd, kwargs) calls.
 
     existing: None -> the app does not exist (create path); True -> a default compatible
@@ -267,6 +268,38 @@ def _mock(monkeypatch, env, *, existing=None, auth_ok=True, isatty=True, confirm
         elif cmd[:3] == ["databricks", "apps", "start"]:
             started["done"] = True
             rc, err = start_rc, start_stderr
+        elif cmd[:2] == ["databricks", "warehouses"]:
+            # Dedicated per-PR warehouse model:
+            #   list   -> wh_list (iterable of {"id","name"}) as a JSON array.
+            #   get ID -> wh_get[ID] ({"id","name"}) if present, else a 404 (rc=1).
+            #   create -> {"id": created_wh_id, "name": <--name>} (or no id when wh_create_no_id,
+            #             or rc=1 when wh_create_fail).
+            #   delete -> rc=0 (or a RESOURCE_DOES_NOT_EXIST 404 when wh_delete_missing).
+            verb = cmd[2]
+            if verb == "list":
+                out = json.dumps([dict(w) for w in wh_list])
+            elif verb == "get":
+                wid = cmd[3] if len(cmd) > 3 else ""
+                found_wh = (wh_get or {}).get(wid)
+                if found_wh is not None:
+                    rc, out = 0, json.dumps(found_wh)
+                else:
+                    rc = 1
+            elif verb == "create":
+                if wh_create_fail:
+                    rc, err = 1, "PERMISSION_DENIED: cannot create warehouse"
+                else:
+                    try:
+                        wname = cmd[cmd.index("--name") + 1]
+                    except (ValueError, IndexError):
+                        wname = ""
+                    created_wh = {"name": wname}
+                    if not wh_create_no_id:
+                        created_wh["id"] = created_wh_id
+                    out = json.dumps(created_wh)
+            elif verb == "delete":
+                if wh_delete_missing:
+                    rc, err = 1, "RESOURCE_DOES_NOT_EXIST: warehouse does not exist"
         cp = subprocess.CompletedProcess(cmd, rc, stdout=out, stderr=err)
         if kwargs.get("check") and rc:
             raise subprocess.CalledProcessError(rc, cmd, output=out, stderr=err)
@@ -1263,7 +1296,8 @@ def test_destroy_refuses_without_yes_when_non_interactive(monkeypatch, capsys):
 
 
 @pytest.mark.parametrize("args, env, auth_ok, message", [
-    (["deploy", "--pr", "159"], {}, True, "WAREHOUSE_ID"),
+    # WAREHOUSE_ID is no longer required (a dedicated warehouse is created-or-reused when it is
+    # unset); the remaining pre-mutation stops are an empty --profile and an auth failure.
     (["destroy", "--pr", "159", "--profile", ""], {}, True, "--profile must not be empty"),
     (["deploy", "--pr", "159"], {"WAREHOUSE_ID": "wh"}, False, "Cannot authenticate"),
 ])
@@ -1304,3 +1338,209 @@ def test_shell_entry_point_forwards_unattended_destroy_flag(tmp_path):
                             cwd=tmp_path, env={**preview.os.environ, "PYTHON": str(interpreter)},
                             capture_output=True, text=True, check=True)
     assert result.stdout.splitlines()[1:] == ["destroy", "--pr", "159", "--yes"]
+
+
+# --- Dedicated per-PR SQL warehouse (create-on-deploy / delete-on-destroy) ---------------
+# Each preview owns an isolated serverless warehouse named gor-pr-<slug> instead of borrowing a
+# shared one via WAREHOUSE_ID. WAREHOUSE_ID stays as an OPTIONAL bring-your-own override; a BYO
+# warehouse is never created and never deleted (the destroy guard is NAME-based: only a warehouse
+# named gor-pr-<slug> is ever reaped).
+
+
+def _app_with_warehouse(wh_id):
+    """A live apps-get JSON (git source matching a default --pr deploy) whose sql-warehouse
+    resource points at `wh_id` — for managed-redeploy and destroy teardown tests."""
+    return {"url": "https://preview.example.test",
+            "service_principal_client_id": "sp-abc-123",
+            "git_repository": {"url": REPO_GIT_URL, "provider": "gitHub"},
+            "resources": [{"name": "sql-warehouse",
+                           "sql_warehouse": {"id": wh_id, "permission": "CAN_USE"}}]}
+
+
+def _wh_create_cmd(calls):
+    return next((c for c, _ in calls if c[:3] == ["databricks", "warehouses", "create"]), None)
+
+
+def test_deploy_managed_creates_dedicated_warehouse(monkeypatch, capsys):
+    """No WAREHOUSE_ID + a NEW app + no existing gor-pr-<slug> warehouse -> create a DEDICATED
+    serverless PRO warehouse named gor-pr-<slug> (small, single cluster, short auto-stop) and
+    attach ITS id as the sql-warehouse resource."""
+    calls = _mock(monkeypatch, {}, existing=None, compute_states=["STARTING", "ACTIVE"],
+                  wh_list=(), created_wh_id="wh-created")
+    preview.main(["deploy", "--pr", "159", "--no-lakebase"])
+    create = _wh_create_cmd(calls)
+    assert create is not None
+    assert create[create.index("--name") + 1] == "gor-pr-159"
+    assert create[create.index("--cluster-size") + 1] == "Small"
+    assert "--enable-serverless-compute" in create
+    assert create[create.index("--warehouse-type") + 1] == "PRO"
+    assert create[create.index("--auto-stop-mins") + 1] == "10"
+    assert create[create.index("--min-num-clusters") + 1] == "1"
+    assert create[create.index("--max-num-clusters") + 1] == "1"
+    assert "--no-wait" in create
+    # The created warehouse id is attached in the create body (replacing the use-WAREHOUSE_ID path).
+    assert _json_body(calls)["resources"] == [
+        {"name": "sql-warehouse", "sql_warehouse": {"id": "wh-created", "permission": "CAN_USE"}}]
+    assert capsys.readouterr().out.rstrip().endswith("https://preview.example.test")
+
+
+def test_deploy_managed_reuses_existing_warehouse_no_duplicate(monkeypatch):
+    """A re-deploy/re-run reuses the gor-pr-<slug> warehouse by EXACT name — never duplicates:
+    when one already exists, no `warehouses create` is issued and its id is attached."""
+    calls = _mock(monkeypatch, {}, existing=None, compute_states=["STARTING", "ACTIVE"],
+                  wh_list=[{"id": "wh-existing", "name": "gor-pr-159"}])
+    preview.main(["deploy", "--pr", "159", "--no-lakebase"])
+    cmds = _cmds(calls)
+    assert any(c[:3] == ["databricks", "warehouses", "list"] for c in cmds)
+    assert all(c[:3] != ["databricks", "warehouses", "create"] for c in cmds)  # reused, not duplicated
+    assert _json_body(calls)["resources"][0]["sql_warehouse"]["id"] == "wh-existing"
+
+
+def test_deploy_managed_redeploy_reuses_attached_warehouse(monkeypatch):
+    """Redeploying an EXISTING app that already references its gor-pr-<slug> warehouse reuses that
+    id (no create), and still redeploys from Git without recreating the app."""
+    calls = _mock(monkeypatch, {}, existing=_app_with_warehouse("wh-managed"), already_active=True,
+                  wh_list=[{"id": "wh-managed", "name": "gor-pr-159"}])
+    preview.main(["deploy", "--pr", "159", "--no-lakebase"])
+    cmds = _cmds(calls)
+    assert all(c[:3] != ["databricks", "warehouses", "create"] for c in cmds)
+    assert all(c[:3] != ["databricks", "apps", "create"] for c in cmds)
+    assert any(c[:3] == ["databricks", "apps", "deploy"] for c in cmds)
+
+
+def test_deploy_managed_existing_app_wrong_warehouse_stops(monkeypatch, capsys):
+    """An existing app that references a warehouse which is NOT its dedicated gor-pr-<slug>
+    warehouse stops WITHOUT creating an orphan (destroy + redeploy, or bring it as WAREHOUSE_ID)."""
+    calls = _mock(monkeypatch, {}, existing=_app_with_warehouse("other-wh"), already_active=True,
+                  wh_list=())
+    with pytest.raises(SystemExit) as exc:
+        preview.main(["deploy", "--pr", "159", "--no-lakebase"])
+    assert exc.value.code != 0
+    assert "not its dedicated" in capsys.readouterr().err
+    cmds = _cmds(calls)
+    assert all(c[:3] != ["databricks", "warehouses", "create"] for c in cmds)  # no orphan created
+    assert all(c[:3] != ["databricks", "apps", "deploy"] for c in cmds)
+
+
+def test_deploy_byo_warehouse_never_creates_or_lists(monkeypatch):
+    """WAREHOUSE_ID brings your own warehouse: it is attached as-is, and the tool neither creates
+    nor lists warehouses — so it can never be the owner that deletes it."""
+    calls = _mock(monkeypatch, {"WAREHOUSE_ID": "byo-wh"}, existing=None,
+                  compute_states=["STARTING", "ACTIVE"])
+    preview.main(["deploy", "--pr", "159", "--no-lakebase"])
+    cmds = _cmds(calls)
+    assert all(c[:2] != ["databricks", "warehouses"] for c in cmds)  # no create/list/get/delete
+    assert _json_body(calls)["resources"][0]["sql_warehouse"]["id"] == "byo-wh"
+
+
+def test_deploy_managed_warehouse_size_and_autostop_via_flags(monkeypatch):
+    """--warehouse-size / --warehouse-auto-stop-mins override the dedicated warehouse config."""
+    calls = _mock(monkeypatch, {}, existing=None, compute_states=["STARTING", "ACTIVE"], wh_list=())
+    preview.main(["deploy", "--pr", "159", "--no-lakebase",
+                  "--warehouse-size", "Large", "--warehouse-auto-stop-mins", "25"])
+    create = _wh_create_cmd(calls)
+    assert create[create.index("--cluster-size") + 1] == "Large"
+    assert create[create.index("--auto-stop-mins") + 1] == "25"
+
+
+def test_deploy_managed_warehouse_size_and_autostop_via_env(monkeypatch):
+    """PREVIEW_WAREHOUSE_SIZE / PREVIEW_WAREHOUSE_AUTO_STOP_MINS override the defaults too."""
+    calls = _mock(monkeypatch, {"PREVIEW_WAREHOUSE_SIZE": "Medium",
+                                "PREVIEW_WAREHOUSE_AUTO_STOP_MINS": "5"},
+                  existing=None, compute_states=["STARTING", "ACTIVE"], wh_list=())
+    preview.main(["deploy", "--pr", "159", "--no-lakebase"])
+    create = _wh_create_cmd(calls)
+    assert create[create.index("--cluster-size") + 1] == "Medium"
+    assert create[create.index("--auto-stop-mins") + 1] == "5"
+
+
+def test_deploy_rejects_bad_warehouse_auto_stop(monkeypatch, capsys):
+    """A non-integer auto-stop is rejected BEFORE any workspace mutation."""
+    calls = _mock(monkeypatch, {}, existing=None, wh_list=())
+    with pytest.raises(SystemExit) as exc:
+        preview.main(["deploy", "--pr", "159", "--no-lakebase", "--warehouse-auto-stop-mins", "soon"])
+    assert exc.value.code != 0
+    assert "auto-stop must be a whole number" in capsys.readouterr().err
+    assert all(c[:2] != ["databricks", "warehouses"] for c in _cmds(calls))
+    assert all(c[:3] != ["databricks", "apps", "create"] for c in _cmds(calls))
+
+
+def test_deploy_managed_create_failure_fails_deploy_no_app(monkeypatch, capsys):
+    """A warehouse is REQUIRED: a managed-create failure with no WAREHOUSE_ID FAILS the deploy with
+    an actionable error, BEFORE the app is created (no half-built app, no apps deploy)."""
+    calls = _mock(monkeypatch, {}, existing=None, wh_list=(), wh_create_fail=True)
+    with pytest.raises(SystemExit) as exc:
+        preview.main(["deploy", "--pr", "159", "--no-lakebase"])
+    assert exc.value.code != 0
+    err = capsys.readouterr().err
+    assert "could not create the dedicated SQL warehouse" in err
+    assert "WAREHOUSE_ID" in err  # points at the bring-your-own override
+    cmds = _cmds(calls)
+    assert all(c[:3] != ["databricks", "apps", "create"] for c in cmds)  # app never created
+    assert all(c[:3] != ["databricks", "apps", "deploy"] for c in cmds)
+
+
+def test_deploy_managed_create_without_id_fails_closed(monkeypatch, capsys):
+    """If create returns no id AND the warehouse can't be resolved by name afterward, the deploy
+    FAILS rather than attaching an unknown/empty warehouse."""
+    calls = _mock(monkeypatch, {}, existing=None, wh_list=(), wh_create_no_id=True)
+    with pytest.raises(SystemExit) as exc:
+        preview.main(["deploy", "--pr", "159", "--no-lakebase"])
+    assert exc.value.code != 0
+    assert "could not resolve its id" in capsys.readouterr().err
+    assert all(c[:3] != ["databricks", "apps", "create"] for c in _cmds(calls))
+
+
+def test_destroy_deletes_dedicated_warehouse(monkeypatch):
+    """Destroy reaps the per-PR gor-pr-<slug> warehouse discovered from the app's attached resource
+    (verified by name), after deleting the app + Lakebase branch."""
+    calls = _mock(monkeypatch, {}, existing=_app_with_warehouse("wh-managed"),
+                  wh_get={"wh-managed": {"id": "wh-managed", "name": "gor-pr-159"}})
+    preview.main(["destroy", "--pr", "159", "--yes"])
+    cmds = _cmds(calls)
+    delete = next(c for c in cmds if c[:3] == ["databricks", "warehouses", "delete"])
+    assert delete == ["databricks", "warehouses", "delete", "wh-managed"]
+    # Ordering: app -> (branch) -> warehouse.
+    i_app = next(i for i, c in enumerate(cmds) if c[:3] == ["databricks", "apps", "delete"])
+    i_wh = next(i for i, c in enumerate(cmds) if c[:3] == ["databricks", "warehouses", "delete"])
+    assert i_app < i_wh
+    assert all(c[:3] != ["databricks", "warehouses", "create"] for c in cmds)
+
+
+def test_destroy_warehouse_guard_refuses_non_preview_name(monkeypatch):
+    """The teardown NAME guard never deletes a warehouse that is not named gor-pr-<slug> — so a
+    shared/other warehouse attached to the app (e.g. a misconfigured resource) is left intact."""
+    calls = _mock(monkeypatch, {}, existing=_app_with_warehouse("shared-wh"),
+                  wh_get={"shared-wh": {"id": "shared-wh", "name": "team-shared-warehouse"}},
+                  wh_list=())
+    preview.main(["destroy", "--pr", "159", "--yes"])
+    assert all(c[:3] != ["databricks", "warehouses", "delete"] for c in _cmds(calls))
+
+
+def test_destroy_byo_warehouse_is_not_deleted(monkeypatch):
+    """A bring-your-own warehouse (named something other than gor-pr-<slug>) is NEVER deleted on
+    destroy: discovery finds no managed warehouse and nothing is deleted."""
+    calls = _mock(monkeypatch, {}, existing=_app_with_warehouse("byo-wh"),
+                  wh_get={"byo-wh": {"id": "byo-wh", "name": "my-personal-warehouse"}}, wh_list=())
+    preview.main(["destroy", "--pr", "159", "--yes"])
+    assert all(c[:3] != ["databricks", "warehouses", "delete"] for c in _cmds(calls))
+
+
+def test_destroy_tolerates_already_gone_warehouse(monkeypatch, capsys):
+    """Idempotent teardown: a delete that reports the warehouse already gone exits 0 without
+    raising."""
+    _mock(monkeypatch, {}, existing=_app_with_warehouse("wh-managed"),
+          wh_get={"wh-managed": {"id": "wh-managed", "name": "gor-pr-159"}}, wh_delete_missing=True)
+    preview.main(["destroy", "--pr", "159", "--yes"])
+    assert "SQL warehouse gor-pr-159 already gone" in capsys.readouterr().out
+
+
+def test_destroy_finds_orphan_warehouse_by_name_when_app_gone(monkeypatch):
+    """When the app is already gone, destroy still reaps a gor-pr-<slug> warehouse discovered by
+    exact name (an orphan left by a degraded deploy)."""
+    calls = _mock(monkeypatch, {}, existing=None,
+                  wh_list=[{"id": "wh-orphan", "name": "gor-pr-159"}],
+                  wh_get={"wh-orphan": {"id": "wh-orphan", "name": "gor-pr-159"}})
+    preview.main(["destroy", "--pr", "159", "--yes"])
+    delete = next(c for c in _cmds(calls) if c[:3] == ["databricks", "warehouses", "delete"])
+    assert delete == ["databricks", "warehouses", "delete", "wh-orphan"]

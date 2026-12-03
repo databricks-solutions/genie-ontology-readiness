@@ -95,6 +95,21 @@ SP_ID_TIMEOUT = int(os.environ.get("PREVIEW_SP_ID_TIMEOUT", "180"))
 # Values that opt a preview OUT of Lakebase (PREVIEW_LAKEBASE=…); anything else = on.
 _LAKEBASE_OFF_VALUES = {"off", "false", "0", "no", "none", "disable", "disabled"}
 
+# --- Per-PR dedicated SQL warehouse ------------------------------------------------------
+# Each preview owns a DEDICATED serverless SQL warehouse named gor-pr-<slug> (the same name as
+# the app), created-or-reused on deploy and reaped on destroy — so a preview never borrows (and
+# can never be throttled by) another project's warehouse. It is tuned small because a preview is
+# low-traffic: serverless PRO, a single small cluster, and a short idle auto-stop. Size and
+# auto-stop are overridable (--warehouse-size / PREVIEW_WAREHOUSE_SIZE, --warehouse-auto-stop-mins
+# / PREVIEW_WAREHOUSE_AUTO_STOP_MINS). A warehouse is REQUIRED (unlike Lakebase, which degrades to
+# stateless, a preview cannot run without one): a managed-create failure with no bring-your-own
+# WAREHOUSE_ID FAILS the deploy with an actionable error.
+DEFAULT_WAREHOUSE_SIZE = "Small"
+DEFAULT_WAREHOUSE_AUTO_STOP_MINS = 10
+# warehouses create/get/list/delete are quick (create uses --no-wait); a per-call cap still guards
+# a hung CLI call, matching the Lakebase/App call budgets.
+WAREHOUSE_CALL_TIMEOUT = int(os.environ.get("PREVIEW_WAREHOUSE_TIMEOUT", "300"))
+
 
 def validate_slug(value):
     """Return the canonical slug used for the app name gor-pr-<slug>."""
@@ -874,6 +889,225 @@ def _resolve_lakebase_project(args, env):
     return _pg_id(chosen.strip() or DEFAULT_LAKEBASE_PROJECT)
 
 
+# --- Per-PR dedicated SQL warehouse (create-on-deploy / delete-on-destroy) ---------------
+# These mirror the Lakebase create-or-reuse / name-guarded teardown pattern: a dedicated
+# warehouse named gor-pr-<slug> is created-or-reused on deploy and reaped (guarded to that exact
+# name) on destroy. The destroy guard is purely NAME-based, which is also what keeps a bring-your-
+# own WAREHOUSE_ID (necessarily named something else) from ever being deleted — the tool only ever
+# deletes a warehouse it created, and a managed warehouse always carries the gor-pr-<slug> name.
+
+
+def _warehouse_name(slug):
+    """The dedicated per-PR SQL warehouse name — deliberately the SAME as the app name,
+    gor-pr-<slug> — so teardown can discover and NAME-guard it unambiguously."""
+    return f"gor-pr-{slug}"
+
+
+def _resolve_warehouse_size(args, env):
+    """The warehouse cluster size: --warehouse-size, else PREVIEW_WAREHOUSE_SIZE, else the small
+    default. (Databricks validates the actual size string at create time.)"""
+    chosen = (getattr(args, "warehouse_size", None) or env.get("PREVIEW_WAREHOUSE_SIZE")
+              or DEFAULT_WAREHOUSE_SIZE)
+    return chosen.strip() or DEFAULT_WAREHOUSE_SIZE
+
+
+def _resolve_warehouse_auto_stop(args, env):
+    """The warehouse idle auto-stop in minutes: --warehouse-auto-stop-mins, else
+    PREVIEW_WAREHOUSE_AUTO_STOP_MINS, else the short default. Must be a non-negative whole number
+    (0 disables auto-stop); a non-integer raises ValueError (main() turns it into a clean exit)."""
+    raw = (getattr(args, "warehouse_auto_stop_mins", None)
+           or env.get("PREVIEW_WAREHOUSE_AUTO_STOP_MINS") or str(DEFAULT_WAREHOUSE_AUTO_STOP_MINS))
+    try:
+        mins = int(str(raw).strip())
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"warehouse auto-stop must be a whole number of minutes, got {raw!r}.") from exc
+    if mins < 0:
+        raise ValueError("warehouse auto-stop minutes must be >= 0 (0 disables auto-stop).")
+    return mins
+
+
+def _get_warehouse(warehouse_id, env, auth_args):
+    """The `warehouses get <id>` JSON dict, or None (empty id / nonzero / unparseable / not a
+    dict). Used to read a warehouse's NAME for the teardown guard and reuse checks."""
+    if not warehouse_id:
+        return None
+    r = _run(["databricks", "warehouses", "get", warehouse_id, *auth_args, "--output", "json"],
+             env, capture=True, timeout=WAREHOUSE_CALL_TIMEOUT)
+    if r.returncode:
+        return None
+    try:
+        parsed = json.loads(r.stdout)
+    except (ValueError, TypeError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _find_warehouse_by_name(name, env, auth_args):
+    """The id of the FIRST SQL warehouse named EXACTLY ``name``, or "" (none found, or the list
+    could not be read). Underpins create-or-reuse (exact-name reuse, so a redeploy never
+    duplicates) and name-guarded teardown discovery. `warehouses list --output json` returns
+    either a bare JSON array or a ``{"warehouses": [...]}`` object across CLI versions — both are
+    handled; anything else is treated as "none"."""
+    r = _run(["databricks", "warehouses", "list", *auth_args, "--output", "json"],
+             env, capture=True, timeout=WAREHOUSE_CALL_TIMEOUT)
+    if r.returncode:
+        return ""
+    try:
+        data = json.loads(r.stdout)
+    except (ValueError, TypeError):
+        return ""
+    if isinstance(data, list):
+        items = data
+    elif isinstance(data, dict) and isinstance(data.get("warehouses"), list):
+        items = data["warehouses"]
+    else:
+        return ""
+    for wh in items:
+        if isinstance(wh, dict) and wh.get("name") == name:
+            wid = wh.get("id") or ""
+            if wid:
+                return wid
+    return ""
+
+
+def _create_preview_warehouse(name, size, auto_stop_mins, env, auth_args):
+    """Create the dedicated serverless (PRO) SQL warehouse for this preview and return its id.
+
+    Small, single-cluster, short idle auto-stop — a preview is low-traffic. ``--no-wait`` so the
+    create does not block up to ~20 min on a RUNNING state: the warehouse auto-starts on the first
+    query, and attaching a STOPPED/STARTING warehouse to the app resource is fine. A warehouse is
+    REQUIRED, so any create failure RAISES ValueError (the deploy fails with an actionable error,
+    pointing at the create-warehouse permission or the WAREHOUSE_ID bring-your-own override) rather
+    than degrading. Because create runs BEFORE ``apps create``, a failure leaves no half-built app;
+    and a managed warehouse orphaned by a LATER failure is harmless — the next deploy reuses it by
+    name and destroy reaps it by name."""
+    print(f"  create dedicated SQL warehouse {name} "
+          f"(serverless PRO, size {size}, auto-stop {auto_stop_mins}m, 1 cluster)")
+    r = _run(["databricks", "warehouses", "create", "--name", name, "--cluster-size", size,
+              "--enable-serverless-compute", "--warehouse-type", "PRO",
+              "--auto-stop-mins", str(auto_stop_mins), "--min-num-clusters", "1",
+              "--max-num-clusters", "1", "--no-wait", "--output", "json", *auth_args],
+             env, capture=True, timeout=WAREHOUSE_CALL_TIMEOUT)
+    if r.returncode:
+        raise ValueError(
+            f"could not create the dedicated SQL warehouse '{name}': "
+            f"{(r.stderr or r.stdout).strip()[:200] or 'warehouses create failed'}. The deploying "
+            f"identity needs permission to create SQL warehouses — or pass WAREHOUSE_ID=<an "
+            f"existing warehouse id> to bring your own (then never created or deleted by this tool).")
+    try:
+        created = json.loads(r.stdout) if r.stdout.strip() else {}
+    except (ValueError, TypeError):
+        created = {}
+    wid = (created.get("id") if isinstance(created, dict) else "") or ""
+    if not wid:
+        # The create response did not carry an id; resolve it by the (just-created) exact name.
+        wid = _find_warehouse_by_name(name, env, auth_args)
+    if not wid:
+        raise ValueError(f"created the SQL warehouse '{name}' but could not resolve its id; aborting "
+                         "the deploy rather than attaching an unknown warehouse.")
+    print(f"  created SQL warehouse {name} ({wid})")
+    return wid
+
+
+def _resolve_deploy_warehouse(slug, existing, size, auto_stop_mins, env, auth_args):
+    """Resolve the SQL warehouse id to attach for a deploy; returns the id or RAISES ValueError
+    (stopping the deploy) on an unsafe/ambiguous state or a managed-create failure.
+
+    BYO (WAREHOUSE_ID set): use that warehouse as-is — NEVER created, NEVER deleted (its name is
+    not gor-pr-<slug>, which the destroy guard relies on). For an existing app, keep the historical
+    mismatch stops (a missing, or a different, sql-warehouse resource).
+
+    Managed (no WAREHOUSE_ID): a dedicated serverless warehouse named gor-pr-<slug>.
+      * NEW app      -> reuse an existing gor-pr-<slug> warehouse by exact name, else create one.
+      * EXISTING app -> the app must already reference its gor-pr-<slug> warehouse (reuse that id);
+        any OTHER attachment stops WITHOUT creating an orphan (destroy + redeploy, or set
+        WAREHOUSE_ID to the existing id to bring it as your own)."""
+    byo = env.get("WAREHOUSE_ID", "").strip()
+    have_wh = _warehouse_id(existing) if existing else ""
+    if byo:
+        if existing is not None and have_wh != byo:
+            if not have_wh:
+                raise ValueError(
+                    f"gor-pr-{slug} exists but has NO sql-warehouse resource, so the requested "
+                    f"warehouse '{byo}' would never attach. Destroy it and redeploy: "
+                    f"`scripts/preview.sh destroy --slug {slug} --yes`.")
+            raise ValueError(
+                f"gor-pr-{slug} already uses SQL warehouse '{have_wh}', not '{byo}'. Destroy it "
+                f"and redeploy, or set WAREHOUSE_ID={have_wh} to reuse the existing warehouse.")
+        return byo
+    name = _warehouse_name(slug)
+    if existing is not None:
+        if not have_wh:
+            raise ValueError(
+                f"gor-pr-{slug} exists but has NO sql-warehouse resource. Destroy it and redeploy: "
+                f"`scripts/preview.sh destroy --slug {slug} --yes`.")
+        found = _find_warehouse_by_name(name, env, auth_args)
+        if found and found == have_wh:
+            print(f"  reuse dedicated SQL warehouse {name} ({have_wh})")
+            return have_wh
+        # The app references a warehouse that is NOT the current managed gor-pr-<slug> warehouse (a
+        # manually-changed resource, a stale id after the warehouse was deleted, or a former BYO
+        # deploy). Do NOT create an orphan; stop with guidance.
+        raise ValueError(
+            f"gor-pr-{slug} references SQL warehouse '{have_wh}', which is not its dedicated '{name}' "
+            f"warehouse. Destroy it and redeploy (`scripts/preview.sh destroy --slug {slug} --yes`) "
+            f"to provision a fresh dedicated warehouse, or set WAREHOUSE_ID={have_wh} to keep using it.")
+    # New app: reuse an existing dedicated warehouse by exact name, else create a fresh one.
+    found = _find_warehouse_by_name(name, env, auth_args)
+    if found:
+        print(f"  reuse dedicated SQL warehouse {name} ({found})")
+        return found
+    return _create_preview_warehouse(name, size, auto_stop_mins, env, auth_args)
+
+
+def _find_preview_warehouse(app, slug, env, auth_args):
+    """The id of the dedicated gor-pr-<slug> warehouse to reap on destroy, or "". Prefers the
+    app's ATTACHED sql-warehouse id — but only when that warehouse is actually NAMED gor-pr-<slug>
+    (so a bring-your-own warehouse, which carries a different name, is never matched); otherwise
+    searches by exact name for an orphan left by a degraded deploy or an already-deleted app. Only
+    ever returns an id whose warehouse is named gor-pr-<slug>."""
+    name = _warehouse_name(slug)
+    attached = _warehouse_id(app) if app else ""
+    if attached:
+        wh = _get_warehouse(attached, env, auth_args)
+        if wh and wh.get("name") == name:
+            return attached
+    # The attachment is not the managed warehouse (BYO, or unreadable) -> search for an orphan by
+    # exact name. Returns "" when none exists (e.g. a BYO preview has no gor-pr-<slug> warehouse).
+    return _find_warehouse_by_name(name, env, auth_args)
+
+
+def _delete_preview_warehouse(warehouse_id, slug, env, auth_args):
+    """Delete the per-PR dedicated SQL warehouse, GUARDED to a warehouse named EXACTLY gor-pr-<slug>
+    (re-verified here via `warehouses get`, defense in depth — it can NEVER delete a shared/BYO/
+    other-named warehouse, mirroring the Lakebase branch guard). Idempotent: an already-gone
+    warehouse is tolerated. NEVER raises, so teardown always completes."""
+    if not warehouse_id:
+        return
+    name = _warehouse_name(slug)
+    wh = _get_warehouse(warehouse_id, env, auth_args)
+    if wh is None:
+        print(f"  (skipping SQL warehouse deletion: could not read warehouse {warehouse_id} to "
+              f"confirm it is named '{name}')")
+        return
+    if wh.get("name") != name:
+        print(f"  (skipping SQL warehouse deletion: warehouse {warehouse_id} is named "
+              f"'{wh.get('name')}', not '{name}')")
+        return
+    print(f"  deleting dedicated SQL warehouse {name} ({warehouse_id})")
+    r = _run(["databricks", "warehouses", "delete", warehouse_id, *auth_args], env, capture=True,
+             timeout=WAREHOUSE_CALL_TIMEOUT)
+    if r.returncode == 0:
+        print(f"  deleted SQL warehouse {name}")
+        return
+    text = (r.stdout + r.stderr).lower()
+    if any(s in text for s in ("does not exist", "not found", "resource_does_not_exist", "no such")):
+        print(f"  SQL warehouse {name} already gone")
+        return
+    print(f"  (warning) could not delete SQL warehouse {name} ({warehouse_id}): "
+          f"{(r.stderr or r.stdout).strip()[:160]}")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         prog="scripts/preview.sh",
@@ -881,21 +1115,28 @@ def main(argv=None):
                     "built server-side from a Git ref (no local Node/npm), with per-PR Lakebase "
                     "history on by default (branched off a shared dedicated project).",
         epilog="Auth: --profile, DATABRICKS_PROFILE, or normal CLI defaults (including "
-               "DATABRICKS_HOST + token). Deploy requires WAREHOUSE_ID in that workspace and a "
-               "Git branch pushed to the repo; the Databricks Apps platform builds the frontend "
-               "server-side on deploy, so NO local Node/npm and NO app/frontend/dist are needed. "
-               "Optional env: GIT_CREDENTIAL_ID (a Databricks Git-credential id if the repo needs "
-               "auth), SHARE_GROUP (all-users group to grant CAN_USE, default 'account users'; "
-               "empty to skip). Per-PR Lakebase history is ON by default: a shared dedicated "
-               "Lakebase project (--lakebase-project / PREVIEW_LAKEBASE_PROJECT, default "
-               "'gor-previews') is created-or-reused and each preview branches off it; use "
-               "--no-lakebase (or PREVIEW_LAKEBASE=off) for a stateless preview. Provisioning is "
-               "best-effort — a failure degrades to stateless, not an abort. No automatic "
-               "catalog/system grants; unavailable data degrades gracefully. Destroy deletes the "
-               "app AND the per-PR Lakebase branch+database (never the shared project), needs no "
-               "warehouse, and asks for confirmation unless --yes / --auto-approve is passed "
-               "(required for unattended teardown). Use the same workspace, slug and deploying "
-               "identity for teardown.",
+               "DATABRICKS_HOST + token). Deploy needs a Git branch pushed to the repo; the "
+               "Databricks Apps platform builds the frontend server-side on deploy, so NO local "
+               "Node/npm and NO app/frontend/dist are needed. Each preview provisions its OWN "
+               "dedicated serverless SQL warehouse named gor-pr-<slug> (created-or-reused, size "
+               "--warehouse-size / PREVIEW_WAREHOUSE_SIZE default 'Small', idle auto-stop "
+               "--warehouse-auto-stop-mins / PREVIEW_WAREHOUSE_AUTO_STOP_MINS default 10) and "
+               "reaps it on destroy — the deploying identity needs permission to create SQL "
+               "warehouses. Set WAREHOUSE_ID=<existing warehouse id> to bring your own instead "
+               "(then never created or deleted by this tool). Optional env: GIT_CREDENTIAL_ID (a "
+               "Databricks Git-credential id if the repo needs auth), SHARE_GROUP (all-users group "
+               "to grant CAN_USE, default 'account users'; empty to skip). Per-PR Lakebase history "
+               "is ON by default: a shared dedicated Lakebase project (--lakebase-project / "
+               "PREVIEW_LAKEBASE_PROJECT, default 'gor-previews') is created-or-reused and each "
+               "preview branches off it; use --no-lakebase (or PREVIEW_LAKEBASE=off) for a "
+               "stateless preview. Lakebase provisioning is best-effort — a failure degrades to "
+               "stateless, not an abort — but a warehouse is REQUIRED (a managed-create failure "
+               "with no WAREHOUSE_ID fails the deploy). No automatic catalog/system grants; "
+               "unavailable data degrades gracefully. Destroy deletes the app, the per-PR Lakebase "
+               "branch+database, AND the per-PR gor-pr-<slug> warehouse (each guarded to the "
+               "per-PR name; never the shared project or a bring-your-own warehouse), and asks for "
+               "confirmation unless --yes / --auto-approve is passed (required for unattended "
+               "teardown). Use the same workspace, slug and deploying identity for teardown.",
     )
     parser.add_argument("action", choices=("deploy", "destroy"))
     parser.add_argument("--profile", help="Your Databricks CLI profile; otherwise use normal CLI auth resolution")
@@ -912,6 +1153,13 @@ def main(argv=None):
                         f"(created-or-reused; default: PREVIEW_LAKEBASE_PROJECT or '{DEFAULT_LAKEBASE_PROJECT}')")
     parser.add_argument("--no-lakebase", dest="no_lakebase", action="store_true",
                         help="Deploy a stateless preview (no Lakebase history); same as PREVIEW_LAKEBASE=off")
+    parser.add_argument("--warehouse-size", dest="warehouse_size",
+                        help="Size of the dedicated per-PR SQL warehouse (default: PREVIEW_WAREHOUSE_SIZE "
+                        f"or '{DEFAULT_WAREHOUSE_SIZE}'). Ignored when WAREHOUSE_ID brings your own warehouse.")
+    parser.add_argument("--warehouse-auto-stop-mins", dest="warehouse_auto_stop_mins",
+                        help="Idle minutes before the dedicated per-PR SQL warehouse auto-stops "
+                        f"(default: PREVIEW_WAREHOUSE_AUTO_STOP_MINS or {DEFAULT_WAREHOUSE_AUTO_STOP_MINS}; "
+                        "0 disables). Ignored when WAREHOUSE_ID brings your own warehouse.")
     parser.add_argument("--yes", "--auto-approve", action="store_true",
                         help="Skip destroy confirmation (required for unattended/agent teardown)")
     args = parser.parse_args(argv)
@@ -931,9 +1179,14 @@ def main(argv=None):
                                    capture=True, check=True).stdout.strip()
         slug = derive_slug(pr=args.pr, slug=args.slug, branch=branch_for_slug)
         app_name = f"gor-pr-{slug}"
-        warehouse = env.get("WAREHOUSE_ID", "").strip()
-        if args.action == "deploy" and not warehouse:
-            parser.error("Set WAREHOUSE_ID to a SQL warehouse in the target workspace.")
+        # WAREHOUSE_ID is now OPTIONAL (bring-your-own); a managed per-PR warehouse is created-or-
+        # reused during deploy when it is unset. The warehouse-size / auto-stop are validated here
+        # so a bad value stops BEFORE any workspace mutation (ignored on the BYO + destroy paths).
+        if args.action == "deploy" and not env.get("WAREHOUSE_ID", "").strip():
+            warehouse_size = _resolve_warehouse_size(args, env)
+            warehouse_auto_stop = _resolve_warehouse_auto_stop(args, env)
+        else:
+            warehouse_size, warehouse_auto_stop = DEFAULT_WAREHOUSE_SIZE, DEFAULT_WAREHOUSE_AUTO_STOP_MINS
         auth = _run(["databricks", "current-user", "me", *auth_args, "--output", "json"],
                     env, capture=True)
         if auth.returncode:
@@ -955,11 +1208,22 @@ def main(argv=None):
             existing = _get_app(app_name, env, auth_args)
             branch_to_delete = (_attached_lakebase_branch(existing) if existing else "") \
                 or _preview_branch_name(project_id, slug)
+            # Discover the per-PR dedicated SQL warehouse to reap BEFORE deleting the app (its
+            # attached sql-warehouse resource is the authoritative source), falling back to the
+            # gor-pr-<slug> name for an orphan left by a degraded deploy / already-gone app. Only a
+            # warehouse NAMED gor-pr-<slug> is ever returned, so a bring-your-own warehouse (named
+            # otherwise) is never discovered — and the delete below re-verifies the name guard.
+            warehouse_to_delete = _find_preview_warehouse(existing, slug, env, auth_args)
             if not args.yes:
                 if not sys.stdin.isatty():
                     parser.error("Refusing to delete without confirmation in a non-interactive shell; "
                                  "pass --yes / --auto-approve for unattended teardown.")
-                extra = f" and Lakebase branch {branch_to_delete}" if branch_to_delete else ""
+                extras = []
+                if branch_to_delete:
+                    extras.append(f"Lakebase branch {branch_to_delete}")
+                if warehouse_to_delete:
+                    extras.append(f"SQL warehouse {_warehouse_name(slug)} ({warehouse_to_delete})")
+                extra = (" and " + " and ".join(extras)) if extras else ""
                 reply = input(f"Delete preview app {app_name}{extra} in "
                               f"{profile or 'the target workspace'}? [y/N] ")
                 if reply.strip().lower() not in ("y", "yes"):
@@ -979,10 +1243,47 @@ def main(argv=None):
             # Delete ONLY the per-PR branch + its database — NEVER the shared project.
             if branch_to_delete:
                 _delete_preview_branch(branch_to_delete, slug, env, auth_args)
+            # Delete ONLY the per-PR gor-pr-<slug> warehouse the tool created — NEVER a shared or
+            # bring-your-own warehouse (the name guard in _delete_preview_warehouse enforces this).
+            _delete_preview_warehouse(warehouse_to_delete, slug, env, auth_args)
             return
 
         # Deploy: configure the app to build server-side from the Git ref, then deploy from Git.
         git_branch, git_url = resolve_ref_and_url(args, env)
+
+        # `app_for_reconcile` is the app object the Lakebase reconcile reads (its SP id + current
+        # resources): the live app for a redeploy, or the `apps create` response for a new app.
+        app_for_reconcile = None
+        existing = _get_app(app_name, env, auth_args)
+        if existing is not None:
+            # Validate the live Git config before redeploying, so we never (a) run a Git deploy
+            # against an app that has no Git source (e.g. a legacy bundle-created preview) and fail
+            # opaquely, or (b) silently keep a stale repo. A changed BRANCH is fine — the deploy
+            # below checks out the requested ref — so only repo/provider mismatches stop here. (The
+            # sql-warehouse match is validated inside _resolve_deploy_warehouse.)
+            repo_url = (existing.get("git_repository") or {}).get("url", "").strip()
+            if not repo_url:
+                raise ValueError(
+                    f"{app_name} already exists but has NO Git source (e.g. a legacy bundle-created "
+                    f"preview, or a workspace-source app). Delete it and redeploy: "
+                    f"`scripts/preview.sh destroy --slug {slug} --yes`.")
+            if normalize_git_url(repo_url) != git_url:
+                raise ValueError(
+                    f"{app_name} already deploys from a different Git repo ({repo_url}), not {git_url}. "
+                    f"Destroy it and redeploy (`scripts/preview.sh destroy --slug {slug} --yes`), or "
+                    f"pass --git-url to match the existing repo.")
+            prov = (existing.get("git_repository") or {}).get("provider", "").lower()
+            if prov and prov != args.git_provider.lower():
+                raise ValueError(
+                    f"{app_name} already uses Git provider '{existing['git_repository']['provider']}', "
+                    f"not '{args.git_provider}'. Destroy it and redeploy, or pass --git-provider to match.")
+
+        # Resolve the SQL warehouse to attach: bring-your-own (WAREHOUSE_ID) as-is, else a dedicated
+        # serverless gor-pr-<slug> warehouse created-or-reused for this preview. A managed-create
+        # failure (no BYO id) raises here — BEFORE `apps create` — so the deploy fails cleanly with
+        # no half-built app and a warehouse is always attached when the app is created.
+        warehouse = _resolve_deploy_warehouse(slug, existing, warehouse_size, warehouse_auto_stop,
+                                              env, auth_args)
         body = {
             "name": app_name,
             "description": f"Genie Ontology Readiness — contributor preview ({slug})",
@@ -1000,44 +1301,7 @@ def main(argv=None):
                 raise ValueError("GIT_CREDENTIAL_ID must be a numeric Databricks Git-credential id.")
             body["git_repository"]["caller_credential_id"] = int(cred)
 
-        # `app_for_reconcile` is the app object the Lakebase reconcile reads (its SP id + current
-        # resources): the live app for a redeploy, or the `apps create` response for a new app.
-        app_for_reconcile = None
-        existing = _get_app(app_name, env, auth_args)
         if existing is not None:
-            # Validate the live config before redeploying, so we never (a) run a Git deploy against
-            # an app that has no Git source (e.g. a legacy bundle-created preview) and fail opaquely,
-            # or (b) silently keep stale repo/warehouse config. A changed BRANCH is fine — the deploy
-            # below checks out the requested ref — so only repo/provider/warehouse mismatches stop.
-            repo_url = (existing.get("git_repository") or {}).get("url", "").strip()
-            if not repo_url:
-                raise ValueError(
-                    f"{app_name} already exists but has NO Git source (e.g. a legacy bundle-created "
-                    f"preview, or a workspace-source app). Delete it and redeploy: "
-                    f"`scripts/preview.sh destroy --slug {slug} --yes`.")
-            if normalize_git_url(repo_url) != git_url:
-                raise ValueError(
-                    f"{app_name} already deploys from a different Git repo ({repo_url}), not {git_url}. "
-                    f"Destroy it and redeploy (`scripts/preview.sh destroy --slug {slug} --yes`), or "
-                    f"pass --git-url to match the existing repo.")
-            prov = (existing.get("git_repository") or {}).get("provider", "").lower()
-            if prov and prov != args.git_provider.lower():
-                raise ValueError(
-                    f"{app_name} already uses Git provider '{existing['git_repository']['provider']}', "
-                    f"not '{args.git_provider}'. Destroy it and redeploy, or pass --git-provider to match.")
-            # Require an EXACT sql-warehouse match: a missing resource (have_wh == "") would
-            # otherwise slip through and deploy with no warehouse ever attached, so stop on both
-            # "missing" and "different" (a different BRANCH stays fine — the deploy checks it out).
-            have_wh = _warehouse_id(existing)
-            if have_wh != warehouse:
-                if not have_wh:
-                    raise ValueError(
-                        f"{app_name} exists but has NO sql-warehouse resource, so the requested "
-                        f"warehouse '{warehouse}' would never attach. Destroy it and redeploy: "
-                        f"`scripts/preview.sh destroy --slug {slug} --yes`.")
-                raise ValueError(
-                    f"{app_name} already uses SQL warehouse '{have_wh}', not '{warehouse}'. Destroy it "
-                    f"and redeploy, or set WAREHOUSE_ID={have_wh} to reuse the existing warehouse.")
             print(f"{app_name} exists with a matching Git source; redeploying branch {git_branch} "
                   "(server-side build)")
             app_for_reconcile = existing  # has the SP id + current resources already
