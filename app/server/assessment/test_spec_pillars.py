@@ -923,8 +923,7 @@ class GenieCurationTest(unittest.IsolatedAsyncioTestCase):
             return "forbidden", None
 
         rows = [{"space_id": str(i), "agent": f"Agent {i}"} for i in range(40)]
-        with patch.object(probes, "get_workspace_host", return_value="https://example.com"), \
-             patch.object(probes, "get_auth_headers", return_value={"Authorization": "test"}), \
+        with patch.object(probes, "workspace_client", AsyncMock(return_value=object())), \
              patch.object(probes, "_inspect_space", side_effect=inspect):
             result = await probes._genie_curation(rows)
         self.assertEqual(peak, 10)
@@ -932,8 +931,7 @@ class GenieCurationTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(r["instructions"] is None for r in result))
 
     async def test_inspection_timeout_degrades_to_not_assessed(self):
-        with patch.object(probes, "get_workspace_host", return_value="https://example.com"), \
-             patch.object(probes, "get_auth_headers", return_value={"Authorization": "test"}), \
+        with patch.object(probes, "workspace_client", AsyncMock(return_value=object())), \
              patch.object(probes, "_inspect_space", AsyncMock()), \
              patch.object(probes.asyncio, "wait_for", side_effect=self._timeout) as wait:
             result = await probes._genie_curation([{"space_id": "slow", "agent": "Slow"}])
@@ -946,8 +944,7 @@ class GenieCurationTest(unittest.IsolatedAsyncioTestCase):
         raise TimeoutError
 
     async def test_readable_agent_gets_counts(self):
-        with patch.object(probes, "get_workspace_host", lambda: "https://ws"), \
-             patch.object(probes, "get_auth_headers", lambda force_sp=False: {"Authorization": "Bearer x"}), \
+        with patch.object(probes, "workspace_client", AsyncMock(return_value=object())), \
              patch.object(probes, "_inspect_space",
                           AsyncMock(return_value=("ok", {"title": "Sales", "instructions": 3,
                                                          "sample_questions": 4, "example_sqls": 2,
@@ -961,8 +958,7 @@ class GenieCurationTest(unittest.IsolatedAsyncioTestCase):
                                    "filters_snippets": 0, "expressions_snippets": 0, "measures_snippets": 0}])
 
     async def test_unreadable_agent_degrades_to_not_assessed_not_zero(self):
-        with patch.object(probes, "get_workspace_host", lambda: "https://ws"), \
-             patch.object(probes, "get_auth_headers", lambda force_sp=False: {"Authorization": "Bearer x"}), \
+        with patch.object(probes, "workspace_client", AsyncMock(return_value=object())), \
              patch.object(probes, "_inspect_space", AsyncMock(return_value=("forbidden", None))):
             spaces = await probes._genie_curation([{"space_id": "s1", "agent": "Gated"}])
         row = spaces[0]
@@ -973,16 +969,16 @@ class GenieCurationTest(unittest.IsolatedAsyncioTestCase):
         for key in ("instructions", "sample_questions", "example_sqls", "functions", "benchmarks", "tables"):
             self.assertIsNone(row[key])
 
-    async def test_no_host_degrades_without_network(self):
-        with patch.object(probes, "get_workspace_host", lambda: ""), \
+    async def test_no_client_degrades_without_network(self):
+        # The SP-only Genie client can't be built → no serialized-space fetch is attempted.
+        with patch.object(probes, "workspace_client", AsyncMock(side_effect=RuntimeError("no host"))), \
              patch.object(probes, "_inspect_space", AsyncMock(side_effect=AssertionError("must not fetch"))):
             spaces = await probes._genie_curation([{"space_id": "s1", "agent": "Nameless"}])
         self.assertEqual(len(spaces), 1)
         self.assertFalse(spaces[0]["readable"])
 
     async def test_transient_error_degrades_to_not_assessed(self):
-        with patch.object(probes, "get_workspace_host", lambda: "https://ws"), \
-             patch.object(probes, "get_auth_headers", lambda force_sp=False: {"Authorization": "Bearer x"}), \
+        with patch.object(probes, "workspace_client", AsyncMock(return_value=object())), \
              patch.object(probes, "_inspect_space", AsyncMock(return_value=("error", None))):
             spaces = await probes._genie_curation([{"space_id": "s1", "agent": "Flaky"}])
         self.assertFalse(spaces[0]["readable"])

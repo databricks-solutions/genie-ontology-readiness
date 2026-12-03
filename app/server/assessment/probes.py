@@ -84,11 +84,24 @@ from server.signal_spec import (
     gap_text,
     render_sql,
 )
+from databricks.sdk.errors import (
+    DeadlineExceeded,
+    InternalError,
+    PermissionDenied,
+    TemporarilyUnavailable,
+    TooManyRequests,
+    Unauthenticated,
+)
 from server.security import quote_ident, quote_literal, safe_error
+from server.sdk_client import async_call_protected, workspace_client
 from server.sql_client import (
     StatementTimeout, execute_sql, record_identity, record_query, record_rest_identity, _is_authz_error,
 )
 from server.user_agent import with_ua
+
+# Transport-level SDK errors worth one retry on a Genie space read (the typed
+# equivalents of the old retryable 429/5xx statuses); a 401/403 maps to "forbidden".
+_GENIE_TRANSIENT_SDK_ERRORS = (TooManyRequests, InternalError, TemporarilyUnavailable, DeadlineExceeded)
 from server.config import (
     get_workspace_host,
     get_auth_headers,
@@ -1405,9 +1418,11 @@ def _serialized_counts(data: dict, sid: str, title: str) -> tuple[str, dict | No
     }
 
 
-# Each bounded batch owns one session; child tasks inherit it. Never share sessions
-# across event loops. Cache only successes and permission denials, for five minutes.
-_genie_session = contextvars.ContextVar("genie_session", default=None)
+# Each bounded batch owns one SP-scoped SDK client; child tasks inherit it (the
+# Genie REST API isn't covered by the OBO `sql` scope, so these reads run as the app
+# service principal via force_sp=True). Cache only successes and permission denials,
+# for five minutes.
+_genie_client = contextvars.ContextVar("genie_client", default=None)
 _GENIE_CACHE_TTL = 300
 _GENIE_CACHE_MAX = 2048
 _genie_cache: dict = {}
@@ -1415,51 +1430,66 @@ _genie_cache: dict = {}
 
 @asynccontextmanager
 async def _genie_batch():
-    if _genie_session.get() is not None:
+    if _genie_client.get() is not None:
         yield
         return
-    async with aiohttp.ClientSession(timeout=_PROBE_TIMEOUT, headers=with_ua()) as session:
-        token = _genie_session.set(session)
-        try:
-            yield
-        finally:
-            _genie_session.reset(token)
+    try:
+        wc = await workspace_client(force_sp=True)
+    except Exception as e:
+        # No workspace host / construction failed: the batch degrades to "no client",
+        # so every read returns ("error", None) and the caller reports it not-assessed.
+        logger.info("no workspace client for Genie reads (%s)", type(e).__name__)
+        wc = None
+    token = _genie_client.set(wc)
+    try:
+        yield
+    finally:
+        _genie_client.reset(token)
 
 
-async def _genie_get(host: str, headers: dict, sid: str, serialized: bool = False):
+async def _genie_get(sid: str, serialized: bool = False):
+    host = get_workspace_host()
     # Runtime client id is stable through OAuth refresh. For local PAT auth, a
     # one-way credential fingerprint isolates identities without retaining tokens.
     identity = os.environ.get("DATABRICKS_CLIENT_ID")
     if not identity or os.environ.get("DATABRICKS_TOKEN"):
-        identity = hashlib.sha256(json.dumps(headers, sort_keys=True).encode()).hexdigest()
+        identity = hashlib.sha256((os.environ.get("DATABRICKS_TOKEN") or "sp").encode()).hexdigest()
     key = (host.rstrip("/"), identity, sid, serialized)
     now = time.monotonic()
     cached = _genie_cache.get(key)
     if cached and cached[0] > now:
         return cached[1]
     async with _genie_batch():
-        session = _genie_session.get()
+        wc = _genie_client.get()
         result = ("error", None)
+        if wc is None:
+            return result
+        query = {"include_serialized_space": "true"} if serialized else None
+
+        def _call():
+            # Genie responses carry titles/serialized curation — keep the SDK's DEBUG
+            # body logging off (CWE-532) on the worker thread that makes the call.
+            return wc.api_client.do("GET", f"/api/2.0/genie/spaces/{sid}", query=query)
+
         # Retry throttling/server errors once, with bounded backoff. The caller's
         # 15-second deadline includes both attempts and the wait.
         for attempt in range(2):
-            async with session.get(
-                f"{host}/api/2.0/genie/spaces/{sid}", headers=headers,
-                params={"include_serialized_space": "true"} if serialized else None,
-            ) as resp:
-                if resp.status in (401, 403):
-                    result = ("forbidden", None)
-                    break
-                if resp.status == 200:
-                    payload = await resp.json()
-                    # Retain only titles/counts, never serialized instructions or SQL.
-                    result = (_serialized_counts(payload, sid, "") if serialized else
-                              ("ok", {"title": payload.get("title") or payload.get("name")}))
-                    break
-                if resp.status != 429 and resp.status < 500:
-                    break
-            if attempt == 0:
-                await asyncio.sleep(0.5)
+            try:
+                payload = await async_call_protected(_call)
+            except (PermissionDenied, Unauthenticated):
+                result = ("forbidden", None)
+                break
+            except _GENIE_TRANSIENT_SDK_ERRORS:
+                if attempt == 0:
+                    await asyncio.sleep(0.5)
+                    continue
+                break
+            except Exception:
+                break  # other 4xx / parse failure → transient-less error
+            # Retain only titles/counts, never serialized instructions or SQL.
+            result = (_serialized_counts(payload, sid, "") if serialized else
+                      ("ok", {"title": payload.get("title") or payload.get("name")}))
+            break
     if result[0] in ("ok", "forbidden"):
         # Bounded insertion-ordered cache; expired entries are evicted first.
         for old in [k for k, v in _genie_cache.items() if v[0] <= now]:
@@ -1470,7 +1500,7 @@ async def _genie_get(host: str, headers: dict, sid: str, serialized: bool = Fals
     return result
 
 
-async def _inspect_space(host: str, headers: dict, sid: str, title: str) -> tuple[str, dict | None]:
+async def _inspect_space(sid: str, title: str) -> tuple[str, dict | None]:
     """Fetch one serialized space and count each curation dimension.
 
     Returns (status, data):
@@ -1479,7 +1509,7 @@ async def _inspect_space(host: str, headers: dict, sid: str, title: str) -> tupl
       ("error", None)       — transient/other failure
     """
     try:
-        status, data = await _genie_get(host, headers, sid, serialized=True)
+        status, data = await _genie_get(sid, serialized=True)
         if status != "ok":
             return status, None
     except Exception:
@@ -1551,7 +1581,7 @@ _GENIE_SPACE_ID_RE = re.compile(r"^[0-9a-fA-F]{8,}$")
 _GENIE_NAME_REST_MAX = 30
 
 
-async def _genie_space_title(host: str, headers: dict, sid: str) -> str | None:
+async def _genie_space_title(sid: str) -> str | None:
     """Best-effort: resolve one Genie Space's display title via the Genie REST API.
 
     ``GET /api/2.0/genie/spaces/{id}`` returns ``title`` and needs only CAN_RUN —
@@ -1559,7 +1589,7 @@ async def _genie_space_title(host: str, headers: dict, sid: str) -> str | None:
     gates behind CAN_EDIT. Returns the title, or None on any non-200 / parse failure
     so the caller keeps the raw space id."""
     try:
-        status, data = await _genie_get(host, headers, sid)
+        status, data = await _genie_get(sid)
         if status != "ok":
             return None
     except Exception:
@@ -1579,23 +1609,17 @@ async def _resolve_genie_names_rest(space_ids: list[str]) -> dict[str, str]:
     returns 404 here and keeps its id, so no cross-workspace name leaks in (the
     issue's workspace-scope constraint, matching the activity scan). Bounded to
     ``_GENIE_NAME_REST_MAX`` lookups, ten concurrent, 15 s each; degrades to ``{}``
-    on any failure (no host/headers, REST unavailable, etc.)."""
+    on any failure (no workspace client, REST unavailable, etc.). The SP-only client
+    is built once by ``_genie_batch`` (force_sp=True) and shared across the reads."""
     ids = [s for s in dict.fromkeys(space_ids) if _GENIE_SPACE_ID_RE.match(s or "")][:_GENIE_NAME_REST_MAX]
     if not ids:
-        return {}
-    try:
-        host = get_workspace_host()
-        headers = get_auth_headers(force_sp=True)  # Genie REST isn't covered by the OBO sql scope
-    except Exception:
-        host, headers = "", None
-    if not host or not headers:
         return {}
     semaphore = asyncio.Semaphore(10)
 
     async def one(sid: str) -> tuple[str, str | None]:
         try:
             async with semaphore:
-                return sid, await asyncio.wait_for(_genie_space_title(host, headers, sid), timeout=15)
+                return sid, await asyncio.wait_for(_genie_space_title(sid), timeout=15)
         except Exception:
             return sid, None
 
@@ -1716,21 +1740,18 @@ async def _genie_curation(standalone_rows: list[dict]) -> list[dict]:
     ten concurrent reads, and 15 seconds per read."""
     if not standalone_rows:
         return []
-    try:
-        host = get_workspace_host()
-        headers = get_auth_headers(force_sp=True)  # Genie REST isn't covered by the OBO sql scope
-    except Exception:
-        host, headers = "", None
     semaphore = asyncio.Semaphore(10)
 
     async def inspect(r):
         sid = r.get("space_id")
         title = r.get("agent") or sid or "(unknown agent)"
-        if not host or not headers or not sid:
+        # No client (build failed) or no space id → not assessable; the SP-only client
+        # is built once by _genie_batch (force_sp=True) and _genie_get degrades to error.
+        if _genie_client.get() is None or not sid:
             return _curation_not_readable(title)
         try:
             async with semaphore:
-                status, data = await asyncio.wait_for(_inspect_space(host, headers, sid, title), timeout=15)
+                status, data = await asyncio.wait_for(_inspect_space(sid, title), timeout=15)
         except Exception:
             status, data = "error", None
         if status == "ok" and data:
@@ -1921,7 +1942,15 @@ _CERT_TAG_KEYS = ("system.certification_status", "certification_status")
 async def _list_domains(host: str, headers: dict) -> tuple[str, list]:
     """List Discover domains and subdomains as one identity, following next_page_token.
 
-    Returns ("ok", domains), ("forbidden", []) on 401/403, else ("unavailable", [])."""
+    Returns ("ok", domains), ("forbidden", []) on 401/403, else ("unavailable", []).
+
+    SEAM 'I' — intentionally kept on raw ``aiohttp`` in the #60 SDK migration. The
+    Discover Domains API (and the UC Knowledge Pages List API below) are
+    Beta/Private-Preview REST endpoints with no modeled ``databricks-sdk`` client in
+    the pinned version, and the app probes two alternate domain paths and swallows
+    per-path failures — behaviour the SDK's typed clients don't offer. They still run
+    as the already-resolved identity via ``get_auth_headers``; migrate once the SDK
+    ships typed clients for them."""
     status = "unavailable"
     for path in _DOMAINS_API_PATHS:
         if status == "forbidden":  # the same identity gets the same answer on the other path

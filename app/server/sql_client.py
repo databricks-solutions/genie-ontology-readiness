@@ -1,14 +1,42 @@
-"""SQL Warehouse client using Databricks Statement Execution API."""
+"""SQL Warehouse client using the Databricks SDK Statement Execution API.
 
-import aiohttp
+Phase 5 of the #60 SDK migration. ``execute_sql`` and its submit/poll/cancel
+helpers used to hand-roll ``aiohttp`` against ``/api/2.0/sql/statements``; they now
+run through a ``databricks-sdk`` ``WorkspaceClient`` built by ``sdk_client`` (so the
+OBO/SP identity, retries, and user-agent are the SDK's), while keeping every bit of
+the no-wait submit, 180 s poll, cancel-in-flight and SP-fallback behavior. The
+OBO-first/SP-fallback decision itself now lives in the shared
+``identity.run_obo_with_sp_fallback`` helper, reused by the Genie reads too.
+"""
+
 import asyncio
 import contextvars
 import logging
 from typing import Any, Optional
-from server.config import get_workspace_host, get_auth_headers, get_user_token, FORCE_SP, WAREHOUSE_ID, CATALOG, SCHEMA
-from server.user_agent import with_ua
+
+from databricks.sdk.errors import (
+    DeadlineExceeded,
+    InternalError,
+    TemporarilyUnavailable,
+    TooManyRequests,
+)
+from databricks.sdk.service.sql import (
+    Disposition,
+    ExecuteStatementRequestOnWaitTimeout,
+    Format,
+    StatementParameterListItem,
+)
+
+from server.config import get_user_token, FORCE_SP, WAREHOUSE_ID, CATALOG, SCHEMA
+from server.identity import run_obo_with_sp_fallback, is_authz_error, _AUTHZ_MARKERS  # noqa: F401
+from server.sdk_client import async_call, async_call_protected, workspace_client
 
 logger = logging.getLogger(__name__)
+
+# Backward-compatible alias: the authorization-error predicate used to live here as
+# a private helper; it now lives in ``server.identity`` and is re-exported so any
+# caller / test referencing ``sql_client._is_authz_error`` keeps working.
+_is_authz_error = is_authz_error
 
 
 # --- Per-signal identity attribution ------------------------------------------
@@ -152,13 +180,18 @@ class StatementTimeout(Exception):
     """A statement did not finish within its poll budget (it was cancelled)."""
 
 
-class _TransientRead(Exception):
-    """A status read the proxy/gateway answered with a retryable HTTP status."""
+# Per-socket HTTP timeout for the SQL client: long enough to outlast a server-side
+# statement wait (up to DEFAULT_SUBMIT_WAIT_SECONDS=50 s), matching the old aiohttp
+# ``sock_read=90`` budget. The tight default (30 s) would cut a waiting submit short.
+_SQL_HTTP_TIMEOUT_SECONDS = 90
 
-
-# Proxy/gateway statuses worth retrying on a status read; any other 4xx/5xx
-# (e.g. an expired token's 401/403) fails the statement at once.
-_TRANSIENT_HTTP = frozenset({429, 500, 502, 503, 504})
+# Transport-level SDK errors worth retrying on a status read — the typed equivalents
+# of the old retryable proxy/gateway statuses {429, 500, 503, 504}. Any other SDK
+# error (e.g. an expired token's 401/403 → Unauthenticated/PermissionDenied) fails
+# the statement at once. The SDK also retries these internally within its retry
+# budget, so by the time one surfaces the loop just treats it as one more transient
+# read (bounded by the poll deadline).
+_TRANSIENT_SDK_ERRORS = (TooManyRequests, InternalError, TemporarilyUnavailable, DeadlineExceeded)
 
 
 async def execute_sql(query: str, parameters: Optional[dict[str, Any]] = None, force_sp: bool = False,
@@ -199,66 +232,19 @@ async def execute_sql(query: str, parameters: Optional[dict[str, Any]] = None, f
         else:
             wait_seconds = DEFAULT_SUBMIT_WAIT_SECONDS
 
-    # Override: SP only, no OBO attempt, no fallback. Either the per-call override
-    # (force_sp) or the deploy-time FORCE_SP knob (SP-only mode for the whole app).
-    if force_sp or FORCE_SP:
-        record_identity("sp_forced_env" if FORCE_SP else "sp_forced_call")
-        return await _execute_once(query, parameters, force_sp=True, poll_seconds=poll_seconds, wait_seconds=wait_seconds)
+    # The OBO-first / SP-fallback decision (force_sp override, FORCE_SP knob,
+    # no-token → SP, OBO-then-SP-on-authz-error, and the exact identity-label
+    # timing) lives in the shared helper, reused by the Genie reads. ``_execute_once``
+    # runs the statement once under whichever identity the helper selects.
+    async def attempt(force_sp_eff: bool) -> list[dict]:
+        return await _execute_once(
+            query, parameters, force_sp=force_sp_eff,
+            poll_seconds=poll_seconds, wait_seconds=wait_seconds,
+        )
 
-    # No forwarded viewer token → nothing to run OBO as; go straight to the SP.
-    if not get_user_token():
-        record_identity("sp_no_token")
-        return await _execute_once(query, parameters, force_sp=True, poll_seconds=poll_seconds, wait_seconds=wait_seconds)
-
-    # Default: try OBO (as the viewer). Fall back to the SP only when the failure
-    # looks like an AUTHORIZATION gap (the case the SP can actually cover). Other
-    # failures (timeout, bad SQL, warehouse down) would fail identically as the SP,
-    # so re-raise them instead of doubling latency with a pointless retry.
-    try:
-        rows = await _execute_once(query, parameters, force_sp=False, poll_seconds=poll_seconds, wait_seconds=wait_seconds)
-    except Exception as obo_err:
-        if not _is_authz_error(obo_err):
-            raise
-        logger.warning(f"OBO read denied ({str(obo_err)[:160]}); falling back to app SP")
-        try:
-            sp_rows = await _execute_once(query, parameters, force_sp=True, poll_seconds=poll_seconds, wait_seconds=wait_seconds)
-        except Exception as sp_err:
-            # The SP fallback failed too (neither the viewer nor the app SP can
-            # read this). Chain the original OBO denial so it stays visible in the
-            # traceback instead of being masked by the SP's error. Do NOT record an
-            # identity here: the read was served by no one, so the signal is
-            # unavailable and must not be attributed to the SP.
-            raise sp_err from obo_err
-        # Record the fallback only once the SP has actually served the read.
-        record_identity("sp_fallback")
-        return sp_rows
-    else:
-        record_identity("obo")
-        return rows
-
-
-# Substrings that mark a failure as an authorization/permission problem — the only
-# case where retrying as the app SP can succeed. Matched case-insensitively against
-# the SQL Warehouse / Statement Execution error text.
-_AUTHZ_MARKERS = (
-    # Explicit permission / authorization denials.
-    "permission_denied", "does not have", "not authorized", "access denied",
-    "forbidden", "insufficient priv", "unauthorized", "no permission",
-    "privilege",            # "requires ... privilege", "insufficient privileges" (narrower than bare "requires")
-    "(401)", "(403)",       # HTTP status is wrapped as "SQL Warehouse error (403): ..." — no leading space
-    # UC often surfaces a missing catalog/schema grant as the object simply not
-    # existing (e.g. [TABLE_OR_VIEW_NOT_FOUND] "... cannot be found", "Catalog system
-    # not found"). For the fixed system / information_schema probes here, not-found
-    # almost always means a grant the app SP holds is missing for the viewer — so
-    # treat it as an authz gap worth the SP fallback rather than dropping the signal.
-    # Cover both the error-class tokens ("not_found", "does_not_exist") and the prose forms.
-    "not found", "not_found", "cannot be found", "does not exist", "does_not_exist",
-)
-
-
-def _is_authz_error(exc: Exception) -> bool:
-    msg = str(exc).lower()
-    return any(m in msg for m in _AUTHZ_MARKERS)
+    return await run_obo_with_sp_fallback(
+        attempt, force_sp=force_sp, authz_error=_is_authz_error, record=record_identity,
+    )
 
 
 async def _execute_once(query: str, parameters: Optional[dict[str, Any]], force_sp: bool,
@@ -268,95 +254,93 @@ async def _execute_once(query: str, parameters: Optional[dict[str, Any]], force_
 
     ``wait_seconds`` is the server-side wait on submit (0-50). 0 returns the
     statement id at once, so the statement can always be cancelled (a task
-    cancelled during a 50 s submit wait can't cancel what it can't name)."""
-    host = get_workspace_host()
-    auth_headers = get_auth_headers(force_sp=force_sp)
+    cancelled during a 50 s submit wait can't cancel what it can't name).
 
-    if not host:
-        raise Exception("DATABRICKS_HOST not configured")
-    if not auth_headers:
-        raise Exception("No authentication headers available")
+    The transport is the SDK ``WorkspaceClient.statement_execution`` API, built for
+    the resolved identity (OBO viewer or SP) by ``sdk_client.workspace_client``. Each
+    synchronous SDK call runs off the event loop under ``_suppress_sdk_body_logging``
+    (``async_call_protected``) so result rows never leak to the log (CWE-532), and the
+    poll/cancel loop is kept so a run outlives the Apps proxy's stream cut."""
+    # Build the client with a per-socket HTTP timeout long enough to outlast a
+    # server-side statement wait (so a waiting submit isn't cut short); OBO vs SP is
+    # already decided by the caller (the shared fallback helper) via ``force_sp``.
+    wc = await workspace_client(force_sp=force_sp, http_timeout_seconds=_SQL_HTTP_TIMEOUT_SECONDS)
 
-    url = f"{host}/api/2.0/sql/statements"
-    headers = {
-        **auth_headers,
-        "Content-Type": "application/json",
-    }
+    logger.info(f"Executing SQL against warehouse {WAREHOUSE_ID}")
 
-    logger.info(f"Executing SQL against warehouse {WAREHOUSE_ID}, host: {host}")
+    # The submit runs as its own task, so a Stop that lands while it is in flight can
+    # still find the statement it creates (see _cancel_submit_in_flight).
+    submit = asyncio.ensure_future(_submit_statement(wc, query, parameters, wait_seconds))
+    try:
+        result = await asyncio.shield(submit)
+    except asyncio.CancelledError:
+        if wait_seconds <= 0:
+            # A no-wait submit names its statement at once, so a cancel can cancel it.
+            await _cancel_submit_in_flight(wc, submit)
+        else:
+            # A waiting submit only names its statement after its server wait, so there
+            # is nothing to cancel in time: stop it and let the cancel through at once.
+            submit.cancel()
+        raise
 
-    payload = {
-        "warehouse_id": WAREHOUSE_ID,
-        "statement": query,
-        "catalog": CATALOG,
-        "schema": SCHEMA,
-        # 0 s or 5-50 s (the API rejects 1-4 s).
-        "wait_timeout": f"{0 if wait_seconds <= 0 else min(50, max(5, int(wait_seconds)))}s",
-        "disposition": "INLINE",
-        "format": "JSON_ARRAY",
-    }
+    status = result.get("status", {}).get("state", "")
+    if status == "FAILED":
+        error_msg = result.get("status", {}).get("error", {}).get("message", "Unknown error")
+        logger.error(f"SQL query failed: {error_msg}")
+        raise Exception(f"SQL query failed: {error_msg}")
 
-    if parameters:
-        params_list = []
-        for name, value in parameters.items():
-            param_type = "STRING"
-            if isinstance(value, int):
-                param_type = "INT"
-            elif isinstance(value, float):
-                param_type = "DOUBLE"
-            params_list.append({"name": name, "value": str(value), "type": param_type})
-        payload["parameters"] = params_list
+    # Handle PENDING/RUNNING -- poll until complete
+    if status in ("PENDING", "RUNNING"):
+        statement_id = result.get("statement_id")
+        result = await _poll_statement(wc, statement_id, poll_seconds)
 
-    # `wait_timeout` bounds the warehouse side; this bounds the HTTP side, so a
-    # stalled connection cannot hold a worker slot indefinitely (CWE-400). Reads
-    # are bounded per-socket rather than in total because _poll_statement reuses
-    # this session for up to two minutes of polling.
-    timeout = aiohttp.ClientTimeout(total=None, connect=10, sock_connect=10, sock_read=90)
-    async with aiohttp.ClientSession(timeout=timeout, headers=with_ua()) as session:
-        # A 0 s submit returns at once, so bound it tightly; a waiting submit keeps the
-        # session's per-read limit (the server itself holds it up to wait_timeout).
-        # (timeout=None would REMOVE the session's limits, so pass it only when set.)
-        submit_kwargs = {"timeout": aiohttp.ClientTimeout(total=30)} if wait_seconds <= 0 else {}
-        # The submit runs as its own task, so a Stop that lands while it is in flight can
-        # still find the statement it creates (see _cancel_submit_in_flight).
-        submit = asyncio.ensure_future(_post_statement(session, url, payload, headers, submit_kwargs))
-        try:
-            result = await asyncio.shield(submit)
-        except asyncio.CancelledError:
-            if wait_seconds <= 0:
-                # A no-wait submit names its statement at once, so a cancel can cancel it.
-                await _cancel_submit_in_flight(session, host, auth_headers, submit)
-            else:
-                # A waiting submit only names its statement after its server wait, so there
-                # is nothing to cancel in time: stop it and let the cancel through at once.
-                submit.cancel()
-            raise
-
-        status = result.get("status", {}).get("state", "")
-        if status == "FAILED":
-            error_msg = result.get("status", {}).get("error", {}).get("message", "Unknown error")
-            logger.error(f"SQL query failed: {error_msg}")
-            raise Exception(f"SQL query failed: {error_msg}")
-
-        # Handle PENDING/RUNNING -- poll until complete
-        if status in ("PENDING", "RUNNING"):
-            statement_id = result.get("statement_id")
-            result = await _poll_statement(session, host, auth_headers, statement_id, poll_seconds)
-
-        return _parse_result(result)
+    return _parse_result(result)
 
 
-async def _post_statement(session: aiohttp.ClientSession, url: str, payload: dict, headers: dict,
-                          submit_kwargs: dict) -> dict:
-    """Submit one statement and return the reply. A non-200 reply raises."""
-    async with session.post(url, json=payload, headers=headers, **submit_kwargs) as response:
-        if response.status != 200:
-            error_text = await response.text()
-            # Truncated for the log only; the exception keeps the full text so
-            # execute_sql's authorization-marker matching still sees it.
-            logger.error(f"SQL Warehouse error ({response.status}): {error_text[:2000]}")
-            raise Exception(f"SQL Warehouse error ({response.status}): {error_text}")
-        return await response.json()
+def _param_items(parameters: Optional[dict[str, Any]]) -> Optional[list]:
+    """Build the typed ``StatementParameterListItem`` list from a name→value dict,
+    inferring INT/DOUBLE/STRING exactly as the old payload did. ``None`` when empty."""
+    if not parameters:
+        return None
+    items = []
+    for name, value in parameters.items():
+        param_type = "STRING"
+        if isinstance(value, int):
+            param_type = "INT"
+        elif isinstance(value, float):
+            param_type = "DOUBLE"
+        items.append(StatementParameterListItem(name=name, value=str(value), type=param_type))
+    return items
+
+
+async def _submit_statement(wc, query: str, parameters: Optional[dict[str, Any]],
+                            wait_seconds: int) -> dict:
+    """Submit one statement via the SDK and return the reply as a dict (``.as_dict()``).
+
+    ``wait_timeout`` is 0 s or 5-50 s (the API rejects 1-4 s); ``CONTINUE`` on
+    wait-timeout returns the statement in PENDING/RUNNING (never auto-cancelled) so the
+    poll loop takes over. A 0 s submit returns at once, so bound it tightly (30 s); a
+    waiting submit is bounded by the client's per-socket HTTP timeout (the server holds
+    it up to ``wait_timeout``). Runs off the loop under the CWE-532 body-logging guard,
+    since a fast-finishing statement can return inline result rows here."""
+    wait_timeout = f"{0 if wait_seconds <= 0 else min(50, max(5, int(wait_seconds)))}s"
+
+    def _call() -> dict:
+        return wc.statement_execution.execute_statement(
+            statement=query,
+            warehouse_id=WAREHOUSE_ID,
+            catalog=CATALOG,
+            schema=SCHEMA,
+            disposition=Disposition.INLINE,
+            format=Format.JSON_ARRAY,
+            wait_timeout=wait_timeout,
+            on_wait_timeout=ExecuteStatementRequestOnWaitTimeout.CONTINUE,
+            parameters=_param_items(parameters),
+        ).as_dict()
+
+    if wait_seconds <= 0:
+        return await asyncio.wait_for(async_call_protected(_call), timeout=30)
+    return await async_call_protected(_call)
 
 
 # How long a Stop waits for a submit still in flight to name its statement. A run's
@@ -364,8 +348,7 @@ async def _post_statement(session: aiohttp.ClientSession, url: str, payload: dic
 SUBMIT_CANCEL_WAIT_SECONDS = 10.0
 
 
-async def _cancel_submit_in_flight(session: aiohttp.ClientSession, host: str, auth_headers: dict,
-                                   submit: "asyncio.Future") -> None:
+async def _cancel_submit_in_flight(wc, submit: "asyncio.Future") -> None:
     """A cancel landed while the statement was being submitted, so its id was not known.
     Let the submit finish (bounded), then cancel the statement it made. The caller still
     re-raises the cancel; this never swallows it."""
@@ -380,45 +363,39 @@ async def _cancel_submit_in_flight(session: aiohttp.ClientSession, host: str, au
         return  # the submit failed: no statement was made
     statement_id = result.get("statement_id") if isinstance(result, dict) else None
     if statement_id:
-        await _cancel_statement(session, f"{host}/api/2.0/sql/statements/{statement_id}", auth_headers,
-                                statement_id)
+        await _cancel_statement(wc, statement_id)
 
 
-async def _poll_statement(session: aiohttp.ClientSession, host: str, auth_headers: dict, statement_id: str,
-                          poll_seconds: int = DEFAULT_POLL_SECONDS) -> dict:
+async def _poll_statement(wc, statement_id: str, poll_seconds: int = DEFAULT_POLL_SECONDS) -> dict:
     """Poll for statement completion until a ``poll_seconds`` wall-clock deadline.
 
     If the statement doesn't finish (deadline passed, or the calling task was
     cancelled: a stalled scan, the run cap, an abandoned run), it is cancelled on
     the warehouse so it doesn't keep running there."""
-    url = f"{host}/api/2.0/sql/statements/{statement_id}"
     loop = asyncio.get_running_loop()
     deadline = loop.time() + max(1.0, float(poll_seconds))
     finished = False
     # Start quickly (a statement that is already done is read sooner), then settle at 1 s.
     poll_delay = 0.1
+
+    def _get() -> dict:
+        return wc.statement_execution.get_statement(statement_id).as_dict()
+
     try:
         while True:
             await asyncio.sleep(poll_delay)
             poll_delay = min(poll_delay * 2, 1.0)
-            # Bound each status read by the time left (the session allows 90 s per
-            # read), so a query ends near its deadline; there is always one read at
-            # or after the deadline, so a statement that just finished isn't lost.
-            # A TRANSIENT read failure (slow read, dropped connection) is retried; an
-            # HTTP error (e.g. an expired token's 401/403 page) is raised at once.
+            # Bound each status read by the time left, so a query ends near its deadline;
+            # there is always one read at or after the deadline, so a statement that just
+            # finished isn't lost. A TRANSIENT read failure (slow read, dropped connection,
+            # or a retryable gateway status surfaced by the SDK) is retried; any other SDK
+            # error (e.g. an expired token's 401/403 → Unauthenticated/PermissionDenied) is
+            # raised at once.
             last = loop.time() >= deadline
             remaining = max(2.0, deadline - loop.time())
             try:
-                async with session.get(url, headers=auth_headers,
-                                       timeout=aiohttp.ClientTimeout(total=min(30.0, remaining))) as resp:
-                    code = getattr(resp, "status", 200)
-                    if code in _TRANSIENT_HTTP:
-                        raise _TransientRead(f"HTTP {code}")
-                    if code >= 400:
-                        raise Exception(f"SQL Warehouse error ({code}) reading statement {statement_id}")
-                    result = await resp.json()
-            except (asyncio.TimeoutError, aiohttp.ClientConnectionError, aiohttp.ClientPayloadError,
-                    _TransientRead) as e:
+                result = await asyncio.wait_for(async_call_protected(_get), timeout=min(30.0, remaining))
+            except (asyncio.TimeoutError,) + _TRANSIENT_SDK_ERRORS as e:
                 if last:
                     break
                 logger.info(f"status read for statement {statement_id} failed ({type(e).__name__}: {e}); retrying")
@@ -439,16 +416,14 @@ async def _poll_statement(session: aiohttp.ClientSession, host: str, auth_header
         raise StatementTimeout(f"SQL query timed out after {int(poll_seconds)} seconds")
     finally:
         if not finished:
-            await _cancel_statement(session, url, auth_headers, statement_id)
+            await _cancel_statement(wc, statement_id)
 
 
-async def _cancel_statement(session: aiohttp.ClientSession, url: str, auth_headers: dict, statement_id: str) -> None:
+async def _cancel_statement(wc, statement_id: str) -> None:
     """Best-effort cancel; bounded so a cancelled task isn't held up by it."""
     try:
-        async def _post():
-            async with session.post(f"{url}/cancel", headers=auth_headers) as resp:
-                await resp.read()
-        await asyncio.wait_for(_post(), timeout=5)
+        await asyncio.wait_for(
+            async_call(lambda: wc.statement_execution.cancel_execution(statement_id)), timeout=5)
     except Exception as e:  # incl. asyncio.TimeoutError; a CancelledError propagates (never swallow a run cancel)
         logger.info(f"could not cancel statement {statement_id}: {type(e).__name__}")
 

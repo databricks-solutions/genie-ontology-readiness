@@ -3,6 +3,7 @@ import json
 import unittest
 from unittest.mock import AsyncMock, patch
 
+from server import identity
 from server.assessment import runs
 
 
@@ -722,19 +723,15 @@ class StopCancelsWorkTest(unittest.IsolatedAsyncioTestCase):
 
         submitted = asyncio.Event()
 
-        sent = {}
-
-        async def slow_submit(session, url, payload, headers, submit_kwargs):
-            sent["auth"] = headers.get("Authorization")
+        async def slow_submit(wc, query, parameters, wait_seconds):
             submitted.set()
             await asyncio.sleep(0.2)  # the reply (and its statement id) comes after the cancel
             return {"statement_id": "stmt-S", "status": {"state": "PENDING"}}
 
         cancel = AsyncMock()
-        with patch.object(sql_client, "_post_statement", slow_submit), \
+        with patch.object(sql_client, "_submit_statement", slow_submit), \
              patch.object(sql_client, "_cancel_statement", cancel), \
-             patch.object(sql_client, "get_workspace_host", lambda: "https://h"), \
-             patch.object(sql_client, "get_auth_headers", lambda **kw: {"Authorization": "t"}), \
+             patch.object(sql_client, "workspace_client", AsyncMock(return_value=object())), \
              patch.object(sql_client, "_poll_statement", AsyncMock(return_value={})):
             task = asyncio.create_task(sql_client._execute_once("SELECT 1", None, True, wait_seconds=0))
             await submitted.wait()
@@ -743,10 +740,8 @@ class StopCancelsWorkTest(unittest.IsolatedAsyncioTestCase):
                 await task
 
         cancel.assert_awaited_once()
-        self.assertEqual(cancel.await_args.args[1], "https://h/api/2.0/sql/statements/stmt-S")
-        self.assertEqual(cancel.await_args.args[2], {"Authorization": "t"})  # the same identity as the submit
-        self.assertEqual(sent["auth"], "t")
-        self.assertEqual(cancel.await_args.args[3], "stmt-S")
+        # _cancel_statement(wc, statement_id) — the submit's statement id is cancelled.
+        self.assertEqual(cancel.await_args.args[1], "stmt-S")
 
     async def test_a_submit_that_never_replies_does_not_hang_the_cancel(self):
         from server import sql_client
@@ -763,11 +758,10 @@ class StopCancelsWorkTest(unittest.IsolatedAsyncioTestCase):
                 raise
 
         cancel = AsyncMock()
-        with patch.object(sql_client, "_post_statement", hung_submit), \
+        with patch.object(sql_client, "_submit_statement", hung_submit), \
              patch.object(sql_client, "_cancel_statement", cancel), \
              patch.object(sql_client, "SUBMIT_CANCEL_WAIT_SECONDS", 0.05), \
-             patch.object(sql_client, "get_workspace_host", lambda: "https://h"), \
-             patch.object(sql_client, "get_auth_headers", lambda **kw: {"Authorization": "t"}):
+             patch.object(sql_client, "workspace_client", AsyncMock(return_value=object())):
             task = asyncio.create_task(sql_client._execute_once("SELECT 1", None, True, wait_seconds=0))
             await submitted.wait()
             task.cancel()
@@ -795,11 +789,10 @@ class StopCancelsWorkTest(unittest.IsolatedAsyncioTestCase):
                 raise
 
         cancel = AsyncMock()
-        with patch.object(sql_client, "_post_statement", waiting_submit), \
+        with patch.object(sql_client, "_submit_statement", waiting_submit), \
              patch.object(sql_client, "_cancel_statement", cancel), \
              patch.object(sql_client, "SUBMIT_CANCEL_WAIT_SECONDS", 30.0), \
-             patch.object(sql_client, "get_workspace_host", lambda: "https://h"), \
-             patch.object(sql_client, "get_auth_headers", lambda **kw: {"Authorization": "t"}):
+             patch.object(sql_client, "workspace_client", AsyncMock(return_value=object())):
             task = asyncio.create_task(sql_client._execute_once("SELECT 1", None, True, wait_seconds=50))
             await submitted.wait()
             task.cancel()
@@ -813,41 +806,34 @@ class StopCancelsWorkTest(unittest.IsolatedAsyncioTestCase):
     async def test_a_cancelled_poll_cancels_its_warehouse_statement(self):
         from server.sql_client import _poll_statement
 
-        class Resp:
-            def __init__(self, body=None):
-                self.status = 200
-                self._body = body or {}
+        class _StmtResp:
+            def __init__(self, body):
+                self._body = body
 
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, *exc):
-                return False
-
-            async def json(self):
+            def as_dict(self):
                 return self._body
 
-            async def read(self):
-                return b""
-
-        class Session:
+        class _Stmt:
             def __init__(self):
-                self.posts = []
+                self.cancels = []
 
-            def get(self, url, **kwargs):
-                return Resp({"status": {"state": "RUNNING"}})
+            def get_statement(self, statement_id):
+                return _StmtResp({"status": {"state": "RUNNING"}})
 
-            def post(self, url, **kwargs):
-                self.posts.append(url)
-                return Resp()
+            def cancel_execution(self, statement_id):
+                self.cancels.append(statement_id)
 
-        session = Session()
-        task = asyncio.create_task(_poll_statement(session, "https://h", {}, "stmt-1", 60))
+        class _WC:
+            def __init__(self):
+                self.statement_execution = _Stmt()
+
+        wc = _WC()
+        task = asyncio.create_task(_poll_statement(wc, "stmt-1", 60))
         await asyncio.sleep(1.2)
         task.cancel()
         with self.assertRaises(asyncio.CancelledError):
             await task
-        self.assertTrue(any(url.endswith("/statements/stmt-1/cancel") for url in session.posts), session.posts)
+        self.assertEqual(wc.statement_execution.cancels, ["stmt-1"])
 
 
 class _Acquire:
@@ -1030,8 +1016,8 @@ class SubmitWithoutWaitTest(unittest.IsolatedAsyncioTestCase):
             await sql_client.execute_sql("SELECT 1", record=False)
 
         with patch.object(sql_client, "_execute_once", execute_once), \
-             patch.object(sql_client, "FORCE_SP", False), \
-             patch.object(sql_client, "get_user_token", lambda: None):
+             patch.object(identity, "FORCE_SP", False), \
+             patch.object(identity, "get_user_token", lambda: None):
             await asyncio.create_task(in_run())
             await asyncio.create_task(not_a_run())
         waits = [c.kwargs["wait_seconds"] for c in execute_once.await_args_list]
@@ -1057,8 +1043,8 @@ class SubmitWithoutWaitTest(unittest.IsolatedAsyncioTestCase):
             return kw["wait_seconds"] + kw["poll_seconds"]
 
         with patch.object(sql_client, "_execute_once", execute_once), \
-             patch.object(sql_client, "FORCE_SP", False), \
-             patch.object(sql_client, "get_user_token", lambda: None):
+             patch.object(identity, "FORCE_SP", False), \
+             patch.object(identity, "get_user_token", lambda: None):
             for poll in (sql_client.DEFAULT_POLL_SECONDS, 60):
                 self.assertEqual(await budget(run_with, poll), await budget(default_with, poll), poll)
             self.assertEqual(await budget(run_with, sql_client.DEFAULT_POLL_SECONDS), 230)
@@ -1066,32 +1052,27 @@ class SubmitWithoutWaitTest(unittest.IsolatedAsyncioTestCase):
     async def test_polling_starts_quickly_so_a_run_is_not_slowed(self):
         from server.sql_client import _poll_statement
 
-        class Resp:
-            status = 200
-
+        class _StmtResp:
             def __init__(self, body):
                 self._body = body
 
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, *exc):
-                return False
-
-            async def json(self):
+            def as_dict(self):
                 return self._body
 
         reads = {"n": 0}
 
-        class Session:
-            def get(self, url, **kwargs):
+        class _Stmt:
+            def get_statement(self, statement_id):
                 reads["n"] += 1
                 state = "SUCCEEDED" if reads["n"] >= 3 else "RUNNING"
-                return Resp({"status": {"state": state}, "manifest": {}, "result": {}})
+                return _StmtResp({"status": {"state": state}, "manifest": {}, "result": {}})
+
+        class _WC:
+            statement_execution = _Stmt()
 
         loop = asyncio.get_running_loop()
         start = loop.time()
-        await _poll_statement(Session(), "https://h", {}, "stmt-2", 60)
+        await _poll_statement(_WC(), "stmt-2", 60)
         elapsed = loop.time() - start
         self.assertEqual(reads["n"], 3)
         self.assertLess(elapsed, 1.0)  # 0.1 s + 0.2 s, not 2 x 1 s
