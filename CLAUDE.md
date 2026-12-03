@@ -139,16 +139,23 @@ one — so a preview is never throttled by, and never contends with, another pro
 duplicated), serverless `PRO`, a single small cluster (`--warehouse-size` / `PREVIEW_WAREHOUSE_SIZE`,
 default `Small`), with a short idle `auto_stop` (`--warehouse-auto-stop-mins` /
 `PREVIEW_WAREHOUSE_AUTO_STOP_MINS`, default `10`), created with `--no-wait` (it auto-starts on the
-first query). Its id is attached as the `sql-warehouse` resource. Unlike Lakebase (which degrades to
-stateless), a warehouse is **required**: a managed-create failure with no bring-your-own id **fails
-the deploy** with an actionable error, before the app is created (so there is no half-built app) —
-`_resolve_deploy_warehouse` / `_create_preview_warehouse`. **Bring-your-own override:**
-`WAREHOUSE_ID=<existing warehouse id>` uses that warehouse as-is and the tool then **never creates
-or deletes** it (its name is not `gor-pr-<slug>`, which the destroy guard keys on). On destroy, the
-per-PR warehouse is reaped **guarded to the exact `gor-pr-<slug>` name** (re-verified by reading the
-warehouse's name), discovered from the app's attached `sql-warehouse` resource or, if the app is
-gone, by name — idempotent (tolerates already-gone) and it can never delete a shared/BYO/other
-warehouse (`_find_preview_warehouse` / `_delete_preview_warehouse`).
+first query). Its id is attached as the `sql-warehouse` resource. The managed create also sets a
+durable **ownership tag** on the warehouse — `tags.custom_tags` `{gor_preview_managed:
+gor-pr-<slug>}` — which is the authoritative proof the tool created it (see teardown below). Unlike
+Lakebase (which degrades to stateless), a warehouse is **required**: a managed-create failure with
+no bring-your-own id **fails the deploy** with an actionable error, before the app is created (so
+there is no half-built app) — `_resolve_deploy_warehouse` / `_create_preview_warehouse`. The
+create-or-reuse read **fails closed** on an unreadable warehouse inventory (`_list_warehouses`
+raises rather than mistaking a transient list error for "none exist" and creating a duplicate).
+**Bring-your-own override:** `WAREHOUSE_ID=<existing warehouse id>` uses that warehouse as-is and
+the tool then **never creates or deletes** it — the BYO path issues no create/update call, so a BYO
+warehouse never carries the ownership tag. On destroy, the per-PR warehouse is reaped **only when
+BOTH its name is exactly `gor-pr-<slug>` AND it carries the `gor_preview_managed` ownership tag**
+(both re-read via `warehouses get`), discovered from the app's attached `sql-warehouse` resource or,
+if the app is gone, by name. The tag — not the name — is the ownership signal: a BYO/shared/leftover
+warehouse whose name merely **collides** with `gor-pr-<slug>` lacks the tag and is **left intact**.
+Idempotent (tolerates already-gone); an unreadable inventory during discovery is non-fatal (warns,
+leaves it for a later re-run) — `_find_preview_warehouse` / `_delete_preview_warehouse`.
 
 You need permission to deploy Databricks Apps, to **create SQL warehouses** (unless you bring your
 own via `WAREHOUSE_ID`), and — for history — to create Lakebase projects/branches; plus CLI
@@ -182,10 +189,12 @@ seam rather than importing it, so dev/stg/prod behaviour is unchanged). Destroy 
 **ALWAYS reaps the per-PR Lakebase branch + its database** (discovered from the app's `lakebase-db`
 resource, else derived from the slug) — **never the shared project** — **and reaps the per-PR
 `gor-pr-<slug>` SQL warehouse** (discovered from the app's `sql-warehouse` resource, else by name) —
-**never a shared or bring-your-own warehouse**. Both reaps are idempotent (tolerate already-gone)
-and name-guarded to `gor-pr-<slug>`. `--no-lakebase` is deploy-only; destroy reaps the branch and
-warehouse regardless so neither leaks. It prompts for confirmation unless `--yes` (alias
-`--auto-approve`) is passed (required for unattended/agent teardown).
+but **only a warehouse carrying the `gor_preview_managed` ownership tag**, so a shared or
+bring-your-own warehouse is **never** deleted even if its name collides. Both reaps are idempotent
+(tolerate already-gone); the branch reap is guarded to a `gor-pr-<slug>` branch and the warehouse
+reap to name + ownership tag. `--no-lakebase` is deploy-only; destroy reaps the branch and warehouse
+regardless so neither leaks. It prompts for confirmation unless `--yes` (alias `--auto-approve`) is
+passed (required for unattended/agent teardown).
 
 `--profile` overrides `DATABRICKS_PROFILE`; if both are absent, normal CLI default auth applies,
 including `DATABRICKS_HOST` with credentials. No workspace or profile is built in. Optional env:

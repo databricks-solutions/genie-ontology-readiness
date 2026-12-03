@@ -266,11 +266,15 @@ contention with, another project's warehouse. On deploy it is **created-or-reuse
 (never duplicated): serverless `PRO`, a single small cluster (`--warehouse-size` /
 `PREVIEW_WAREHOUSE_SIZE`, default `Small`) with a short idle auto-stop (`--warehouse-auto-stop-mins`
 / `PREVIEW_WAREHOUSE_AUTO_STOP_MINS`, default `10` minutes); its id is attached as the
-`sql-warehouse` resource. Unlike Lakebase, a warehouse is **required** — if managed creation fails
-and you did not bring your own, the deploy **fails** (before the app is created) with an actionable
-error. To **bring your own** existing warehouse instead, set `WAREHOUSE_ID=<existing warehouse id>`;
-the tool then never creates or deletes it. Destroy reaps the dedicated `gor-pr-<slug>` warehouse
-(see below).
+`sql-warehouse` resource. The managed warehouse also carries a durable **ownership tag**
+(`tags.custom_tags` `{gor_preview_managed: gor-pr-<slug>}`) — the authoritative proof the tool
+created it, used to guard teardown (below). Unlike Lakebase, a warehouse is **required** — if
+managed creation fails and you did not bring your own, the deploy **fails** (before the app is
+created) with an actionable error; the create-or-reuse read also **fails closed** on an unreadable
+warehouse inventory rather than risk creating a duplicate. To **bring your own** existing warehouse
+instead, set `WAREHOUSE_ID=<existing warehouse id>`; the tool then never creates or deletes it (the
+bring-your-own path sets no ownership tag, so your warehouse is never reaped — even if its name
+happens to collide with `gor-pr-<slug>`). Destroy reaps the dedicated warehouse (see below).
 
 You need permission to deploy Databricks Apps, to **create SQL warehouses** (unless you bring your
 own via `WAREHOUSE_ID`), and — for history — to create Lakebase projects/branches; plus CLI
@@ -300,13 +304,15 @@ branch when the repo/provider/warehouse match, and otherwise stops with an actio
 the app, **always reaps the per-PR Lakebase branch + its database** (discovered from the app's
 `lakebase-db` resource, else derived from the slug) — but **never the shared project**, which other
 previews branch off — **and reaps the dedicated `gor-pr-<slug>` SQL warehouse** (discovered from the
-app's `sql-warehouse` resource, else by name) — but **never a shared or bring-your-own warehouse**.
-`--no-lakebase` is a **deploy-only** concept: destroy reaps the branch and the warehouse regardless,
-so neither leaks (the sweeper and manual teardown both rely on this). Both reaps are idempotent
-(tolerate an already-gone app, branch or warehouse) and name-guarded so destroy can only ever delete
-a `gor-pr-<slug>` branch and a warehouse named exactly `gor-pr-<slug>`. Destroy prompts for
-confirmation unless `--yes` (alias `--auto-approve`) is passed (required for unattended/agent
-teardown).
+app's `sql-warehouse` resource, else by name) — but **only a warehouse carrying the
+`gor_preview_managed` ownership tag**, so a shared or bring-your-own warehouse is **never** deleted
+even if its name collides with `gor-pr-<slug>`. `--no-lakebase` is a **deploy-only** concept:
+destroy reaps the branch and the warehouse regardless, so neither leaks (the sweeper and manual
+teardown both rely on this). Both reaps are idempotent (tolerate an already-gone app, branch or
+warehouse); the branch reap is guarded to a `gor-pr-<slug>` branch, and the warehouse reap deletes
+only when the warehouse's name is exactly `gor-pr-<slug>` **and** it carries the ownership tag (the
+tag, not the name, is the authoritative ownership check). Destroy prompts for confirmation unless
+`--yes` (alias `--auto-approve`) is passed (required for unattended/agent teardown).
 
 `--profile` overrides `DATABRICKS_PROFILE`; if both are absent, normal CLI default auth applies,
 including `DATABRICKS_HOST` with credentials. No workspace or profile is built in. Optional env:

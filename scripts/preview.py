@@ -109,6 +109,14 @@ DEFAULT_WAREHOUSE_AUTO_STOP_MINS = 10
 # warehouses create/get/list/delete are quick (create uses --no-wait); a per-call cap still guards
 # a hung CLI call, matching the Lakebase/App call budgets.
 WAREHOUSE_CALL_TIMEOUT = int(os.environ.get("PREVIEW_WAREHOUSE_TIMEOUT", "300"))
+# The authoritative OWNERSHIP marker set on a tool-created (managed) warehouse: a custom tag whose
+# value is the per-PR warehouse name. Ownership-by-tag (not merely by name) is what lets destroy
+# prove the warehouse was created by this tool — an exact-name match alone is NOT proof of
+# ownership (a bring-your-own or leftover warehouse could carry a colliding gor-pr-<slug> name).
+# The tag survives the deploy->destroy process boundary (it lives on the warehouse, read back via
+# `warehouses get`), so even a fresh-checkout sweeper teardown can verify it. Set ONLY on the
+# managed create path; the BYO path makes no create/update calls, so a BYO warehouse never gets it.
+WAREHOUSE_MANAGED_TAG_KEY = "gor_preview_managed"
 
 
 def validate_slug(value):
@@ -890,11 +898,14 @@ def _resolve_lakebase_project(args, env):
 
 
 # --- Per-PR dedicated SQL warehouse (create-on-deploy / delete-on-destroy) ---------------
-# These mirror the Lakebase create-or-reuse / name-guarded teardown pattern: a dedicated
-# warehouse named gor-pr-<slug> is created-or-reused on deploy and reaped (guarded to that exact
-# name) on destroy. The destroy guard is purely NAME-based, which is also what keeps a bring-your-
-# own WAREHOUSE_ID (necessarily named something else) from ever being deleted — the tool only ever
-# deletes a warehouse it created, and a managed warehouse always carries the gor-pr-<slug> name.
+# These mirror the Lakebase create-or-reuse / guarded teardown pattern: a dedicated warehouse named
+# gor-pr-<slug> is created-or-reused on deploy and reaped on destroy. OWNERSHIP is proven by a
+# custom TAG (WAREHOUSE_MANAGED_TAG_KEY) set only on the managed create path — NOT by the name
+# alone, because an exact-name match is not proof the tool created it (a bring-your-own or leftover
+# warehouse could carry a colliding gor-pr-<slug> name). Destroy deletes ONLY when BOTH the name
+# matches AND the managed tag is present; the name is the secondary guard, the tag is authoritative.
+# The BYO path issues no create/update calls, so a BYO warehouse never carries the tag and is never
+# deleted — even if its name collides.
 
 
 def _warehouse_name(slug):
@@ -942,27 +953,37 @@ def _get_warehouse(warehouse_id, env, auth_args):
     return parsed if isinstance(parsed, dict) else None
 
 
-def _find_warehouse_by_name(name, env, auth_args):
-    """The id of the FIRST SQL warehouse named EXACTLY ``name``, or "" (none found, or the list
-    could not be read). Underpins create-or-reuse (exact-name reuse, so a redeploy never
-    duplicates) and name-guarded teardown discovery. `warehouses list --output json` returns
-    either a bare JSON array or a ``{"warehouses": [...]}`` object across CLI versions — both are
-    handled; anything else is treated as "none"."""
+def _list_warehouses(env, auth_args):
+    """The list of SQL warehouse dicts, or RAISE ValueError when the inventory is UNREADABLE
+    (nonzero / unparseable / unexpected shape). Callers that decide whether to CREATE must fail
+    closed on an unreadable inventory: treating a transient list error as "no warehouses exist"
+    would create a DUPLICATE. `warehouses list --output json` returns either a bare JSON array or a
+    ``{"warehouses": [...]}`` object across CLI versions; empty stdout means an empty inventory."""
     r = _run(["databricks", "warehouses", "list", *auth_args, "--output", "json"],
              env, capture=True, timeout=WAREHOUSE_CALL_TIMEOUT)
     if r.returncode:
-        return ""
+        raise ValueError(f"could not list SQL warehouses: "
+                         f"{(r.stderr or r.stdout).strip()[:200] or 'warehouses list failed'}")
+    if not r.stdout.strip():
+        return []  # a genuinely empty inventory
     try:
         data = json.loads(r.stdout)
-    except (ValueError, TypeError):
-        return ""
+    except (ValueError, TypeError) as exc:
+        raise ValueError("could not parse the SQL warehouses list (unreadable inventory).") from exc
     if isinstance(data, list):
-        items = data
-    elif isinstance(data, dict) and isinstance(data.get("warehouses"), list):
-        items = data["warehouses"]
-    else:
-        return ""
-    for wh in items:
+        return data
+    if isinstance(data, dict) and isinstance(data.get("warehouses"), list):
+        return data["warehouses"]
+    raise ValueError("unexpected SQL warehouses list response (unreadable inventory).")
+
+
+def _find_warehouse_by_name(name, env, auth_args):
+    """The id of the FIRST SQL warehouse named EXACTLY ``name``, or "" when the inventory was read
+    successfully and none matched. RAISES ValueError (via _list_warehouses) when the inventory is
+    UNREADABLE — so a caller deciding whether to create fails closed instead of duplicating.
+    Underpins create-or-reuse (exact-name reuse, so a redeploy never duplicates) and teardown
+    discovery."""
+    for wh in _list_warehouses(env, auth_args):
         if isinstance(wh, dict) and wh.get("name") == name:
             wid = wh.get("id") or ""
             if wid:
@@ -970,23 +991,50 @@ def _find_warehouse_by_name(name, env, auth_args):
     return ""
 
 
+def _warehouse_custom_tags(wh):
+    """The list of ``{key, value}`` custom-tag dicts on a warehouse-get response, or []. The SQL
+    Warehouses API nests them under ``tags.custom_tags`` (EndpointTags)."""
+    tags = ((wh or {}).get("tags") or {}).get("custom_tags")
+    return tags if isinstance(tags, list) else []
+
+
+def _has_managed_tag(wh, name):
+    """True when the warehouse carries the managed OWNERSHIP tag for ``name`` — i.e. a custom tag
+    ``{"key": WAREHOUSE_MANAGED_TAG_KEY, "value": name}``. This is the authoritative proof the tool
+    created it (a BYO/foreign warehouse with a colliding name lacks the tag)."""
+    return any(isinstance(t, dict) and t.get("key") == WAREHOUSE_MANAGED_TAG_KEY
+               and t.get("value") == name
+               for t in _warehouse_custom_tags(wh))
+
+
 def _create_preview_warehouse(name, size, auto_stop_mins, env, auth_args):
     """Create the dedicated serverless (PRO) SQL warehouse for this preview and return its id.
 
-    Small, single-cluster, short idle auto-stop — a preview is low-traffic. ``--no-wait`` so the
-    create does not block up to ~20 min on a RUNNING state: the warehouse auto-starts on the first
-    query, and attaching a STOPPED/STARTING warehouse to the app resource is fine. A warehouse is
-    REQUIRED, so any create failure RAISES ValueError (the deploy fails with an actionable error,
-    pointing at the create-warehouse permission or the WAREHOUSE_ID bring-your-own override) rather
-    than degrading. Because create runs BEFORE ``apps create``, a failure leaves no half-built app;
-    and a managed warehouse orphaned by a LATER failure is harmless — the next deploy reuses it by
-    name and destroy reaps it by name."""
+    Small, single-cluster, short idle auto-stop — a preview is low-traffic. The whole request goes
+    through ``--json`` so it can carry the managed OWNERSHIP tag (``tags.custom_tags`` →
+    {WAREHOUSE_MANAGED_TAG_KEY: <name>}); ``--no-wait`` so the create does not block up to ~20 min
+    on a RUNNING state (the warehouse auto-starts on the first query, and attaching a STOPPED/
+    STARTING warehouse to the app resource is fine). A warehouse is REQUIRED, so any create failure
+    RAISES ValueError (the deploy fails with an actionable error, pointing at the create-warehouse
+    permission or the WAREHOUSE_ID bring-your-own override) rather than degrading. Because create
+    runs BEFORE ``apps create``, a failure leaves no half-built app; and a managed warehouse
+    orphaned by a LATER failure is harmless — the next deploy reuses it by name and destroy reaps it
+    (name + managed tag)."""
     print(f"  create dedicated SQL warehouse {name} "
           f"(serverless PRO, size {size}, auto-stop {auto_stop_mins}m, 1 cluster)")
-    r = _run(["databricks", "warehouses", "create", "--name", name, "--cluster-size", size,
-              "--enable-serverless-compute", "--warehouse-type", "PRO",
-              "--auto-stop-mins", str(auto_stop_mins), "--min-num-clusters", "1",
-              "--max-num-clusters", "1", "--no-wait", "--output", "json", *auth_args],
+    create_body = {
+        "name": name,
+        "cluster_size": size,
+        "enable_serverless_compute": True,
+        "warehouse_type": "PRO",
+        "auto_stop_mins": auto_stop_mins,
+        "min_num_clusters": 1,
+        "max_num_clusters": 1,
+        # The authoritative ownership marker read back on destroy (EndpointTags shape).
+        "tags": {"custom_tags": [{"key": WAREHOUSE_MANAGED_TAG_KEY, "value": name}]},
+    }
+    r = _run(["databricks", "warehouses", "create", "--json", json.dumps(create_body),
+              "--no-wait", "--output", "json", *auth_args],
              env, capture=True, timeout=WAREHOUSE_CALL_TIMEOUT)
     if r.returncode:
         raise ValueError(
@@ -1001,6 +1049,8 @@ def _create_preview_warehouse(name, size, auto_stop_mins, env, auth_args):
     wid = (created.get("id") if isinstance(created, dict) else "") or ""
     if not wid:
         # The create response did not carry an id; resolve it by the (just-created) exact name.
+        # _find_warehouse_by_name raises on an unreadable inventory, which correctly fails the
+        # deploy closed rather than attaching an unknown warehouse.
         wid = _find_warehouse_by_name(name, env, auth_args)
     if not wid:
         raise ValueError(f"created the SQL warehouse '{name}' but could not resolve its id; aborting "
@@ -1061,38 +1111,53 @@ def _resolve_deploy_warehouse(slug, existing, size, auto_stop_mins, env, auth_ar
 
 
 def _find_preview_warehouse(app, slug, env, auth_args):
-    """The id of the dedicated gor-pr-<slug> warehouse to reap on destroy, or "". Prefers the
-    app's ATTACHED sql-warehouse id — but only when that warehouse is actually NAMED gor-pr-<slug>
-    (so a bring-your-own warehouse, which carries a different name, is never matched); otherwise
-    searches by exact name for an orphan left by a degraded deploy or an already-deleted app. Only
-    ever returns an id whose warehouse is named gor-pr-<slug>."""
+    """The id of a CANDIDATE gor-pr-<slug> warehouse to reap on destroy, or "". Prefers the app's
+    ATTACHED sql-warehouse id (when that warehouse is NAMED gor-pr-<slug>); otherwise searches by
+    exact name for an orphan left by a degraded deploy or an already-deleted app. This only
+    NARROWS by name — the authoritative OWNERSHIP check (name AND managed tag) is applied in
+    _delete_preview_warehouse, so a BYO/foreign warehouse with a colliding name discovered here is
+    still never deleted. NEVER raises: an unreadable inventory degrades to "" (warn) so teardown of
+    the app + Lakebase branch always completes; a later destroy re-run reaps the warehouse."""
     name = _warehouse_name(slug)
     attached = _warehouse_id(app) if app else ""
     if attached:
         wh = _get_warehouse(attached, env, auth_args)
         if wh and wh.get("name") == name:
             return attached
-    # The attachment is not the managed warehouse (BYO, or unreadable) -> search for an orphan by
-    # exact name. Returns "" when none exists (e.g. a BYO preview has no gor-pr-<slug> warehouse).
-    return _find_warehouse_by_name(name, env, auth_args)
+    # The attachment is not a gor-pr-<slug> warehouse (BYO, or unreadable) -> search for an orphan
+    # by exact name. Fail-safe for teardown: an unreadable inventory is NOT fatal here.
+    try:
+        return _find_warehouse_by_name(name, env, auth_args)
+    except (ValueError, OSError) as exc:
+        print(f"  (warning) could not search for the dedicated SQL warehouse to reap ({exc}); "
+              "leaving it for a later destroy re-run.")
+        return ""
 
 
 def _delete_preview_warehouse(warehouse_id, slug, env, auth_args):
-    """Delete the per-PR dedicated SQL warehouse, GUARDED to a warehouse named EXACTLY gor-pr-<slug>
-    (re-verified here via `warehouses get`, defense in depth — it can NEVER delete a shared/BYO/
-    other-named warehouse, mirroring the Lakebase branch guard). Idempotent: an already-gone
-    warehouse is tolerated. NEVER raises, so teardown always completes."""
+    """Delete the per-PR dedicated SQL warehouse, GUARDED by OWNERSHIP (re-verified here via
+    `warehouses get`): it deletes ONLY when BOTH (a) the warehouse name is EXACTLY gor-pr-<slug>
+    AND (b) it carries the managed ownership tag (WAREHOUSE_MANAGED_TAG_KEY == gor-pr-<slug>). A
+    name match WITHOUT the tag is a bring-your-own/foreign warehouse with a colliding name and is
+    LEFT INTACT. The tag is authoritative; the name is a secondary guard. Idempotent: an
+    already-gone warehouse is tolerated. NEVER raises, so teardown always completes."""
     if not warehouse_id:
         return
     name = _warehouse_name(slug)
     wh = _get_warehouse(warehouse_id, env, auth_args)
     if wh is None:
         print(f"  (skipping SQL warehouse deletion: could not read warehouse {warehouse_id} to "
-              f"confirm it is named '{name}')")
+              f"confirm it is the tool-created '{name}')")
         return
     if wh.get("name") != name:
         print(f"  (skipping SQL warehouse deletion: warehouse {warehouse_id} is named "
               f"'{wh.get('name')}', not '{name}')")
+        return
+    if not _has_managed_tag(wh, name):
+        # Name collides but the warehouse was NOT created by this tool (no managed tag) — it is a
+        # bring-your-own/foreign warehouse. NEVER delete it.
+        print(f"  (skipping SQL warehouse deletion: '{name}' ({warehouse_id}) is not tool-created — "
+              f"it lacks the '{WAREHOUSE_MANAGED_TAG_KEY}' ownership tag — so it is left intact)")
         return
     print(f"  deleting dedicated SQL warehouse {name} ({warehouse_id})")
     r = _run(["databricks", "warehouses", "delete", warehouse_id, *auth_args], env, capture=True,
