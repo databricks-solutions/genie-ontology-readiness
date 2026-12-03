@@ -83,7 +83,8 @@ and [Add resources to a Databricks app](https://docs.databricks.com/aws/en/dev-t
    catalogs. Replace `<app-service-principal-id>` with the app's service principal id. The app
    shows this id, and the full SQL, at `/api/setup/grants`. Without these grants, some signals
    show as not available. The app still runs.
-6. Optional: if your workspace offers user authorization, enable the `sql` user scope for the app.
+6. Optional: if your workspace offers user authorization, enable the `sql` (and, for the opt-in live
+   Genie-MCP probe in step 9, `genie`) user scopes for the app.
 7. Optional: to count Discover domains and subdomains exactly, ask an **account admin** to grant the
    app's service principal `MANAGE DISCOVER`. Go to **Discover** → ⋮ → **Manage Domains** →
    **Permissions** → **Grant Permissions**. This grant is only in the UI, so it isn't in the SQL
@@ -98,6 +99,16 @@ and [Add resources to a Databricks app](https://docs.databricks.com/aws/en/dev-t
    on but the Pages API can't be read (no `MANAGE DISCOVER`, or Pages not enabled), Pages is reported
    as unavailable with an actionable message — it never lowers the Domains score. The deploy scripts
    do **not** auto-grant `MANAGE DISCOVER` (it's a UI-only curator permission).
+9. Optional: to run the **live Genie-MCP answer-quality probe** (pillar 5), set the env
+   `PROBE_GENIE_MCP=true` (default `false`). It is **diagnostic-only and never scored**: in the
+   deferred enrichment phase the app asks a few of each standalone agent's **own** sample/benchmark
+   questions against that agent's per-agent **managed MCP server**
+   (`POST /api/2.0/mcp/genie/{space_id}`), on-behalf-of the viewer with a service-principal fallback,
+   and records **only** booleans/counts/latency (answered, SQL generated, clarification, error) —
+   never answer text, SQL, or row values. It needs the app's **`genie` user scope** (step 6), the
+   workspace's Genie **Managed MCP preview** enabled, `CAN_RUN` on the agent, and `CAN_EDIT` for the
+   questions to be readable. A 404/401/403/timeout → the agent is "not assessed / unavailable" and
+   never lowers the score. When off, the app makes **no** MCP calls and behaves exactly as before.
 
 ```sql
 GRANT USE CATALOG ON CATALOG system TO `<app-service-principal-id>`;
@@ -496,7 +507,11 @@ defaults to **on-behalf-of-user (OBO)** with an automatic **SP fallback**:
 A few reads are **always** the SP (they can't run OBO): the Genie REST API (not
 covered by the `sql` user scope) and Lakebase credential minting. The Domains REST API
 is tried as the viewer first, but the `sql`-scoped token is refused, so in practice it
-also runs as the SP.
+also runs as the SP. The opt-in **live Genie-MCP answer-quality probe**
+(`PROBE_GENIE_MCP`, off by default; diagnostic-only, never scored) is the exception that
+*does* run OBO against the Genie API: the app carries the `genie` user scope for it, so it
+probes each agent on-behalf-of the viewer first and falls back to the SP — see the Genie
+live-MCP row below and the deploy notes.
 
 > [!NOTE]
 > **Lakebase history: the SP Postgres role and the database-name trap.** For history, the app
@@ -522,6 +537,7 @@ also runs as the SP.
 | Domains (Discover domains and subdomains; needed to score this pillar) | Domains REST API (Beta) | `MANAGE DISCOVER` on the **SP**, granted by an **account admin**: Discover → ⋮ → **Manage Domains** → **Permissions** → **Grant Permissions**. Account and workspace admins hold it by default; the docs name account admins as the ones who grant it. The viewer's `sql`-scoped token can't call this API, so the app retries as the SP. Without it, the Domains pillar is **not scored**: it's left out of the overall score, and domains aren't guessed from tags |
 | UC Pages (opt-in Domains signal — `ASSESS_UC_PAGES=true`; off by default) | Knowledge Pages REST API (Beta) | The **same account-level `MANAGE DISCOVER`** on the **SP** as Domains. Pages are listed **as the SP** (the viewer's `sql`-scoped token can't call the knowledge API). Without it (or with Pages not enabled) Pages is reported **unavailable** with an actionable message — it never lowers the Domains score. Not auto-granted by the deploy scripts |
 | Genie Agents (count + activity) | `system.access.audit` (`aibiGenie` events) | `USE`+`SELECT` on `system.access` |
+| Genie live MCP answer-quality probe (opt-in — `PROBE_GENIE_MCP=true`; off by default; **diagnostic only, never scored**) | each agent's per-agent managed MCP server (`POST /api/2.0/mcp/genie/{space_id}`) | The app's `genie` user scope (`databricks.yml`; added on app **create** — on an existing app run `databricks apps update <name> --json '{... "user_api_scopes":["sql","genie"] ...}'`), the workspace's Genie **Managed MCP preview** enabled, `CAN_RUN` on the agent to probe it, and `CAN_EDIT` for its sample/benchmark questions to be readable. Probed **on-behalf-of the viewer first, SP fallback**; a 404/401/403/timeout → that agent is "not assessed / unavailable" and never lowers the score. Only booleans/counts/latency are recorded — never answer text, SQL, or row values |
 | Adoption & Activity | `system.access.audit`, `system.query.history` | `USE`+`SELECT` on `system.access` and `system.query` |
 | Top‑10 most‑accessed + certified | `system.access.table_lineage` + `information_schema.table_tags` | `USE`+`SELECT` on `system.access` + catalog metadata |
 | Plan / Assistant (LLM) | Foundation Model API | model serving / FMAPI enabled for the workspace |

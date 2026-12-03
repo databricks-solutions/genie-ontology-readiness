@@ -89,6 +89,20 @@ ASSESS_UC_PAGES = os.environ.get("ASSESS_UC_PAGES", "false").lower() == "true"
 # system-table signals regardless of the viewer's grants.
 FORCE_SP = os.environ.get("FORCE_SP", "false").lower() == "true"
 
+# Opt-in: run a best-effort, DIAGNOSTIC-ONLY live Genie-MCP answer-quality probe as
+# part of the Genie pillar (#91). Off by default — when off the app makes NO MCP
+# calls, emits NO MCP signals, and the Genie pillar behaves exactly as before. When
+# on, the probe runs only in the DEFERRED enrichment phase (never on the scored
+# critical path): for each standalone agent it asks a few of the agent's own sample /
+# benchmark questions against the agent's per-agent managed MCP server
+# (POST /api/2.0/mcp/genie/{space_id}), on-behalf-of the viewer with an SP fallback,
+# and records only booleans / counts / latency (answered, SQL generated, clarification,
+# error) — never any answer text, SQL, or row values. The results are NOT scored: they
+# never change genie_usage_score or the pillar score. Requires the `genie` user scope
+# on the app (databricks.yml) and, for the question source, CAN_EDIT on the agent; the
+# workspace must have the Genie managed-MCP preview enabled. See README / CLAUDE.md.
+PROBE_GENIE_MCP = os.environ.get("PROBE_GENIE_MCP", "false").lower() == "true"
+
 
 def env_seconds(name: str, default: float) -> float:
     """A positive, finite number of seconds from env ``name``, else ``default``."""

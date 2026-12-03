@@ -244,13 +244,34 @@ must then hold the read grants. Default is `false` (OBO-first with SP fallback).
 So the SP still needs the grants below to cover the unattended path and the
 fallback; under OBO with a fully-granted viewer the SP need not be granted.
 
-Enabling the scope: `user_api_scopes: [sql]` is declared in `databricks.yml`, but
+Enabling the scope: `user_api_scopes: [sql, genie]` is declared in `databricks.yml`, but
 `bundle deploy` only applies it on app **create** — on an already-created app set it
-with `databricks apps update <name> --json '{"name":"<name>","user_api_scopes":["sql"],
-"resources":[...]}'` (preserve the warehouse resource). `dashboards.genie` etc. are
-NOT declared, so the app never calls the Genie REST API on the user's behalf — the
-Genie pillar is counted from `system.access.audit` only. `BROWSE` on a catalog is the
-least-privilege grant for metadata-only visibility (viewer or SP).
+with `databricks apps update <name> --json '{"name":"<name>","user_api_scopes":["sql","genie"],
+"resources":[...]}'` (preserve the warehouse resource). The `genie` scope is used **only**
+by the opt-in live Genie-MCP answer-quality probe (`PROBE_GENIE_MCP`, see below); the
+regular Genie pillar is counted from `system.access.audit` only and never calls the Genie
+REST API on the user's behalf. `BROWSE` on a catalog is the least-privilege grant for
+metadata-only visibility (viewer or SP).
+
+**Live Genie-MCP answer-quality probe (pillar 5, opt-in, diagnostic-only — #91).** With
+`PROBE_GENIE_MCP=true` (env in `app.yaml`, default `false`), the **deferred** Genie
+enrichment phase asks up to a few of each standalone agent's **own** sample/benchmark
+questions against that agent's **per-agent managed MCP server**
+(`POST /api/2.0/mcp/genie/{space_id}`) and records **only** booleans/counts/latency per
+question — answered, SQL generated, asked a clarifying question, errored. It is pure
+diagnostics: the results live in `metrics.mcp_probe` + the drill-down and **never** feed
+`genie_usage_score` or the pillar score (the audit-based score is already delivered before
+enrichment runs; `app/server/assessment/genie_mcp.py`). Each agent is probed
+**on-behalf-of the viewer first, SP fallback** (the shared
+`identity.run_obo_with_sp_fallback`), bounded (≤`_MAX_INSPECT` agents, ≤3 questions/agent,
+concurrency + per-call timeout + an overall wall-clock budget), and **failure-isolated** —
+a per-agent 401/403/404/timeout degrades that agent to "unavailable / not assessed" and
+never aborts the others or the assessment. **Privacy:** no answer text, generated SQL, or
+result-set value is ever logged, persisted, or returned — only the derived
+booleans/counts/latency. **Prerequisites:** the `genie` user scope (above); the workspace's
+Genie **Managed MCP preview** enabled; and `CAN_EDIT` on an agent for its sample/benchmark
+questions to be readable (no CAN_EDIT → that agent is "not assessed (no accessible
+questions)"). When off, the app makes **zero** MCP calls and behaves exactly as before.
 
 `scripts/setup_app_permissions.py` (called by `post_deploy.py`) grants the SP:
 

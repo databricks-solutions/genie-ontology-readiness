@@ -711,6 +711,18 @@ FROM classified;
             for category, label in (("filters", "Filter"), ("expressions", "Expression / dimension"),
                                     ("measures", "Measure"))
         ],
+        # Opt-in (PROBE_GENIE_MCP, default off), DIAGNOSTIC-ONLY live Genie-MCP answer-quality
+        # probe (#91). Per-agent diagnostics live in metrics.mcp_probe + the drill-down; they
+        # NEVER feed genie_usage_score or the pillar score. Emitted only when the flag is on.
+        {"id": "mcp_probe", "label": "Live MCP answer-quality probe (not scored)",
+         "value": "`metrics.mcp_probe` summary + per-agent drill-down diagnostics",
+         "when": ("Opt-in via PROBE_GENIE_MCP (default off). In the DEFERRED enrichment phase only, ask up to a "
+                  "few of each standalone agent's OWN sample/benchmark questions against its per-agent managed MCP "
+                  "server (POST /api/2.0/mcp/genie/{space_id}), on-behalf-of the viewer with a service-principal "
+                  "fallback. Record ONLY booleans/counts/latency per question — answered, SQL generated, asked a "
+                  "clarifying question, errored — never the answer text, generated SQL, or any result-set value. "
+                  "Needs the `genie` user scope and the workspace's Managed MCP preview; questions need CAN_EDIT. "
+                  "Unavailable (404/401/403/timeout) → not assessed, never a zero, never affects the score.")},
     ],
     "gaps": [
         {
