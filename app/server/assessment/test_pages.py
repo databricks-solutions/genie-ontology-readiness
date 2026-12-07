@@ -320,7 +320,7 @@ def _run_probe(pages_on, native_pages, scalar=5):
     async def run_sql(sql, **kw):
         return USED if "used_domains" in sql else []
     native = AsyncMock(return_value=native_pages) if native_pages is not None else AsyncMock()
-    with patch.object(probes, "ASSESS_UC_PAGES", pages_on), \
+    with patch.object(probes, "_assess_uc_pages", lambda: pages_on), \
          patch.object(probes, "_native_domains", AsyncMock(return_value=DOMAINS_API)), \
          patch.object(probes, "_native_pages", native), \
          patch.object(probes, "_resolve_sources", AsyncMock(return_value=SOURCES)), \
@@ -335,7 +335,7 @@ def _run_probe_http(pages_on, script, scalar=5):
     HTTP), so a malformed 200 body exercises the actual transport/validation path."""
     async def run_sql(sql, **kw):
         return USED if "used_domains" in sql else []
-    with patch.object(probes, "ASSESS_UC_PAGES", pages_on), \
+    with patch.object(probes, "_assess_uc_pages", lambda: pages_on), \
          patch.object(probes, "_native_domains", AsyncMock(return_value=DOMAINS_API)), \
          patch.object(probes, "_resolve_sources", AsyncMock(return_value=SOURCES)), \
          patch.object(probes, "get_catalog_scope", return_value=None), \

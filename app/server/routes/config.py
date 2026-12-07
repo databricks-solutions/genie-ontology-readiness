@@ -6,7 +6,8 @@ from fastapi import APIRouter
 
 from server.pillars import PILLARS, LEVEL_LABELS
 from server.routes._shared import list_available_models, resolve_default_model
-from server.config import USE_LAKEBASE, GENIE_SPACE_ID, WORKSPACE_ID, WAREHOUSE_ID, ASSESS_CATALOGS, get_cloud_provider
+from server.config import USE_LAKEBASE, WORKSPACE_ID, WAREHOUSE_ID, get_cloud_provider
+from server import effective_config as ec
 from server import lakebase_client
 from server.build_info import build_label, get_build_info
 
@@ -23,7 +24,7 @@ async def get_config():
 
     return {
         "app_name": "Genie Ontology Readiness",
-        "brand_name": os.environ.get("BRAND_NAME", "Databricks"),
+        "brand_name": ec.brand_name(),
         "workspace_id": WORKSPACE_ID,
         "level_labels": LEVEL_LABELS,
         "pillars": [
@@ -43,8 +44,8 @@ async def get_config():
         # history pool start (not only "is Lakebase configured").
         "warehouse_configured": bool(WAREHOUSE_ID),
         "history_ready": lakebase_client.is_available(),
-        "genie_space_configured": bool(GENIE_SPACE_ID),
-        "assess_catalogs": ASSESS_CATALOGS,
+        "genie_space_configured": bool(ec.genie_space_id()),
+        "assess_catalogs": ec.assess_catalogs(),
         # Cloud the app is deployed on (aws|azure|gcp); documentation links are
         # routed to this cloud's docs server-side.
         "cloud": get_cloud_provider(),
@@ -68,7 +69,7 @@ async def get_setup_grants():
     from server.grants import grant_statements
 
     sp_id = os.environ.get("DATABRICKS_CLIENT_ID", "")
-    catalogs = list(ASSESS_CATALOGS)
+    catalogs = list(ec.assess_catalogs())
     note = ""
     if not catalogs:
         try:

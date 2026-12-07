@@ -6,23 +6,26 @@ import {
   ChevronDown,
   Network,
   AlertTriangle,
+  Settings,
 } from 'lucide-react';
 import { useConfig } from './hooks/useConfig';
 import type { Scorecard as ScorecardType } from './types';
 import Scorecard from './components/Scorecard';
 import CapabilityExplainer from './components/CapabilityExplainer';
 import PlanWizard from './components/PlanWizard';
+import AdminPanel from './components/AdminPanel';
 import ModelPickerModal from './components/ModelPickerModal';
 import HelpButton from './components/HelpButton';
 import BuildWatermark from './components/BuildWatermark';
 import Spinner from './components/Spinner';
 
-type Tab = 'assess' | 'plan' | 'learn';
+type Tab = 'assess' | 'plan' | 'learn' | 'admin';
 
 const TABS: { id: Tab; label: string; icon: React.ReactNode }[] = [
   { id: 'assess', label: 'Assess', icon: <Gauge size={17} /> },
   { id: 'plan', label: 'Plan', icon: <Map size={17} /> },
   { id: 'learn', label: 'Learn', icon: <BookOpen size={17} /> },
+  { id: 'admin', label: 'Admin', icon: <Settings size={17} /> },
 ];
 
 export default function App() {
@@ -126,6 +129,7 @@ export default function App() {
           </div>
         )}
         {tab === 'learn' && <CapabilityExplainer scorecard={scorecard} />}
+        {tab === 'admin' && <AdminPanel />}
       </main>
 
       <HelpButton config={config} />

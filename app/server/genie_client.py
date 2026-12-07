@@ -25,10 +25,7 @@ import logging
 
 from databricks.sdk.errors import PermissionDenied, Unauthenticated
 
-from server.config import (
-    GENIE_ALLOW_SP_FALLBACK,
-    GENIE_SPACE_ID,
-)
+from server.effective_config import genie_allow_sp_fallback, genie_space_id
 from server.identity import run_obo_with_sp_fallback
 from server.sdk_client import async_call_protected, workspace_client
 
@@ -109,7 +106,7 @@ async def _post_with_identity(path: str, payload: dict) -> tuple[dict, object, s
     result = await run_obo_with_sp_fallback(
         attempt,
         authz_error=_is_genie_authz_error,
-        allow_sp_fallback=GENIE_ALLOW_SP_FALLBACK,
+        allow_sp_fallback=genie_allow_sp_fallback(),
         sp_unavailable=lambda: GenieIdentityUnavailable(GENIE_IDENTITY_REQUIRED),
     )
     identity = holder["identity"]
@@ -127,7 +124,7 @@ async def start_conversation(content: str) -> dict:
     POST /api/2.0/genie/spaces/{space_id}/start-conversation
     Then poll for result.
     """
-    path = f"/api/2.0/genie/spaces/{GENIE_SPACE_ID}/start-conversation"
+    path = f"/api/2.0/genie/spaces/{genie_space_id()}/start-conversation"
     payload = {"content": content}
 
     logger.info("Starting Genie conversation: question=%s len=%d",
@@ -161,7 +158,7 @@ async def send_message(conversation_id: str, content: str) -> dict:
     Then poll for result.
     """
     path = (
-        f"/api/2.0/genie/spaces/{GENIE_SPACE_ID}"
+        f"/api/2.0/genie/spaces/{genie_space_id()}"
         f"/conversations/{conversation_id}/messages"
     )
     payload = {"content": content}
@@ -196,7 +193,7 @@ async def _poll_message(
 ) -> dict:
     """Poll a Genie message until status is COMPLETED or FAILED."""
     path = (
-        f"/api/2.0/genie/spaces/{GENIE_SPACE_ID}"
+        f"/api/2.0/genie/spaces/{genie_space_id()}"
         f"/conversations/{conversation_id}/messages/{message_id}"
     )
 
@@ -251,7 +248,7 @@ async def _fetch_query_results_if_needed(
 
             # Use the get_message_query_result_by_attachment endpoint
             result_path = (
-                f"/api/2.0/genie/spaces/{GENIE_SPACE_ID}"
+                f"/api/2.0/genie/spaces/{genie_space_id()}"
                 f"/conversations/{conversation_id}"
                 f"/messages/{message_id}"
                 f"/query-result/{attachment_id}"

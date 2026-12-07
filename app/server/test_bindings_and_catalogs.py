@@ -80,13 +80,13 @@ class ScopedCatalogsPrecedenceTest(unittest.IsolatedAsyncioTestCase):
         set_catalog_scope(None)
         set_workspace_filter({"mode": "include", "workspace_ids": ["111"]})
         with patch.object(probes, "accessible_catalogs", AsyncMock(return_value=None)), \
-             patch.object(probes, "ASSESS_CATALOGS", ["env_cat"]):
+             patch.object(probes, "_assess_catalogs", lambda: ["env_cat"]):
             self.assertEqual(await probes._scoped_catalogs(), ["env_cat"])
 
     async def test_none_when_nothing_scoped(self):
         set_catalog_scope(None)
         set_workspace_filter(None)
-        with patch.object(probes, "ASSESS_CATALOGS", []):
+        with patch.object(probes, "_assess_catalogs", lambda: []):
             self.assertIsNone(await probes._scoped_catalogs())
 
 

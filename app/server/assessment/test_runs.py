@@ -1016,7 +1016,7 @@ class SubmitWithoutWaitTest(unittest.IsolatedAsyncioTestCase):
             await sql_client.execute_sql("SELECT 1", record=False)
 
         with patch.object(sql_client, "_execute_once", execute_once), \
-             patch.object(identity, "FORCE_SP", False), \
+             patch.object(identity, "_effective_force_sp", lambda: False), \
              patch.object(identity, "get_user_token", lambda: None):
             await asyncio.create_task(in_run())
             await asyncio.create_task(not_a_run())
@@ -1043,7 +1043,7 @@ class SubmitWithoutWaitTest(unittest.IsolatedAsyncioTestCase):
             return kw["wait_seconds"] + kw["poll_seconds"]
 
         with patch.object(sql_client, "_execute_once", execute_once), \
-             patch.object(identity, "FORCE_SP", False), \
+             patch.object(identity, "_effective_force_sp", lambda: False), \
              patch.object(identity, "get_user_token", lambda: None):
             for poll in (sql_client.DEFAULT_POLL_SECONDS, 60):
                 self.assertEqual(await budget(run_with, poll), await budget(default_with, poll), poll)

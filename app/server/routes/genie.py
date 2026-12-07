@@ -12,7 +12,8 @@ from fastapi import APIRouter, Depends, Header
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from server.config import set_user_token, GENIE_SPACE_ID
+from server.config import set_user_token
+from server.effective_config import genie_space_id
 from server.sdk_client import async_call, workspace_client
 from server.genie_client import (
     GENIE_IDENTITY_REQUIRED,
@@ -72,7 +73,7 @@ async def genie_start(
     principal: str = Depends(current_principal),
     x_forwarded_access_token: Optional[str] = Header(default=None),
 ):
-    if not GENIE_SPACE_ID:
+    if not genie_space_id():
         return JSONResponse(status_code=400, content={"error": "No GENIE_SPACE_ID configured."})
     set_user_token(x_forwarded_access_token)
     try:
@@ -87,7 +88,7 @@ async def genie_message(
     principal: str = Depends(current_principal),
     x_forwarded_access_token: Optional[str] = Header(default=None),
 ):
-    if not GENIE_SPACE_ID:
+    if not genie_space_id():
         return JSONResponse(status_code=400, content={"error": "No GENIE_SPACE_ID configured."})
     set_user_token(x_forwarded_access_token)
     try:

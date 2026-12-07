@@ -1,0 +1,117 @@
+"""Admin settings API — view and edit the runtime-adjustable behavior settings
+(issue #192).
+
+``GET  /api/admin/settings`` returns the effective runtime settings (value + source
++ classification), the read-only deploy-time settings, and whether the caller may
+edit and whether changes persist. ``PUT /api/admin/settings`` writes overrides for
+runtime-adjustable keys: it validates each value, rejects unknown and deploy-time
+keys, and is guarded by an admin check under the current identity model. Both read
+the one effective-config seam, so UI, API, and the assessment run path stay
+consistent.
+"""
+
+import logging
+from typing import Any
+
+from fastapi import APIRouter, Body, Depends
+from fastapi.responses import JSONResponse
+
+from server import admin_settings, effective_config as ec
+from server import lakebase_client
+from server.config import USE_LAKEBASE, is_admin
+from server.routes._shared import current_principal, list_available_models
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter()
+
+
+async def _settings_payload(principal: str) -> dict:
+    """Build the full admin-settings view for a GET/PUT response."""
+    audit = {row["key"]: row for row in await admin_settings.load_rows()}
+    persisted = await admin_settings.saves_settings()
+    # The DEFAULT_MODEL select offers the workspace's live chat endpoints.
+    try:
+        model_ids = [m["id"] for m in await list_available_models()]
+    except Exception:
+        model_ids = []
+    return {
+        "can_edit": is_admin(principal),
+        "persistence": {
+            "lakebase_enabled": USE_LAKEBASE,
+            "history_ready": lakebase_client.is_available(),
+            # When False, overrides take effect for the session but won't survive a restart.
+            "persisted": persisted,
+        },
+        "runtime_settings": ec.describe_runtime(audit),
+        "deploy_time_settings": ec.describe_deploy_time(),
+        "model_options": model_ids,
+    }
+
+
+@router.get("/admin/settings")
+async def get_admin_settings(principal: str = Depends(current_principal)):
+    """The effective runtime settings + read-only deploy-time settings + guards."""
+    return await _settings_payload(principal)
+
+
+@router.put("/admin/settings")
+async def put_admin_settings(
+    principal: str = Depends(current_principal),
+    body: dict[str, Any] = Body(default=None),
+):
+    """Write runtime-adjustable overrides.
+
+    Body: ``{"settings": {KEY: value, ...}}``. Rejects unknown/deploy-time keys and
+    invalid values (400). Admin-only (403). Persists to Lakebase when available and
+    always applies in memory so the change takes effect for the session; the
+    response's ``persisted`` flag says whether it will survive a restart.
+    """
+    if not is_admin(principal):
+        return JSONResponse(
+            status_code=403,
+            content={"error": "Only an administrator can change settings. "
+                              "Ask an admin, or set GOR_ADMIN_PRINCIPALS for this deployment."},
+        )
+
+    settings = (body or {}).get("settings")
+    if not isinstance(settings, dict) or not settings:
+        return JSONResponse(
+            status_code=400,
+            content={"error": "Request body must be {\"settings\": {KEY: value, ...}} with at least one key."},
+        )
+
+    # Validate + coerce every key BEFORE applying any, so a bad key/value rejects the
+    # whole write (no partial application) with an actionable message.
+    coerced: dict[str, Any] = {}
+    for key, value in settings.items():
+        if ec.is_runtime_key(key):
+            try:
+                coerced[key] = ec.coerce(key, value)
+            except ValueError as e:
+                return JSONResponse(status_code=400, content={"error": f"Invalid value for {key}: {e}"})
+        else:
+            # Distinguish a deploy-time key (classified, not editable) from an unknown one.
+            deploy_keys = {s["key"] for s in ec.describe_deploy_time()}
+            if key in deploy_keys:
+                reason = f"{key} is a deploy-time-only setting and cannot be changed at runtime."
+            else:
+                reason = f"Unknown setting: {key}."
+            return JSONResponse(status_code=400, content={"error": reason})
+
+    # Apply in memory first (so the change takes effect even if persistence is off),
+    # merging onto the current overrides, then persist best-effort.
+    merged = ec.current_overrides()
+    merged.update(coerced)
+    ec.set_overrides(merged)
+
+    try:
+        persisted = await admin_settings.save_overrides(coerced, updated_by=principal)
+    except Exception as e:  # never crash on a persistence error
+        logger.warning(f"admin settings persist failed: {e}")
+        persisted = False
+
+    payload = await _settings_payload(principal)
+    payload["applied"] = sorted(coerced.keys())
+    payload["persisted"] = persisted
+    return payload
