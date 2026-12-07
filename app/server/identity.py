@@ -33,6 +33,7 @@ behavior changes:
 import logging
 from typing import Awaitable, Callable, Optional, TypeVar
 
+from server.behavior_flags import effective, force_sp_override
 from server.config import FORCE_SP, get_user_token
 
 logger = logging.getLogger(__name__)
@@ -123,14 +124,18 @@ async def run_obo_with_sp_fallback(
                 raise sp_err from obo_err
             raise
 
-    # Override: SP only, no OBO attempt. Either the per-call override (force_sp) or
-    # the deploy-time FORCE_SP knob (SP-only mode for the whole app). Recorded
-    # before the attempt, so even a failed forced read keeps its attribution. When
-    # the SP isn't an allowed identity here (Genie with its SP fallback switched
-    # off, even under FORCE_SP), there is no identity to serve the read.
-    if force_sp or FORCE_SP:
+    # Override: SP only, no OBO attempt. Either the per-call override (force_sp), a
+    # per-request override (behavior_flags, #190), or the deploy-time FORCE_SP knob
+    # (SP-only mode for the whole app). Recorded before the attempt, so even a failed
+    # forced read keeps its attribution. When the SP isn't an allowed identity here
+    # (Genie with its SP fallback switched off, even under FORCE_SP), there is no
+    # identity to serve the read.
+    force_sp_effective = effective(force_sp_override(), FORCE_SP)
+    if force_sp or force_sp_effective:
         if not allow_sp_fallback:
             raise sp_unavailable() if sp_unavailable else RuntimeError("no identity available")
+        # "env" when the deploy-time FORCE_SP knob drives it; a per-call or
+        # per-request override reads as "call" (it forced this read, not the deploy).
         _record("sp_forced_env" if FORCE_SP else "sp_forced_call")
         return await _attempt_sp()
 

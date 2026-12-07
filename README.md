@@ -489,6 +489,66 @@ skill docs are stale. Pillars not yet migrated to `signal_spec.py` are still
 transcribed by hand and must be updated in both places
 ([#108](https://github.com/databricks-solutions/genie-ontology-readiness/issues/108)).
 
+## Programmatic assessment API
+
+The assessment can be configured, run, and scored over HTTP with **no UI and no SSE
+parsing** — for preview/CI smoke tests that assert on scores, scheduled runs, and
+agent-facing tooling (the follow-up MCP interface, #191, builds on this). Scores are a
+deterministic function of the technical findings for a fixed **scope + identity**, so
+assertions are stable. All endpoints are under `/api` and reuse the exact scoring,
+scope-hashing, run, and identity machinery the UI uses — there is no parallel path and
+no behavior change to the UI flow.
+
+### Full assessment
+
+| Method & path | Purpose |
+|---|---|
+| `POST /api/assess/runs` | Start a background run; returns `{"run_id": ...}`. Body (all optional): `catalogs`, `schemas`, `workspace_filter` (`{mode, workspace_ids}`), and the per-call behavior flags below. `?wait=<seconds>` (bounded by `GOR_MAX_RUN_SECONDS`) blocks and returns the **scorecard inline** when the run finishes within the wait (a one-call "run + wait"); otherwise it returns the status with HTTP 202. One run per identity at a time (a second → 409 with the active `run_id`). |
+| `GET /api/assess/runs/{id}` | Status JSON: `{run_id, state, elapsed_s, error, scope, scope_hash}`, where `state` ∈ `running`/`finished`/`cancelled`/`error`. No SSE. |
+| `GET /api/assess/runs/{id}/result` | The final scorecard held on the run — `{run_id, overall, pillars, top_gaps, scope, scope_hash}` (plus `snapshot_id`/`snapshot_saved` when history is on). `?wait=<seconds>` long-polls (bounded by the run cap) for a still-running assessment. Stays readable for the run's retained lifetime (~15 min) **regardless of whether Lakebase history is on**. Returns HTTP 202 with the status while the run is still working. |
+| `GET /api/assess/runs/{id}/events?after=n` | The existing reconnectable SSE progress stream (unchanged). |
+| `DELETE /api/assess/runs/{id}` | Stop a running assessment (unchanged). |
+
+A typical headless flow: `POST /api/assess/runs` with your scope → poll
+`GET …/result?wait=240` until it returns 200 → assert on `overall.score` and the
+per-pillar `score` / `level`. (Or just `POST /api/assess/runs?wait=240` for a single
+blocking call on a scope small enough to finish inside the wait.)
+
+### Single pillar
+
+`POST /api/assess/pillars/{pillar_key}` runs **one** pillar's probe in isolation and
+returns `{key, score, level, available, signals, gaps, metrics, identity,
+source_queries, …}` — the fast path for iterating on a single probe without paying for
+a full 7-pillar run. The body takes the same `catalogs` / `schemas` /
+`workspace_filter` scope and behavior flags as a run. Valid `pillar_key` values:
+`uc_foundation`, `metadata`, `relationships`, `metrics`, `genie_agents`, `domains`,
+`adoption`; any other key → **400**. A pillar whose data the caller can't read degrades
+gracefully to `available: false` (never an error). A single pillar is **not**
+renormalized to an overall score — you get that pillar's 0–4 score as it would appear
+inside a full assessment for the same scope + identity.
+
+### Per-call behavior flags
+
+`force_sp`, `assess_uc_pages`, `probe_genie_mcp`, and `genie_space_id` are deploy-time
+defaults (env in `app.yaml`). Any of them may be overridden **per request** on the run
+or single-pillar body; the effective value is the request override when present, else
+the deployed default (`effective = request → deployed default`). `force_sp: true`
+forces SP-only reads for that call under the **unchanged** OBO-first / SP-fallback
+identity policy — it grants no privilege the SP fallback could not already reach and
+adds no side channel that bypasses it.
+
+### Identity / auth for external callers
+
+The API runs under the **same identity policy as the UI** (OBO-first, SP fallback; see
+**Permissions required** below). A caller carries identity with the
+`X-Forwarded-Access-Token` header (OBO reads + token-verified ownership) and
+`X-Forwarded-Email` (ownership fallback). In Databricks Apps the platform proxy injects
+these and strips inbound copies, so a browser user is attributed automatically. An
+**external caller that is not behind the Apps proxy** gets **service-principal reads**
+and shares the `unattributed` history bucket (its runs are not attributed to a specific
+user). The API adds no way to bypass this — it cannot read as a user whose token it
+does not carry.
+
 ## Permissions required
 
 The app reads only **metadata** (`information_schema`, tags) and **system tables**

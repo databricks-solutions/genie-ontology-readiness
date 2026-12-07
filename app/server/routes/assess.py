@@ -11,10 +11,11 @@ from pydantic import BaseModel, Field
 
 from server.assessment.compare import compare_snapshots
 from server.assessment import runs
-from server.assessment.scoring import run_assessment
+from server.assessment.scoring import run_assessment, run_single_pillar, UnknownPillar
 from server.impact import OVERALL_FRAMING, pillar_impact
+from server.pillars import PILLAR_KEYS
 from server.routes._shared import _cache_get, _cache_set, current_principal
-from server.security import UNATTRIBUTED_PRINCIPAL
+from server.security import UNATTRIBUTED_PRINCIPAL, safe_error
 from server.config import ASSESS_CATALOGS, set_user_token
 from server.pdf import (
     build_pdf_document,
@@ -55,6 +56,27 @@ class AssessRequest(BaseModel):
     # Optional schema allowlist. Applied only when ``catalogs`` resolves to a
     # single catalog (the UI only offers this after picking one catalog).
     schemas: list[str] = []
+    # Per-request behavior-flag overrides (#190). Each is None by default, meaning
+    # "keep the deployed default"; a value overrides it for this run/call only
+    # (effective = request -> deployed default; see server.behavior_flags). force_sp
+    # stays under the unchanged OBO-first / SP-fallback identity policy.
+    force_sp: Optional[bool] = None
+    assess_uc_pages: Optional[bool] = None
+    probe_genie_mcp: Optional[bool] = None
+    genie_space_id: Optional[str] = None
+
+
+def _behavior_from(req: Optional[AssessRequest]) -> dict:
+    """The per-request behavior-flag overrides as a dict for ``runs.start_run`` /
+    ``run_single_pillar`` (None entries keep the deployed default)."""
+    if req is None:
+        return {}
+    return {
+        "force_sp": req.force_sp,
+        "assess_uc_pages": req.assess_uc_pages,
+        "probe_genie_mcp": req.probe_genie_mcp,
+        "genie_space_id": req.genie_space_id,
+    }
 
 
 @router.get("/assess")
@@ -116,15 +138,26 @@ _SSE_HEADERS = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
 @router.post("/assess/runs")
 async def assess_run_start(
     req: AssessRequest = Body(default=AssessRequest()),
+    wait: float = 0,
     principal: str = Depends(current_principal),
     x_forwarded_access_token: Optional[str] = Header(default=None),
 ):
     """Start an assessment in the background. Returns ``{"run_id": ...}``.
 
-    Read its events with ``GET /assess/runs/{run_id}/events``. The run is not tied
-    to one request, so it survives the Apps proxy's ~300s cut on streamed
-    responses, and it keeps going when the browser goes away. Every completed run
-    is auto-saved to the user's history (when Lakebase is enabled).
+    Read its events with ``GET /assess/runs/{run_id}/events`` (SSE progress), or poll
+    ``GET /assess/runs/{run_id}`` (status) and ``GET /assess/runs/{run_id}/result``
+    (the final scorecard) with no SSE. The run is not tied to one request, so it
+    survives the Apps proxy's ~300s cut on streamed responses, and it keeps going when
+    the browser goes away. Every completed run is auto-saved to the user's history
+    (when Lakebase is enabled).
+
+    Optional ``?wait=<seconds>`` blocks (bounded by ``GOR_MAX_RUN_SECONDS``) for the
+    run to finish and returns the scorecard inline when it does — a one-call "run +
+    wait" for test scripts that don't want to parse SSE. If the wait elapses first,
+    the run keeps going and the status JSON is returned (poll ``…/result`` after).
+
+    Per-request behavior-flag overrides (``force_sp``, ``assess_uc_pages``,
+    ``probe_genie_mcp``, ``genie_space_id``) on the body apply to this run only.
 
     One run per user at a time: while one is working this returns 409 with its
     ``run_id``, so the page can open it (``GET /assess/runs/active``) or stop it."""
@@ -134,12 +167,19 @@ async def assess_run_start(
     try:
         run = runs.start_run(principal, x_forwarded_access_token, wsf, cat_scope, sch_scope,
                              scope=_run_scope(wsf, cat_scope, sch_scope),
-                             keep_going=await snapshots.saves_history())
+                             keep_going=await snapshots.saves_history(),
+                             behavior=_behavior_from(req))
     except runs.ActiveRunExists as e:
         return JSONResponse(
             {"error": "An assessment is already running. Open it, or stop it first.", "run_id": e.run_id},
             status_code=409,
         )
+    if wait and wait > 0:
+        await runs.wait_for_done(run, wait)
+        result = runs.run_result(run)
+        if result is not None:
+            return result
+        return JSONResponse(runs.run_status(run), status_code=202)
     return {"run_id": run.id}
 
 
@@ -154,6 +194,48 @@ async def assess_run_active(principal: str = Depends(current_principal)):
     if run is None:
         return {"run_id": None, "viewer": principal, "shared": shared}
     return {"run_id": run.id, "elapsed_s": round(run.elapsed(), 1), "viewer": principal, "shared": shared}
+
+
+_RUN_GONE = ("This assessment run is no longer available. It expired, or the app restarted. "
+             "Start a new assessment.")
+
+
+@router.get("/assess/runs/{run_id}")
+async def assess_run_status(run_id: str, principal: str = Depends(current_principal)):
+    """Machine-readable status for a run, with no SSE parsing (#190).
+
+    ``{run_id, state, elapsed_s, error, scope, scope_hash}`` where ``state`` is one of
+    ``running`` / ``finished`` / ``cancelled`` / ``error``. 404 when the run is
+    unknown, expired, or not this caller's."""
+    run = runs.get_run(run_id, principal)
+    if run is None:
+        return JSONResponse({"error": _RUN_GONE}, status_code=404)
+    runs.touch(run)
+    return runs.run_status(run)
+
+
+@router.get("/assess/runs/{run_id}/result")
+async def assess_run_result(run_id: str, wait: float = 0, principal: str = Depends(current_principal)):
+    """The final scorecard held on the run object, with no SSE and no Lakebase
+    dependency (#190): ``{run_id, overall, pillars, top_gaps, scope, scope_hash}``
+    (plus ``snapshot_id`` / ``snapshot_saved`` when history is on). Stays readable for
+    the run's retained lifetime regardless of history.
+
+    Optional ``?wait=<seconds>`` long-polls (bounded by ``GOR_MAX_RUN_SECONDS``) for a
+    still-running assessment to finish. When the run is still running after the wait,
+    returns the status JSON with HTTP 202 so the caller can poll again."""
+    run = runs.get_run(run_id, principal)
+    if run is None:
+        return JSONResponse({"error": _RUN_GONE}, status_code=404)
+    if wait and wait > 0 and not run.done:
+        await runs.wait_for_done(run, wait)
+    else:
+        runs.touch(run)
+    result = runs.run_result(run)
+    if result is not None:
+        return result
+    # No scorecard: either still running (long-poll elapsed) or the run failed/stopped.
+    return JSONResponse(runs.run_status(run), status_code=202)
 
 
 @router.get("/assess/runs/{run_id}/events")
@@ -200,6 +282,52 @@ async def assess_stream(
     run = runs.start_run(principal, x_forwarded_access_token, wsf, cat_scope, sch_scope, exclusive=False,
                          scope=_run_scope(wsf, cat_scope, sch_scope), keep_going=False)
     return StreamingResponse(runs.stream_whole_run(run), media_type="text/event-stream", headers=_SSE_HEADERS)
+
+
+@router.post("/assess/pillars/{pillar_key}")
+async def assess_pillar(
+    pillar_key: str,
+    req: AssessRequest = Body(default=AssessRequest()),
+    x_forwarded_access_token: Optional[str] = Header(default=None),
+):
+    """Run ONE readiness pillar in isolation against a scope, with no full 7-pillar
+    run (#190) — the fast programmatic path for iterating on a single probe.
+
+    ``pillar_key`` must be one of the canonical keys (``uc_foundation``, ``metadata``,
+    ``relationships``, ``metrics``, ``genie_agents``, ``domains``, ``adoption``); any
+    other value → 400. The body carries the same scope (``catalogs`` / ``schemas`` /
+    ``workspace_filter``) and per-request behavior-flag overrides as a full run.
+
+    Returns the pillar's scorecard entry — ``{key, score, level, available, signals,
+    gaps, metrics, identity, source_queries, ...}``. A pillar whose data the caller
+    can't read degrades gracefully to ``available: false`` (never an error). Identity
+    runs under the same OBO-first / SP-fallback policy as the full assessment."""
+    if pillar_key not in PILLAR_KEYS:
+        return JSONResponse(
+            status_code=400,
+            content={"error": f"Unknown pillar '{pillar_key}'.", "valid_keys": PILLAR_KEYS},
+        )
+    wsf, cat_scope, sch_scope = _scope_from(req)
+    behavior = _behavior_from(req)
+    try:
+        pillar = await run_single_pillar(
+            pillar_key,
+            user_token=x_forwarded_access_token,
+            workspace_filter=wsf,
+            catalogs=cat_scope,
+            schemas=sch_scope,
+            **behavior,
+        )
+    except UnknownPillar:
+        # Guarded above, but keep the contract explicit if PILLAR_KEYS drifts.
+        return JSONResponse(
+            status_code=400,
+            content={"error": f"Unknown pillar '{pillar_key}'.", "valid_keys": PILLAR_KEYS},
+        )
+    except Exception as e:
+        reference, message = safe_error(e, f"single-pillar assessment {pillar_key}", logger)
+        return JSONResponse(status_code=500, content={"error": message, "reference": reference})
+    return pillar
 
 
 @router.get("/assess/history")
