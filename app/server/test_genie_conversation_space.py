@@ -83,3 +83,16 @@ def test_follow_up_on_evicted_conversation_is_rejected(monkeypatch):
     monkeypatch.setattr(genie_client, "_post_with_identity", fail_post)
     with pytest.raises(genie_client.GenieConversationExpired):
         asyncio.run(genie_client.send_message("old", "q"))
+
+
+def test_genie_message_route_maps_expired_conversation_to_409(monkeypatch):
+    # The /api/genie/message route translates GenieConversationExpired to HTTP 409.
+    from server.routes import genie as genie_route
+
+    genie_client._conversation_space.clear()
+    monkeypatch.setattr(genie_route, "genie_space_id", lambda: "abcdef12")  # space configured
+    req = genie_route.GenieMessageRequest(conversation_id="unknown", content="q")
+    resp = asyncio.run(
+        genie_route.genie_message(req, principal="p", x_forwarded_access_token=None)
+    )
+    assert resp.status_code == 409

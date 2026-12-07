@@ -255,7 +255,9 @@ export default function AdminPanel() {
       setNotice(
         res.persistence.persisted
           ? 'Saved. A subsequent assessment will use the new settings.'
-          : 'Applied for this session. History is off, so it will not persist across a restart.'
+          : res.persistence.lakebase_enabled
+            ? 'Applied for this session, but saving failed (a connection or permission error), so it will not persist across a restart.'
+            : 'Applied for this session, but durable storage is not configured (Lakebase is off), so it will not persist across a restart.'
       );
     } catch (e) {
       setSaveError(e instanceof Error ? e.message : 'Save failed');
