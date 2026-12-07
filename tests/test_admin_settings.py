@@ -12,9 +12,18 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "app"))
 
+import pytest  # noqa: E402
+
 from server import admin_settings as asettings  # noqa: E402
 from server import effective_config as ec  # noqa: E402
 from server import lakebase_client as lc  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _reset_unsaved():
+    asettings._unsaved_keys.clear()
+    yield
+    asettings._unsaved_keys.clear()
 
 
 class _Conn:
@@ -144,28 +153,48 @@ def test_reload_from_store_applies_persisted_overrides(monkeypatch):
         ec.clear_overrides()
 
 
+class _FailConn:
+    async def execute(self, sql, *a):
+        raise RuntimeError("permission denied for table")
+
+    async def fetch(self, sql, *a):
+        return []
+
+
 def test_persistence_ok_reflects_write_failure_independent_of_connection(monkeypatch):
     # A connected deployment whose write fails (e.g. a table-permission error) must
     # report persistence as NOT ok — connection availability alone is not success.
-    asettings._write_healthy = None
-
-    class _FailConn:
-        async def execute(self, sql, *a):
-            raise RuntimeError("permission denied for table")
-
-        async def fetch(self, sql, *a):
-            return []
-
+    asettings._unsaved_keys.clear()
     _enable(monkeypatch, _FailConn())
     assert asyncio.run(asettings.saves_settings()) is True       # connection is "available"
     assert asyncio.run(asettings.save_overrides({"FORCE_SP": True}, "x")) is False
     assert asyncio.run(asettings.persistence_ok()) is False      # but write health is degraded
 
-    # A later successful write clears the degraded state.
+    # A later successful write of the SAME key clears the degraded state.
     _enable(monkeypatch, _Conn())
     assert asyncio.run(asettings.save_overrides({"FORCE_SP": True}, "x")) is True
     assert asyncio.run(asettings.persistence_ok()) is True
-    asettings._write_healthy = None
+    asettings._unsaved_keys.clear()
+
+
+def test_a_successful_unrelated_save_does_not_mask_an_earlier_failed_key(monkeypatch):
+    # #192 edge case: FORCE_SP write fails (memory-only), then an unrelated BRAND_NAME
+    # write succeeds. Persistence must STILL report not-fully-persisted, because
+    # FORCE_SP is still only in memory and would vanish on restart.
+    asettings._unsaved_keys.clear()
+    _enable(monkeypatch, _FailConn())
+    assert asyncio.run(asettings.save_overrides({"FORCE_SP": True}, "a")) is False
+
+    _enable(monkeypatch, _Conn())
+    assert asyncio.run(asettings.save_overrides({"BRAND_NAME": "Acme"}, "b")) is True
+    # The unrelated success must not clear FORCE_SP's outstanding unsaved state.
+    assert asettings._unsaved_keys == {"FORCE_SP"}
+    assert asyncio.run(asettings.persistence_ok()) is False
+
+    # Saving FORCE_SP itself finally clears the degradation.
+    assert asyncio.run(asettings.save_overrides({"FORCE_SP": True}, "a")) is True
+    assert asyncio.run(asettings.persistence_ok()) is True
+    asettings._unsaved_keys.clear()
 
 
 def test_reload_from_store_never_raises_on_error(monkeypatch):
