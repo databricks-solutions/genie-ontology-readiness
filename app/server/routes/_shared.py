@@ -322,16 +322,26 @@ async def resolve_default_model(models: list[dict]) -> str:
     """Resolve the default model from the available list.
 
     Preference order:
-      1. DEFAULT_LLM_MODEL if it's in the available list
-      2. First available model whose id contains "claude-sonnet"
-      3. First available model id
-      4. DEFAULT_LLM_MODEL (ultimate fallback)
+      1. The effective default model (admin override → deployed default, #192) if
+         it's in the available list
+      2. DEFAULT_LLM_MODEL if it's in the available list
+      3. First available model whose id contains "claude-sonnet"
+      4. First available model id
+      5. DEFAULT_LLM_MODEL (ultimate fallback)
     """
+    from server.effective_config import default_model as _effective_default_model
+
     if not models:
         return DEFAULT_LLM_MODEL
 
-    # Check if DEFAULT_LLM_MODEL is available
     available_ids = {m["id"] for m in models}
+
+    # An admin-chosen / deploy-default model wins when the workspace actually serves it.
+    preferred = _effective_default_model()
+    if preferred in available_ids:
+        return preferred
+
+    # Check if DEFAULT_LLM_MODEL is available
     if DEFAULT_LLM_MODEL in available_ids:
         return DEFAULT_LLM_MODEL
 

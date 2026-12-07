@@ -15,7 +15,8 @@ from server.assessment.scoring import run_assessment
 from server.impact import OVERALL_FRAMING, pillar_impact
 from server.routes._shared import _cache_get, _cache_set, current_principal
 from server.security import UNATTRIBUTED_PRINCIPAL
-from server.config import ASSESS_CATALOGS, set_user_token
+from server.config import set_user_token
+from server.effective_config import assess_catalogs as _assess_catalogs
 from server.pdf import (
     build_pdf_document,
     markdown_to_safe_html,
@@ -106,7 +107,7 @@ def _run_scope(wsf: Optional[dict], cat_scope: Optional[list[str]], sch_scope: O
     all), not the final readable-catalog list, which would change whenever a catalog
     is created."""
     resolved = resolve_workspace_filter(wsf)
-    return normalize_scope(cat_scope, sch_scope, resolved, env_catalogs=ASSESS_CATALOGS)
+    return normalize_scope(cat_scope, sch_scope, resolved, env_catalogs=_assess_catalogs())
 
 
 # SSE responses must reach the browser as they are written, not buffered.

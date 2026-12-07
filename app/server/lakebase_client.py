@@ -603,8 +603,14 @@ async def start_history() -> bool:
         await prepare_history_schema()
         from server.snapshots import ensure_table as ensure_snapshots
         from server.plans import ensure_table as ensure_plans
+        from server.admin_settings import ensure_table as ensure_admin_settings
         await ensure_snapshots()
         await ensure_plans()
+        await ensure_admin_settings()
+        # Load any persisted admin overrides into the effective-config seam (#192)
+        # so a changed runtime setting survives redeploys, like history does.
+        from server.effective_config import reload_from_store
+        await reload_from_store()
         logger.info("Lakebase pool ready — assessment history + plans enabled")
         return True
     except Exception as e:

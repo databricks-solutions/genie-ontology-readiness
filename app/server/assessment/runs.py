@@ -33,6 +33,7 @@ from server import snapshots
 from server.scope import scope_hash
 from server.assessment.scoring import run_assessment_stream
 from server.config import MAX_RUN_SECONDS as CONFIG_MAX_RUN_SECONDS, set_user_token
+from server.effective_config import max_run_seconds as _effective_max_run_seconds
 from server.sql_client import submit_without_wait
 from server.security import safe_error
 from server.workspace_filter import set_catalog_scope, set_schema_scope, set_workspace_filter
@@ -46,7 +47,9 @@ HEARTBEAT_SECONDS = 8.0
 # How long a finished run stays readable (for a late reconnect).
 FINISHED_TTL_SECONDS = 15 * 60
 # A run still working after this long is cancelled (GOR_MAX_RUN_SECONDS,
-# default 3 h; parsed in server/config.py with the other deploy settings).
+# default 3 h; parsed in server/config.py with the other deploy settings). This is
+# the deployed default; the live cap is read via the effective-config seam (#192)
+# in the sweep below, so an admin can change it without a redeploy.
 MAX_RUN_SECONDS = CONFIG_MAX_RUN_SECONDS
 # A run that nothing is reading, and that cannot keep going on its own (history
 # off, or a legacy one-request stream), is cancelled after this long.
@@ -159,7 +162,7 @@ def _sweep(now: Optional[float] = None) -> None:
         if run.done:
             if now - (run.finished_at or now) > FINISHED_TTL_SECONDS:
                 _runs.pop(run_id, None)
-        elif now - run.started_at > MAX_RUN_SECONDS:
+        elif now - run.started_at > _effective_max_run_seconds():
             _cancel(run, "it ran past the run time limit")
         elif (not run.keep_going and run.readers == 0
               and now - run.last_read > ABANDON_SECONDS):

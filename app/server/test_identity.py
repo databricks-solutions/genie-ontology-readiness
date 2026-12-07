@@ -67,7 +67,7 @@ class RunOboWithSpFallbackTest(unittest.IsolatedAsyncioTestCase):
         return await run_obo_with_sp_fallback(attempt, **kw)
 
     async def test_force_sp_records_forced_call_and_runs_sp(self):
-        with patch.object(identity, "FORCE_SP", False):
+        with patch.object(identity, "_effective_force_sp", lambda: False):
             out = await self._run(self._attempt_factory(), force_sp=True)
         self.assertEqual(out, "SP")
         self.assertEqual(self.calls, [True])
@@ -76,13 +76,13 @@ class RunOboWithSpFallbackTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.labels_at_call, [(True, ["sp_forced_call"])])
 
     async def test_force_sp_env_records_forced_env(self):
-        with patch.object(identity, "FORCE_SP", True):
+        with patch.object(identity, "_effective_force_sp", lambda: True):
             out = await self._run(self._attempt_factory())
         self.assertEqual(out, "SP")
         self.assertEqual(self.labels, ["sp_forced_env"])
 
     async def test_no_token_runs_sp_directly(self):
-        with patch.object(identity, "FORCE_SP", False), \
+        with patch.object(identity, "_effective_force_sp", lambda: False), \
              patch.object(identity, "get_user_token", lambda: None):
             out = await self._run(self._attempt_factory())
         self.assertEqual(out, "SP")
@@ -92,7 +92,7 @@ class RunOboWithSpFallbackTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.labels_at_call, [(True, ["sp_no_token"])])
 
     async def test_obo_success_records_obo(self):
-        with patch.object(identity, "FORCE_SP", False), \
+        with patch.object(identity, "_effective_force_sp", lambda: False), \
              patch.object(identity, "get_user_token", lambda: "tok"):
             out = await self._run(self._attempt_factory(obo_result="OBO"))
         self.assertEqual(out, "OBO")
@@ -102,7 +102,7 @@ class RunOboWithSpFallbackTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.labels_at_call, [(False, [])])
 
     async def test_obo_authz_error_falls_back_to_sp_and_records_fallback(self):
-        with patch.object(identity, "FORCE_SP", False), \
+        with patch.object(identity, "_effective_force_sp", lambda: False), \
              patch.object(identity, "get_user_token", lambda: "tok"):
             out = await self._run(self._attempt_factory(obo_exc=PermissionDenied("denied")))
         self.assertEqual(out, "SP")
@@ -113,7 +113,7 @@ class RunOboWithSpFallbackTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.labels_at_call, [(False, []), (True, [])])
 
     async def test_obo_non_authz_error_is_reraised_without_fallback(self):
-        with patch.object(identity, "FORCE_SP", False), \
+        with patch.object(identity, "_effective_force_sp", lambda: False), \
              patch.object(identity, "get_user_token", lambda: "tok"):
             with self.assertRaises(_Boom):
                 await self._run(self._attempt_factory(obo_exc=_Boom("timeout")))
@@ -123,7 +123,7 @@ class RunOboWithSpFallbackTest(unittest.IsolatedAsyncioTestCase):
     async def test_obo_and_sp_both_fail_chains_sp_from_obo_and_records_nothing(self):
         obo = PermissionDenied("obo denied")
         sp = _Boom("sp broke")
-        with patch.object(identity, "FORCE_SP", False), \
+        with patch.object(identity, "_effective_force_sp", lambda: False), \
              patch.object(identity, "get_user_token", lambda: "tok"):
             with self.assertRaises(_Boom) as ctx:
                 await self._run(self._attempt_factory(obo_exc=obo, sp_exc=sp))
@@ -135,7 +135,7 @@ class RunOboWithSpFallbackTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_custom_authz_predicate_is_used(self):
         # A predicate that treats nothing as authz → an OBO error is re-raised, no fallback.
-        with patch.object(identity, "FORCE_SP", False), \
+        with patch.object(identity, "_effective_force_sp", lambda: False), \
              patch.object(identity, "get_user_token", lambda: "tok"):
             with self.assertRaises(PermissionDenied):
                 await self._run(self._attempt_factory(obo_exc=PermissionDenied("x")),
@@ -163,7 +163,7 @@ class GenieKnobsTest(unittest.IsolatedAsyncioTestCase):
             sp_unavailable=lambda: _Boom("no identity"), **kw)
 
     async def test_no_token_and_no_fallback_raises_sp_unavailable_before_any_call(self):
-        with patch.object(identity, "FORCE_SP", False), \
+        with patch.object(identity, "_effective_force_sp", lambda: False), \
              patch.object(identity, "get_user_token", lambda: None):
             with self.assertRaises(_Boom):
                 await self._run(self._attempt())
@@ -171,13 +171,13 @@ class GenieKnobsTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_force_sp_env_with_no_fallback_raises_sp_unavailable(self):
         # Even under FORCE_SP, if the SP isn't an allowed identity here there's no one to serve.
-        with patch.object(identity, "FORCE_SP", True):
+        with patch.object(identity, "_effective_force_sp", lambda: True):
             with self.assertRaises(_Boom):
                 await self._run(self._attempt())
         self.assertEqual(self.calls, [])
 
     async def test_obo_authz_rejection_without_fallback_raises_sp_unavailable(self):
-        with patch.object(identity, "FORCE_SP", False), \
+        with patch.object(identity, "_effective_force_sp", lambda: False), \
              patch.object(identity, "get_user_token", lambda: "tok"):
             with self.assertRaises(_Boom) as ctx:
                 await self._run(self._attempt(obo_exc=PermissionDenied("denied")))
@@ -185,7 +185,7 @@ class GenieKnobsTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(ctx.exception.__cause__, PermissionDenied)
 
     async def test_obo_success_returns_without_touching_sp(self):
-        with patch.object(identity, "FORCE_SP", False), \
+        with patch.object(identity, "_effective_force_sp", lambda: False), \
              patch.object(identity, "get_user_token", lambda: "tok"):
             out = await self._run(self._attempt(obo_exc=None, sp_result="OBO"))
         self.assertEqual(out, "OBO")

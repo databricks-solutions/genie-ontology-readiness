@@ -19,7 +19,7 @@ from server.pillars import (
 )
 from server.assessment.probes import PROBES, prime_request_sources, _progress_sink, enrich_genie_probe
 from server.assessment.genie_mcp import GENIE_MCP_BUDGET_SECONDS
-from server.config import PROBE_GENIE_MCP
+from server.effective_config import probe_genie_mcp as _probe_genie_mcp
 from server.sql_client import (
     start_identity_capture,
     resolved_identity,
@@ -31,12 +31,18 @@ from server.impact import OVERALL_FRAMING, gap_impact, pillar_impact
 from server.security import safe_error
 
 logger = logging.getLogger(__name__)
-# The deferred Genie enrichment (names + curation) budget. When the opt-in live
-# MCP probe (#91) is enabled it runs inside the same deferred phase, so extend the
-# cap by its self-contained wall-clock budget — the default path (flag off) keeps
-# the exact 45 s it always had. The audit-based score is delivered before this runs,
-# so neither value delays the score.
-_GENIE_ENRICH_TIMEOUT_SECONDS = 45 + (GENIE_MCP_BUDGET_SECONDS if PROBE_GENIE_MCP else 0)
+# The deferred Genie enrichment (names + curation) base budget. When the opt-in
+# live MCP probe (#91) is enabled it runs inside the same deferred phase, so the
+# cap is extended by its self-contained wall-clock budget at use time — the default
+# path (flag off) keeps the exact 45 s it always had. The flag is read through the
+# effective-config seam (#192) so an admin can toggle it without a redeploy. The
+# audit-based score is delivered before this runs, so neither value delays the score.
+_GENIE_ENRICH_BASE_TIMEOUT_SECONDS = 45
+
+
+def _genie_enrich_timeout_seconds() -> float:
+    """The deferred Genie-enrichment wall-clock cap, incl. the MCP probe budget when on."""
+    return _GENIE_ENRICH_BASE_TIMEOUT_SECONDS + (GENIE_MCP_BUDGET_SECONDS if _probe_genie_mcp() else 0)
 
 
 def _error_probe(detail: str) -> dict:
@@ -218,7 +224,7 @@ async def run_assessment_stream():
         if key == "genie_agents" and probe.get("available"):
             await q.put({"kind": "partial", "key": key, "probe": probe})
             try:
-                probe = await asyncio.wait_for(enrich_genie_probe(probe), timeout=_GENIE_ENRICH_TIMEOUT_SECONDS)
+                probe = await asyncio.wait_for(enrich_genie_probe(probe), timeout=_genie_enrich_timeout_seconds())
             except Exception:
                 # Deferred drill-down/REST failures must never replace the audit result.
                 probe = {**probe, "metrics": {**probe["metrics"], "enrichment_status": "unavailable"}}

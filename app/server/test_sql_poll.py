@@ -168,7 +168,7 @@ class CancelAndPlumbingTest(unittest.IsolatedAsyncioTestCase):
             with patch.object(identity, "get_user_token", return_value=None):
                 await sql_client.execute_sql("q", record=False, poll_seconds=12, wait_seconds=0)
             with patch.object(identity, "get_user_token", return_value="t"), \
-                 patch.object(identity, "FORCE_SP", False):
+                 patch.object(identity, "_effective_force_sp", lambda: False):
                 await sql_client.execute_sql("q", record=False, poll_seconds=13, wait_seconds=0)  # OBO -> SP
         self.assertEqual(seen, [(11, 0), (12, 0), (13, 0), (13, 0)])
 

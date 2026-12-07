@@ -235,7 +235,7 @@ class StreamSavesScopeTest(unittest.TestCase):
 
         with patch.object(runs, "run_assessment_stream", fake_stream), \
              patch.object(runs.snapshots, "save_snapshot", save), \
-             patch.object(assess, "ASSESS_CATALOGS", ["ignored"]):
+             patch.object(assess, "_assess_catalogs", lambda: ["ignored"]):
             events = asyncio.run(go())
         runs._runs.clear()
         return save, next(e for e in events if e["type"] == "complete")
