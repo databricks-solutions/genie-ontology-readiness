@@ -13,6 +13,7 @@ from fastapi import APIRouter, Depends
 from server.user_agent import set_product_phase
 
 from .config import router as config_router
+from .admin import router as admin_router
 from .assess import router as assess_router
 from .content import router as content_router
 from .plan import router as plan_router
@@ -52,8 +53,9 @@ _PHASE_BY_ROUTER = [
 
 router = APIRouter(prefix="/api")
 
-# config: no phase (base product).
+# config + admin: no phase (base product / app administration).
 router.include_router(config_router)
+router.include_router(admin_router)
 
 for sub, phase in _PHASE_BY_ROUTER:
     router.include_router(sub, dependencies=[Depends(_phase_dep(phase))])

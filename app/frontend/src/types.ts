@@ -33,6 +33,44 @@ export interface AppConfig {
   build?: BuildInfo;
 }
 
+// --- Admin settings (issue #192) -------------------------------------------------
+export type SettingControl = 'toggle' | 'text' | 'number' | 'catalogs' | 'model' | 'select';
+export type SettingValue = boolean | number | string | string[];
+
+/** One runtime-adjustable behavior setting (effective value + source + metadata). */
+export interface RuntimeSetting {
+  key: string;
+  label: string;
+  description: string;
+  type: string;
+  control: SettingControl;
+  sensitive: boolean;
+  options: string | null;
+  value: SettingValue;
+  default: SettingValue;
+  source: 'override' | 'default';
+  updated_by?: string | null;
+  updated_at?: string | null;
+}
+
+/** A deploy-time-only setting, shown read-only with a rationale. */
+export interface DeployTimeSetting {
+  key: string;
+  label: string;
+  value: string;
+  rationale: string;
+}
+
+/** The /api/admin/settings payload. */
+export interface AdminSettings {
+  can_edit: boolean;
+  persistence: { lakebase_enabled: boolean; history_ready: boolean; persisted: boolean };
+  runtime_settings: RuntimeSetting[];
+  deploy_time_settings: DeployTimeSetting[];
+  model_options: string[];
+  applied?: string[];
+}
+
 /** The running build, from /api/config (version + Git commit + deployment). */
 export interface BuildInfo {
   label: string;

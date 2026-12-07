@@ -33,7 +33,8 @@ behavior changes:
 import logging
 from typing import Awaitable, Callable, Optional, TypeVar
 
-from server.config import FORCE_SP, get_user_token
+from server.config import get_user_token
+from server.effective_config import force_sp as _effective_force_sp
 
 logger = logging.getLogger(__name__)
 
@@ -128,10 +129,11 @@ async def run_obo_with_sp_fallback(
     # before the attempt, so even a failed forced read keeps its attribution. When
     # the SP isn't an allowed identity here (Genie with its SP fallback switched
     # off, even under FORCE_SP), there is no identity to serve the read.
-    if force_sp or FORCE_SP:
+    force_sp_env = _effective_force_sp()
+    if force_sp or force_sp_env:
         if not allow_sp_fallback:
             raise sp_unavailable() if sp_unavailable else RuntimeError("no identity available")
-        _record("sp_forced_env" if FORCE_SP else "sp_forced_call")
+        _record("sp_forced_env" if force_sp_env else "sp_forced_call")
         return await _attempt_sp()
 
     # No forwarded viewer token → nothing to run OBO as; go straight to the SP.

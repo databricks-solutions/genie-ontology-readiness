@@ -11,7 +11,7 @@ uses its own schema instead. The choice is made once, at startup:
 
 LEGACY_SCHEMA = "public"
 HISTORY_SCHEMA = "genie_ontology_readiness"
-HISTORY_TABLES = ("ontology_assessment_snapshots", "ontology_plans")
+HISTORY_TABLES = ("ontology_assessment_snapshots", "ontology_plans", "ontology_admin_settings")
 
 
 def choose_history_schema(existing_public_tables):

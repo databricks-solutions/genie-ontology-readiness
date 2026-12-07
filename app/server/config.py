@@ -45,13 +45,16 @@ def get_user_token() -> str | None:
     """The forwarded end-user token for this request, or None when OBO is not the
     effective identity.
 
-    Under the deploy-time ``FORCE_SP`` override, OBO is disabled app-wide, so we
-    report None even if a token was forwarded. This makes FORCE_SP a single source
-    of truth: every identity decision keyed off this — auth headers (SQL *and* REST
-    reads via get_auth_headers), the SP source-resolution cache, and the
-    identity-aware user messaging — treats the SP as the identity.
+    Under the ``FORCE_SP`` knob, OBO is disabled app-wide, so we report None even if
+    a token was forwarded. This makes FORCE_SP a single source of truth: every
+    identity decision keyed off this — auth headers (SQL *and* REST reads via
+    get_auth_headers), the SP source-resolution cache, and the identity-aware user
+    messaging — treats the SP as the identity. The *effective* FORCE_SP is read here
+    (admin override → deployed env default, issue #192), so an admin can switch
+    SP-only mode on or off at runtime through this one chokepoint.
     """
-    if FORCE_SP:
+    from server.effective_config import force_sp
+    if force_sp():
         return None
     return _user_token.get()
 
@@ -140,6 +143,42 @@ WORKSPACE_ID, _WORKSPACE_ID_SOURCE = resolve_workspace_id(
 
 # Optional Genie agent to test answer quality against (pillar 5)
 GENIE_SPACE_ID = os.environ.get("GENIE_SPACE_ID", "")
+
+# Brand shown in the app shell (header subtitle, help). A runtime-adjustable
+# behavior setting; the deployed default comes from the BRAND_NAME env.
+BRAND_NAME = os.environ.get("BRAND_NAME", "Databricks")
+
+# Preferred default Foundation Model API model for the Plan/Chat surfaces. A
+# runtime-adjustable behavior setting; the deployed default comes from the
+# GOR_DEFAULT_MODEL env (falling back to a current Claude Sonnet endpoint). The
+# resolver still verifies the id against the workspace's live serving endpoints,
+# so a default that the workspace does not serve degrades to the live list.
+DEFAULT_MODEL = os.environ.get("GOR_DEFAULT_MODEL", "databricks-claude-sonnet-4-6")
+
+# Admin allowlist for the in-app Admin panel (issue #192). Comma-separated list of
+# principals (the forwarded-identity emails ``resolve_principal`` returns) who may
+# EDIT runtime-adjustable settings. Deploy-time-only (set in app.yaml / env); it is
+# NOT itself runtime-adjustable, so the panel can never widen who administers it —
+# no privilege-escalation path. Empty in a deployed app means nobody can edit (the
+# panel is read-only for everyone) until an admin is configured; local development
+# (not a Databricks App) is always treated as admin so the panel is usable offline.
+ADMIN_PRINCIPALS = frozenset(
+    e.strip().lower() for e in os.environ.get("GOR_ADMIN_PRINCIPALS", "").split(",") if e.strip()
+)
+
+
+def is_admin(principal: str | None) -> bool:
+    """Whether ``principal`` (a resolved forwarded identity) may edit admin settings.
+
+    Local dev (outside Databricks Apps) is always admin. In a deployed app, only the
+    configured ``GOR_ADMIN_PRINCIPALS`` may edit; with none configured the panel is
+    read-only for everyone — a safe default that never escalates privilege.
+    """
+    if not IS_DATABRICKS_APP:
+        return True
+    if not ADMIN_PRINCIPALS:
+        return False
+    return (principal or "").strip().lower() in ADMIN_PRINCIPALS
 
 # The Genie Conversation API is not covered by the ``sql`` user_api_scope, so a
 # forwarded viewer token cannot call it unless the workspace also grants a Genie

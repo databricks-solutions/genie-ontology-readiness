@@ -85,7 +85,7 @@ class DeferredGenieTest(unittest.IsolatedAsyncioTestCase):
 
                 with patch.object(scoring, "PROBES", {"genie_agents": probes.probe_genie_agents}), \
                      patch.object(scoring, "prime_request_sources", AsyncMock()), \
-                     patch.object(scoring, "_GENIE_ENRICH_TIMEOUT_SECONDS", 0.01), \
+                     patch.object(scoring, "_genie_enrich_timeout_seconds", lambda: 0.01), \
                      patch.object(probes, "_genie_audit_counts", AsyncMock(return_value={"total": 1, "active_30d": 1})), \
                      patch.object(probes, "_genie_audit_rows", side_effect=rows):
                     stream = scoring.run_assessment_stream()

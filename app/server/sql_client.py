@@ -27,7 +27,8 @@ from databricks.sdk.service.sql import (
     StatementParameterListItem,
 )
 
-from server.config import get_user_token, FORCE_SP, WAREHOUSE_ID, CATALOG, SCHEMA
+from server.config import get_user_token, WAREHOUSE_ID, CATALOG, SCHEMA
+from server.effective_config import force_sp as _effective_force_sp
 from server.identity import run_obo_with_sp_fallback, is_authz_error, _AUTHZ_MARKERS  # noqa: F401
 from server.sdk_client import async_call, async_call_protected, workspace_client
 
@@ -69,7 +70,7 @@ def record_rest_identity() -> None:
     vocabulary: FORCE_SP → the SP (sp_forced_env; get_user_token() is already None
     under it), a forwarded viewer token → OBO, otherwise the SP. REST reads have no
     per-call force_sp or fallback, so those modes don't apply here."""
-    if FORCE_SP:
+    if _effective_force_sp():
         record_identity("sp_forced_env")
     elif get_user_token():
         record_identity("obo")
