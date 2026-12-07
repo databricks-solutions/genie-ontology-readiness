@@ -23,13 +23,14 @@ logger = logging.getLogger(__name__)
 
 _TABLE = "ontology_admin_settings"
 
-# The last observed write outcome, so persistence health reflects ACTUAL write success
-# — not merely that a connection is available. ``None`` = not yet attempted (treated as
-# healthy while enabled), ``True`` = last write succeeded, ``False`` = last write failed
-# (e.g. a table-permission error or a dropped connection). Set by ``save_overrides`` and
-# reported by ``persistence_ok``, so a failed save degrades the panel on this PUT *and*
-# on subsequent GETs until a write succeeds again.
-_write_healthy: bool | None = None
+# Keys whose effective override is NOT durably stored — because a write failed or
+# persistence was off when they were set. Tracked PER KEY (not a single global flag)
+# so a later successful save of one key can't mask another key that is still
+# memory-only: persistence is reported healthy only when EVERY effective override is
+# durably stored. A successful save removes its keys from the set; a failed/offline
+# save adds them. Reset to empty on process start (anything not durable is lost on a
+# restart anyway, and ``reload_from_store`` repopulates memory from durable rows).
+_unsaved_keys: set[str] = set()
 
 
 def _table() -> str:
@@ -56,12 +57,14 @@ async def saves_settings() -> bool:
 async def persistence_ok() -> bool:
     """The single authoritative persistence health signal the API reports.
 
-    True only when Lakebase is enabled/connected AND the last write did not fail.
-    A failed INSERT (table-permission error, dropped connection) flips this False so
-    the panel shows the degraded state on the failing PUT and on later GETs, rather
-    than falsely reporting "saved" from mere connection availability.
+    True only when Lakebase is enabled/connected AND there are no outstanding
+    memory-only overrides — i.e. every effective override is durably stored. A
+    failed INSERT (table-permission error, dropped connection) leaves its keys
+    unsaved, so the panel keeps showing degraded on the failing PUT and on later
+    GETs — even if an unrelated key is saved successfully afterwards — until the
+    failed key itself is durably written.
     """
-    return (await _enabled()) and _write_healthy is not False
+    return (await _enabled()) and not _unsaved_keys
 
 
 async def ensure_table() -> None:
@@ -134,16 +137,17 @@ async def save_overrides(changes: dict, updated_by: str | None) -> bool:
     still takes effect for the session; False just means it will not survive a
     restart. Never raises.
     """
-    global _write_healthy
+    keys = set(changes or {})
     if not changes:
         return await _enabled()
     if not await _enabled():
+        _unsaved_keys.update(keys)  # memory-only: not durable
         return False
     try:
         from server.lakebase_client import get_pool, lakebase_connection
         pool = await get_pool()
         if pool is None:
-            _write_healthy = False
+            _unsaved_keys.update(keys)
             return False
         async with lakebase_connection(pool) as conn:
             for key, value in changes.items():
@@ -158,9 +162,9 @@ async def save_overrides(changes: dict, updated_by: str | None) -> bool:
                     json.dumps(value),
                     updated_by,
                 )
-        _write_healthy = True
+        _unsaved_keys.difference_update(keys)  # these keys are now durable
         return True
     except Exception as e:
         logger.warning(f"save_overrides failed: {e}")
-        _write_healthy = False
+        _unsaved_keys.update(keys)
         return False

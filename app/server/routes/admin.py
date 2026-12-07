@@ -31,40 +31,53 @@ router = APIRouter()
 _write_lock = asyncio.Lock()
 
 
-async def _settings_payload(principal: str, persisted: Optional[bool] = None) -> dict:
-    """Build the full admin-settings view for a GET/PUT response.
+async def _model_options() -> list[str]:
+    """The workspace's live chat endpoints for the DEFAULT_MODEL select.
+
+    Resolved OUTSIDE the write lock — model discovery is a (possibly slow) SDK call,
+    and it has nothing to do with the effective-value/audit snapshot's consistency.
+    """
+    try:
+        return [m["id"] for m in await list_available_models()]
+    except Exception:
+        return []
+
+
+async def _consistent_snapshot(principal: str, persisted: Optional[bool]) -> dict:
+    """The effective-value + audit view. MUST be called holding ``_write_lock`` so a
+    concurrent PUT can't interleave between reading the audit rows and the effective
+    values (which would describe one value with another's audit metadata).
 
     ``persisted`` is the ONE authoritative persistence signal the UI keys off. On a
-    GET it is left None and resolved from the real write-health probe; on a PUT the
-    caller passes the actual write result so a failed save never reads as "saved".
+    GET it is None and resolved from the real persistence-health probe (every
+    effective override durably stored); on a PUT the caller passes the actual write
+    result so a failed save never reads as "saved".
     """
     audit = {row["key"]: row for row in await admin_settings.load_rows()}
     if persisted is None:
         persisted = await admin_settings.persistence_ok()
-    # The DEFAULT_MODEL select offers the workspace's live chat endpoints.
-    try:
-        model_ids = [m["id"] for m in await list_available_models()]
-    except Exception:
-        model_ids = []
     return {
         "can_edit": is_admin(principal),
         "persistence": {
             "lakebase_enabled": USE_LAKEBASE,
             "history_ready": lakebase_client.is_available(),
             # The single authoritative field: reflects ACTUAL write success (on a PUT)
-            # or current write health (on a GET), not mere connection availability.
+            # or current persistence health (on a GET), not mere connection availability.
             "persisted": persisted,
         },
         "runtime_settings": ec.describe_runtime(audit),
         "deploy_time_settings": ec.describe_deploy_time(),
-        "model_options": model_ids,
     }
 
 
 @router.get("/admin/settings")
 async def get_admin_settings(principal: str = Depends(current_principal)):
     """The effective runtime settings + read-only deploy-time settings + guards."""
-    return await _settings_payload(principal)
+    model_options = await _model_options()
+    async with _write_lock:
+        payload = await _consistent_snapshot(principal, persisted=None)
+    payload["model_options"] = model_options
+    return payload
 
 
 @router.put("/admin/settings")
@@ -111,6 +124,9 @@ async def put_admin_settings(
                 reason = f"Unknown setting: {key}."
             return JSONResponse(status_code=400, content={"error": reason})
 
+    # Model discovery runs outside the lock (slow SDK call, unrelated to the snapshot).
+    model_options = await _model_options()
+
     # Serialize memory+store together so concurrent PUTs stay consistent: the
     # effective value and the persisted/audited value always agree (last writer wins
     # for both). Apply in memory first (so the change takes effect even if
@@ -126,7 +142,8 @@ async def put_admin_settings(
             persisted = False
         # Build the response INSIDE the lock so its audit/value snapshot matches the
         # state this writer just committed, not one a concurrent writer overwrote.
-        payload = await _settings_payload(principal, persisted=persisted)
+        payload = await _consistent_snapshot(principal, persisted=persisted)
 
+    payload["model_options"] = model_options
     payload["applied"] = sorted(coerced.keys())
     return payload

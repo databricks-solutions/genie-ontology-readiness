@@ -298,8 +298,11 @@ export default function AdminPanel() {
         >
           <AlertTriangle size={13} className="mt-0.5 shrink-0 text-amber-500" />
           <span>
-            <span className="font-medium">Changes won&apos;t persist.</span> Lakebase history is off, so edits
-            apply for this session only and won&apos;t survive a restart or redeploy.
+            <span className="font-medium">Changes won&apos;t persist.</span>{' '}
+            {data.persistence.lakebase_enabled
+              ? 'Saving to the settings store is currently failing (a connection or permission error), so edits apply for this session only'
+              : 'Durable settings storage is not configured (Lakebase is off), so edits apply for this session only'}{' '}
+            and won&apos;t survive a restart or redeploy.
           </span>
         </p>
       )}

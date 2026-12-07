@@ -16,7 +16,9 @@ from server.config import set_user_token
 from server.effective_config import genie_space_id
 from server.sdk_client import async_call, workspace_client
 from server.genie_client import (
+    GENIE_CONVERSATION_EXPIRED,
     GENIE_IDENTITY_REQUIRED,
+    GenieConversationExpired,
     GenieIdentityUnavailable,
     send_message,
     start_conversation,
@@ -93,5 +95,9 @@ async def genie_message(
     set_user_token(x_forwarded_access_token)
     try:
         return await send_message(req.conversation_id, req.content)
+    except GenieConversationExpired:
+        # The conversation's space is no longer known — don't route to a possibly
+        # changed current space; ask the user to start a new conversation (#192).
+        return JSONResponse(status_code=409, content={"error": GENIE_CONVERSATION_EXPIRED})
     except GenieIdentityUnavailable:
         return JSONResponse(status_code=403, content={"error": GENIE_IDENTITY_REQUIRED})

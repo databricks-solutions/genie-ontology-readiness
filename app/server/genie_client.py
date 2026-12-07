@@ -75,9 +75,16 @@ def _remember_conversation_space(conversation_id: str, space: str) -> None:
 
 
 def _space_for_conversation(conversation_id: str) -> str:
-    """The space a conversation was started against, or the current effective space
-    when it isn't known (e.g. a conversation started before this process)."""
-    return _conversation_space.get(conversation_id) or genie_space_id()
+    """The space a conversation was started against.
+
+    Raises ``GenieConversationExpired`` when it isn't known (evicted, or started
+    before this process) — we must NOT guess the current effective space, because an
+    admin may have changed it since, which would route this conversation's ids to the
+    wrong space (#192)."""
+    space = _conversation_space.get(conversation_id)
+    if not space:
+        raise GenieConversationExpired(GENIE_CONVERSATION_EXPIRED)
+    return space
 
 
 #: Shown to the caller when the Genie test cannot run at all. Fixed text — it
@@ -91,6 +98,24 @@ GENIE_IDENTITY_REQUIRED = (
 
 class GenieIdentityUnavailable(Exception):
     """No identity is available to make a Genie call."""
+
+
+#: Returned when a follow-up targets a conversation the app can no longer route. Fixed
+#: text, safe to return verbatim.
+GENIE_CONVERSATION_EXPIRED = (
+    "This Genie conversation is no longer active — the app restarted or the conversation "
+    "expired. Start a new question to continue."
+)
+
+
+class GenieConversationExpired(Exception):
+    """A follow-up references a conversation whose Genie space is no longer known.
+
+    The space a conversation was started against is tracked in-process and is lost on
+    a restart or once evicted. Rather than silently routing the follow-up to the
+    CURRENT effective space (which an admin may have changed), the follow-up is
+    rejected so a message/conversation id is never sent to the wrong space (#192).
+    """
 
 
 def _is_genie_authz_error(exc: BaseException) -> bool:
