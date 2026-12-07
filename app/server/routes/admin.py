@@ -10,8 +10,9 @@ the one effective-config seam, so UI, API, and the assessment run path stay
 consistent.
 """
 
+import asyncio
 import logging
-from typing import Any
+from typing import Any, Optional
 
 from fastapi import APIRouter, Body, Depends
 from fastapi.responses import JSONResponse
@@ -25,11 +26,21 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
+# Serialize the memory+store update so interleaved PUTs can't leave the effective
+# value and the persisted/audited value disagreeing (the last writer wins for both).
+_write_lock = asyncio.Lock()
 
-async def _settings_payload(principal: str) -> dict:
-    """Build the full admin-settings view for a GET/PUT response."""
+
+async def _settings_payload(principal: str, persisted: Optional[bool] = None) -> dict:
+    """Build the full admin-settings view for a GET/PUT response.
+
+    ``persisted`` is the ONE authoritative persistence signal the UI keys off. On a
+    GET it is left None and resolved from the real write-health probe; on a PUT the
+    caller passes the actual write result so a failed save never reads as "saved".
+    """
     audit = {row["key"]: row for row in await admin_settings.load_rows()}
-    persisted = await admin_settings.saves_settings()
+    if persisted is None:
+        persisted = await admin_settings.persistence_ok()
     # The DEFAULT_MODEL select offers the workspace's live chat endpoints.
     try:
         model_ids = [m["id"] for m in await list_available_models()]
@@ -40,7 +51,8 @@ async def _settings_payload(principal: str) -> dict:
         "persistence": {
             "lakebase_enabled": USE_LAKEBASE,
             "history_ready": lakebase_client.is_available(),
-            # When False, overrides take effect for the session but won't survive a restart.
+            # The single authoritative field: reflects ACTUAL write success (on a PUT)
+            # or current write health (on a GET), not mere connection availability.
             "persisted": persisted,
         },
         "runtime_settings": ec.describe_runtime(audit),
@@ -99,19 +111,22 @@ async def put_admin_settings(
                 reason = f"Unknown setting: {key}."
             return JSONResponse(status_code=400, content={"error": reason})
 
-    # Apply in memory first (so the change takes effect even if persistence is off),
-    # merging onto the current overrides, then persist best-effort.
-    merged = ec.current_overrides()
-    merged.update(coerced)
-    ec.set_overrides(merged)
+    # Serialize memory+store together so concurrent PUTs stay consistent: the
+    # effective value and the persisted/audited value always agree (last writer wins
+    # for both). Apply in memory first (so the change takes effect even if
+    # persistence is off), merging onto the current overrides, then persist.
+    async with _write_lock:
+        merged = ec.current_overrides()
+        merged.update(coerced)
+        ec.set_overrides(merged)
+        try:
+            persisted = await admin_settings.save_overrides(coerced, updated_by=principal)
+        except Exception as e:  # never crash on a persistence error
+            logger.warning(f"admin settings persist failed: {e}")
+            persisted = False
+        # Build the response INSIDE the lock so its audit/value snapshot matches the
+        # state this writer just committed, not one a concurrent writer overwrote.
+        payload = await _settings_payload(principal, persisted=persisted)
 
-    try:
-        persisted = await admin_settings.save_overrides(coerced, updated_by=principal)
-    except Exception as e:  # never crash on a persistence error
-        logger.warning(f"admin settings persist failed: {e}")
-        persisted = False
-
-    payload = await _settings_payload(principal)
     payload["applied"] = sorted(coerced.keys())
-    payload["persisted"] = persisted
     return payload

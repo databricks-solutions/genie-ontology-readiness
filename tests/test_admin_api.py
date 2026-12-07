@@ -27,10 +27,13 @@ def _setup(monkeypatch, *, is_app=False, admins=frozenset(), persisted=False, st
         return [{"id": "databricks-claude-sonnet-4-6"}, {"id": "databricks-meta-llama"}]
     monkeypatch.setattr(admin_route, "list_available_models", _models)
 
-    # Persistence layer — stubbed so no database is needed.
+    # Persistence layer — stubbed so no database is needed. ``persistence_ok`` is the
+    # authoritative health signal the GET payload reports (write health, not mere
+    # connection availability); ``saves_settings`` is kept for callers that use it.
     async def _saves():
         return persisted
     monkeypatch.setattr(asettings, "saves_settings", _saves)
+    monkeypatch.setattr(asettings, "persistence_ok", _saves)
 
     async def _rows():
         return list(stored_rows or [])
@@ -88,7 +91,7 @@ def test_put_applies_and_persists_an_override(monkeypatch):
     try:
         out = _put("local-dev", {"settings": {"PROBE_GENIE_MCP": True}})
         assert out["applied"] == ["PROBE_GENIE_MCP"]
-        assert out["persisted"] is True
+        assert out["persistence"]["persisted"] is True
         assert saved["changes"] == {"PROBE_GENIE_MCP": True}
         # It takes effect immediately through the seam.
         assert ec.probe_genie_mcp() is True
@@ -167,8 +170,66 @@ def test_put_with_persistence_off_applies_in_memory_and_reports_not_persisted(mo
     _setup(monkeypatch, persisted=False)
     try:
         out = _put("local-dev", {"settings": {"BRAND_NAME": "Acme"}})
-        assert out["persisted"] is False      # clearly non-persistent
+        assert out["persistence"]["persisted"] is False  # clearly non-persistent
         assert out["applied"] == ["BRAND_NAME"]
         assert ec.brand_name() == "Acme"       # still takes effect this session
+    finally:
+        ec.clear_overrides()
+
+
+def test_put_reports_not_persisted_when_the_write_fails_despite_a_connection(monkeypatch):
+    # The authoritative persisted flag reflects ACTUAL write success, not connection
+    # availability: a connected deployment whose INSERT fails must not read as "saved".
+    _setup(monkeypatch, persisted=True)  # persistence_ok stub = connected/healthy
+
+    async def _save_fail(changes, updated_by):
+        return False
+    monkeypatch.setattr(asettings, "save_overrides", _save_fail)
+    try:
+        out = _put("local-dev", {"settings": {"PROBE_GENIE_MCP": True}})
+        assert out["persistence"]["persisted"] is False  # write result wins over connection
+        assert ec.probe_genie_mcp() is True              # still applied in memory
+    finally:
+        ec.clear_overrides()
+
+
+def test_concurrent_writes_keep_memory_and_store_consistent(monkeypatch):
+    # The memory+store update is serialized, so interleaved PUTs of the SAME key can't
+    # leave the effective value and the persisted value disagreeing (last writer wins
+    # for both). Asymmetric sleeps would reorder completion without the lock.
+    ec.clear_overrides()
+
+    async def _models():
+        return []
+    monkeypatch.setattr(admin_route, "list_available_models", _models)
+    monkeypatch.setattr(config, "IS_DATABRICKS_APP", False)  # admin in local dev
+
+    store: dict = {}
+
+    async def _rows():
+        return [{"key": k, "value": v, "updated_by": "x", "updated_at": None} for k, v in store.items()]
+    monkeypatch.setattr(asettings, "load_rows", _rows)
+
+    async def _pok():
+        return True
+    monkeypatch.setattr(asettings, "persistence_ok", _pok)
+
+    async def _save(changes, updated_by):
+        # The first writer (FORCE_SP=True) persists LAST; without the lock this would
+        # make the store's last value True while memory's last value is False.
+        await asyncio.sleep(0.02 if changes.get("FORCE_SP") else 0.0)
+        store.update(changes)
+        return True
+    monkeypatch.setattr(asettings, "save_overrides", _save)
+
+    async def run():
+        await asyncio.gather(
+            admin_route.put_admin_settings(principal="a", body={"settings": {"FORCE_SP": True}}),
+            admin_route.put_admin_settings(principal="b", body={"settings": {"FORCE_SP": False}}),
+        )
+    try:
+        asyncio.run(run())
+        # Effective (memory) value and the persisted value agree.
+        assert ec.current_overrides()["FORCE_SP"] == store["FORCE_SP"]
     finally:
         ec.clear_overrides()

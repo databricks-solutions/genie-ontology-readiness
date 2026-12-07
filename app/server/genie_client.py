@@ -55,6 +55,31 @@ def _question_ref(content: str) -> str:
     return hashlib.sha256((content or "").encode("utf-8")).hexdigest()[:_QUESTION_DIGEST_LEN]
 
 
+# A conversation must stay pinned to the Genie space it was STARTED against, even if
+# an admin changes the effective GENIE_SPACE_ID mid-flight (#192). The space is
+# captured at start-conversation and reused for that conversation's follow-up
+# messages, polling and result fetches — routing an existing conversation/message id
+# to a different space would be wrong. Bounded + FIFO-evicted (these are ephemeral
+# answer-quality tests), so it can't grow without limit.
+_conversation_space: dict[str, str] = {}
+_CONVERSATION_SPACE_MAX = 500
+
+
+def _remember_conversation_space(conversation_id: str, space: str) -> None:
+    if not conversation_id:
+        return
+    if conversation_id not in _conversation_space and len(_conversation_space) >= _CONVERSATION_SPACE_MAX:
+        # Evict the oldest entry (insertion order) to bound memory.
+        _conversation_space.pop(next(iter(_conversation_space)), None)
+    _conversation_space[conversation_id] = space
+
+
+def _space_for_conversation(conversation_id: str) -> str:
+    """The space a conversation was started against, or the current effective space
+    when it isn't known (e.g. a conversation started before this process)."""
+    return _conversation_space.get(conversation_id) or genie_space_id()
+
+
 #: Shown to the caller when the Genie test cannot run at all. Fixed text — it
 #: carries no upstream detail, so it is safe to return verbatim.
 GENIE_IDENTITY_REQUIRED = (
@@ -124,7 +149,10 @@ async def start_conversation(content: str) -> dict:
     POST /api/2.0/genie/spaces/{space_id}/start-conversation
     Then poll for result.
     """
-    path = f"/api/2.0/genie/spaces/{genie_space_id()}/start-conversation"
+    # Capture the effective space ONCE at the start and reuse it for this whole
+    # conversation, so a mid-flight admin change can't reroute it (#192).
+    space = genie_space_id()
+    path = f"/api/2.0/genie/spaces/{space}/start-conversation"
     payload = {"content": content}
 
     logger.info("Starting Genie conversation: question=%s len=%d",
@@ -138,10 +166,11 @@ async def start_conversation(content: str) -> dict:
     if not conversation_id or not message_id:
         raise Exception("Genie API response was missing conversation_id or message_id")
 
+    _remember_conversation_space(conversation_id, space)
     logger.info(f"Genie conversation started: conv={conversation_id}, msg={message_id}")
 
     # Poll until the message is completed
-    message_result = await _poll_message(wc, conversation_id, message_id)
+    message_result = await _poll_message(wc, space, conversation_id, message_id)
 
     return {
         "conversation_id": conversation_id,
@@ -157,8 +186,11 @@ async def send_message(conversation_id: str, content: str) -> dict:
     POST /api/2.0/genie/spaces/{space_id}/conversations/{conv_id}/messages
     Then poll for result.
     """
+    # Reuse the space this conversation was started against (not the current
+    # effective one), so a mid-conversation admin change can't reroute it (#192).
+    space = _space_for_conversation(conversation_id)
     path = (
-        f"/api/2.0/genie/spaces/{genie_space_id()}"
+        f"/api/2.0/genie/spaces/{space}"
         f"/conversations/{conversation_id}/messages"
     )
     payload = {"content": content}
@@ -176,7 +208,7 @@ async def send_message(conversation_id: str, content: str) -> dict:
     logger.info(f"Genie message sent: msg={message_id}")
 
     # Poll until the message is completed
-    message_result = await _poll_message(wc, conversation_id, message_id)
+    message_result = await _poll_message(wc, space, conversation_id, message_id)
 
     return {
         "message_id": message_id,
@@ -187,13 +219,17 @@ async def send_message(conversation_id: str, content: str) -> dict:
 
 async def _poll_message(
     wc,
+    space: str,
     conversation_id: str,
     message_id: str,
     timeout_seconds: int = _GENIE_POLL_TIMEOUT_SECONDS,
 ) -> dict:
-    """Poll a Genie message until status is COMPLETED or FAILED."""
+    """Poll a Genie message until status is COMPLETED or FAILED.
+
+    ``space`` is the space the conversation was started against, threaded through so
+    every call in one exchange targets the same space (#192)."""
     path = (
-        f"/api/2.0/genie/spaces/{genie_space_id()}"
+        f"/api/2.0/genie/spaces/{space}"
         f"/conversations/{conversation_id}/messages/{message_id}"
     )
 
@@ -217,7 +253,7 @@ async def _poll_message(
         if status == "COMPLETED":
             # Check if there's a query attachment that needs result fetching
             result = await _fetch_query_results_if_needed(
-                wc, conversation_id, message_id, result
+                wc, space, conversation_id, message_id, result
             )
             return result
         elif status in ("FAILED", "CANCELLED"):
@@ -230,11 +266,14 @@ async def _poll_message(
 
 async def _fetch_query_results_if_needed(
     wc,
+    space: str,
     conversation_id: str,
     message_id: str,
     message: dict,
 ) -> dict:
-    """If the message has a query attachment, fetch results by attachment_id."""
+    """If the message has a query attachment, fetch results by attachment_id.
+
+    ``space`` is the conversation's pinned space (#192)."""
     attachments = message.get("attachments", [])
 
     for attachment in attachments:
@@ -248,7 +287,7 @@ async def _fetch_query_results_if_needed(
 
             # Use the get_message_query_result_by_attachment endpoint
             result_path = (
-                f"/api/2.0/genie/spaces/{genie_space_id()}"
+                f"/api/2.0/genie/spaces/{space}"
                 f"/conversations/{conversation_id}"
                 f"/messages/{message_id}"
                 f"/query-result/{attachment_id}"

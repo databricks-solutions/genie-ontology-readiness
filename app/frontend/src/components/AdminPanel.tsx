@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { AlertTriangle, Check, Lock, ShieldAlert, Info } from 'lucide-react';
 import { apiGet, apiPut } from '../hooks/useApi';
 import type { AdminSettings, RuntimeSetting, SettingValue } from '../types';
@@ -33,6 +33,57 @@ export function SourceBadge({ source }: { source: 'override' | 'default' }) {
     >
       {overridden ? 'Overridden' : 'Deployed default'}
     </span>
+  );
+}
+
+function parseCatalogs(text: string): string[] {
+  return text
+    .split(',')
+    .map((c) => c.trim())
+    .filter(Boolean);
+}
+
+// A comma-separated catalog editor that keeps the RAW draft text while typing, so a
+// comma mid-entry isn't eaten by splitting/trimming on every keystroke. The parsed
+// array is reported up on each change (for change-detection/save); the draft is only
+// normalized on blur. Resyncs when the committed value changes externally (reload).
+function CatalogsInput({
+  id,
+  value,
+  disabled,
+  className,
+  onChange,
+}: {
+  id: string;
+  value: string[];
+  disabled: boolean;
+  className: string;
+  onChange: (v: string[]) => void;
+}) {
+  const joined = value.join(', ');
+  const [draft, setDraft] = useState(joined);
+  const lastJoined = useRef(joined);
+  useEffect(() => {
+    if (joined !== lastJoined.current) {
+      setDraft(joined);
+      lastJoined.current = joined;
+    }
+  }, [joined]);
+  return (
+    <input
+      id={id}
+      data-testid={id}
+      type="text"
+      disabled={disabled}
+      value={draft}
+      placeholder="comma-separated, empty = all"
+      onChange={(e) => {
+        setDraft(e.target.value);
+        onChange(parseCatalogs(e.target.value));
+      }}
+      onBlur={(e) => setDraft(parseCatalogs(e.target.value).join(', '))}
+      className={className}
+    />
   );
 }
 
@@ -109,24 +160,15 @@ function Control({
   }
 
   if (setting.control === 'catalogs') {
-    const text = Array.isArray(value) ? value.join(', ') : String(value ?? '');
+    // Seed/resync from the COMMITTED value (not the edited one), so the raw draft the
+    // user is typing is never overwritten by the parsed array flowing back as a prop.
     return (
-      <input
+      <CatalogsInput
         id={id}
-        data-testid={id}
-        type="text"
+        value={Array.isArray(setting.value) ? setting.value : []}
         disabled={disabled}
-        value={text}
-        placeholder="comma-separated, empty = all"
-        onChange={(e) =>
-          onChange(
-            e.target.value
-              .split(',')
-              .map((c) => c.trim())
-              .filter(Boolean)
-          )
-        }
         className={`${common} w-full`}
+        onChange={onChange}
       />
     );
   }
@@ -249,7 +291,7 @@ export default function AdminPanel() {
         </p>
       )}
 
-      {canEdit && !persisted && (
+      {!persisted && (
         <p
           data-testid="admin-degraded"
           className="flex items-start gap-1.5 rounded-md bg-amber-50 border border-amber-200 px-3 py-2 text-xs text-amber-800"

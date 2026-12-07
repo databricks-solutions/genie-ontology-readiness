@@ -35,11 +35,38 @@ _MODEL_RE = re.compile(r"^[A-Za-z0-9._/-]{1,200}$")
 _TRUE = {"true", "1", "yes", "on"}
 _FALSE = {"false", "0", "no", "off", ""}
 
+# Defensive rejection of credential/secret-shaped values in the free-text / identifier
+# settings. These overrides are per-deployment operator data stored in the operator's
+# own Lakebase (never committed to the repo), but an admin must not be able to paste a
+# token into BRAND_NAME / a catalog name / the model id. The source patterns below are
+# deliberately written so they never themselves match the repo compliance scan (the
+# char-class follows the prefix, not a literal token body).
+_SECRET_SHAPED = re.compile(
+    "|".join([
+        r"dapi[0-9a-f]{16,}",                 # Databricks PAT
+        r"dkea[0-9a-f]{12,}",                 # Databricks OAuth
+        r"ghp_[0-9A-Za-z]{20,}",              # GitHub classic token
+        r"github_pat_[0-9A-Za-z_]{20,}",      # GitHub fine-grained token
+        r"AKIA[0-9A-Z]{16}",                  # AWS access key id
+        r"xox[baprs]-[0-9A-Za-z-]{10,}",      # Slack token
+        r"AIza[0-9A-Za-z_-]{20,}",            # Google API key
+        r"Bearer\s+[A-Za-z0-9._-]{20,}",      # Bearer <token>
+        r"-----BEGIN [A-Z0-9 ]+KEY-----",     # PEM private-key block
+    ])
+)
+
+
+def _reject_secret_shaped(value: str) -> None:
+    """Raise if ``value`` looks like a credential/secret, so one can't be stored."""
+    if _SECRET_SHAPED.search(value or ""):
+        raise ValueError("value looks like a credential/secret and was rejected")
+
 
 def _coerce_bool(value: Any) -> bool:
     if isinstance(value, bool):
         return value
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
+    # Accept only the exact ints 0/1 — a stray numeric must not silently read as True.
+    if isinstance(value, int) and not isinstance(value, bool) and value in (0, 1):
         return bool(value)
     if isinstance(value, str):
         v = value.strip().lower()
@@ -68,6 +95,7 @@ def _coerce_catalogs(value: Any) -> list[str]:
         # workspace-neutral token set (no secrets, no SQL, no whitespace).
         if not re.match(r"^[A-Za-z0-9_][A-Za-z0-9_-]{0,254}$", name):
             raise ValueError(f"invalid catalog name: {name!r}")
+        _reject_secret_shaped(name)
         if name not in out:
             out.append(name)
     return out
@@ -87,6 +115,7 @@ def _coerce_space_id(value: Any) -> str:
     if not isinstance(value, str):
         raise ValueError("expected a Genie space id string")
     v = value.strip()
+    _reject_secret_shaped(v)
     if v and not _GENIE_SPACE_ID_RE.match(v):
         raise ValueError("Genie space id must be hexadecimal (8+ chars), or empty to disable")
     return v
@@ -96,6 +125,7 @@ def _coerce_model(value: Any) -> str:
     if not isinstance(value, str):
         raise ValueError("expected a model id string")
     v = value.strip()
+    _reject_secret_shaped(v)
     if not v or not _MODEL_RE.match(v):
         raise ValueError("invalid model id")
     return v
@@ -109,6 +139,7 @@ def _coerce_brand(value: Any) -> str:
         raise ValueError("brand name must not be empty")
     if len(v) > 100 or "\n" in v or "\r" in v:
         raise ValueError("brand name must be a single line, at most 100 chars")
+    _reject_secret_shaped(v)
     return v
 
 
@@ -383,6 +414,13 @@ def describe_deploy_time() -> list[dict]:
          "rationale": "Bound from the sql-warehouse resource at deploy time."},
         {"key": "WORKSPACE_ID", "label": "Workspace id", "value": config.WORKSPACE_ID or "(from runtime)",
          "rationale": "Identifies the workspace for deep links; injected by the Apps runtime."},
+        {"key": "DATABRICKS_HOST", "label": "Workspace host", "value": _present("DATABRICKS_HOST"),
+         "rationale": "The workspace URL, injected by the runtime; constant for the deployment."},
+        {"key": "DATABRICKS_APP_PORT", "label": "App port", "value": _present("DATABRICKS_APP_PORT"),
+         "rationale": "The port the app binds, assigned by the Apps runtime — infra, not behavior."},
+        {"key": "RESOURCE_BINDINGS", "label": "Resource bindings", "value": "sql-warehouse, lakebase-db",
+         "rationale": "SQL warehouse + Lakebase resources are declared in databricks.yml / the Apps UI "
+                      "and applied at deploy time."},
         {"key": "USER_API_SCOPES", "label": "User API scopes", "value": scopes,
          "rationale": "On-behalf-of-user scopes are applied on app create and declared in databricks.yml."},
         {"key": "MAX_REQUEST_BYTES", "label": "Max request size (bytes)",
@@ -392,6 +430,9 @@ def describe_deploy_time() -> list[dict]:
          "rationale": "The running release, pinned at build/deploy time."},
         {"key": "CLOUD", "label": "Cloud", "value": config.get_cloud_provider() or "unknown",
          "rationale": "Detected from the workspace host; constant for the deployment."},
+        {"key": "GOR_ADMIN_PRINCIPALS", "label": "Admin allowlist", "value": f"{len(config.ADMIN_PRINCIPALS)} configured",
+         "rationale": "Who may edit these settings. Deploy-time-only on purpose, so the panel can never "
+                      "widen who administers it (no privilege-escalation path). Count shown, not the emails."},
         {"key": "DATABRICKS_TOKEN", "label": "Direct token", "value": _present("DATABRICKS_TOKEN"),
          "rationale": "A secret credential — never editable or shown; presence only."},
     ]

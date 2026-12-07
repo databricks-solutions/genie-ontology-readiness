@@ -95,6 +95,37 @@ def test_model_and_brand_validation():
         ec.coerce("BRAND_NAME", "two\nlines")
 
 
+def test_bool_coercion_is_strict_about_numbers():
+    assert ec.coerce("FORCE_SP", 1) is True
+    assert ec.coerce("FORCE_SP", 0) is False
+    for bad in (2, -1, 1.0, 0.5):
+        with pytest.raises(ValueError):
+            ec.coerce("FORCE_SP", bad)
+
+
+def test_rejects_credential_shaped_values_in_free_text_and_identifier_fields():
+    # Built by concatenation so no contiguous secret literal exists in this source
+    # (the repo compliance scan would flag a real-looking token).
+    secrets = [
+        "dapi" + "a" * 32,
+        "ghp_" + "a" * 36,
+        "github_pat_" + "a" * 24,
+        "AKIA" + "A" * 16,
+        "xoxb" + "-" + "1" * 8 + "-" + "a" * 10,
+        "AIza" + "a" * 35,
+        "Bearer " + "a" * 30,
+        "-----BEGIN " + "OPENSSH PRIVATE KEY-----",
+    ]
+    for key in ("BRAND_NAME", "DEFAULT_MODEL", "GENIE_SPACE_ID"):
+        for sec in secrets:
+            with pytest.raises(ValueError):
+                ec.coerce(key, sec)
+    # Catalog list items are rejected too (a token can look like an identifier).
+    for sec in secrets:
+        with pytest.raises(ValueError):
+            ec.coerce("ASSESS_CATALOGS", [sec])
+
+
 def test_unknown_key_is_rejected():
     with pytest.raises(KeyError):
         ec.coerce("NOT_A_SETTING", 1)
