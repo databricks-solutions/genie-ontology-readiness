@@ -25,7 +25,6 @@ import logging
 
 from databricks.sdk.errors import PermissionDenied, Unauthenticated
 
-from server.behavior_flags import effective, genie_space_id_override
 from server.config import (
     GENIE_ALLOW_SP_FALLBACK,
     GENIE_SPACE_ID,
@@ -57,12 +56,6 @@ _GENIE_HTTP_TIMEOUT_SECONDS = 60
 def _question_ref(content: str) -> str:
     """A short, stable, non-reversible reference for one question."""
     return hashlib.sha256((content or "").encode("utf-8")).hexdigest()[:_QUESTION_DIGEST_LEN]
-
-
-def _space_id() -> str:
-    """The Genie agent id to test — the per-request override (#190) else the
-    deployed ``GENIE_SPACE_ID`` default."""
-    return effective(genie_space_id_override(), GENIE_SPACE_ID)
 
 
 #: Shown to the caller when the Genie test cannot run at all. Fixed text — it
@@ -134,7 +127,7 @@ async def start_conversation(content: str) -> dict:
     POST /api/2.0/genie/spaces/{space_id}/start-conversation
     Then poll for result.
     """
-    path = f"/api/2.0/genie/spaces/{_space_id()}/start-conversation"
+    path = f"/api/2.0/genie/spaces/{GENIE_SPACE_ID}/start-conversation"
     payload = {"content": content}
 
     logger.info("Starting Genie conversation: question=%s len=%d",
@@ -168,7 +161,7 @@ async def send_message(conversation_id: str, content: str) -> dict:
     Then poll for result.
     """
     path = (
-        f"/api/2.0/genie/spaces/{_space_id()}"
+        f"/api/2.0/genie/spaces/{GENIE_SPACE_ID}"
         f"/conversations/{conversation_id}/messages"
     )
     payload = {"content": content}
@@ -203,7 +196,7 @@ async def _poll_message(
 ) -> dict:
     """Poll a Genie message until status is COMPLETED or FAILED."""
     path = (
-        f"/api/2.0/genie/spaces/{_space_id()}"
+        f"/api/2.0/genie/spaces/{GENIE_SPACE_ID}"
         f"/conversations/{conversation_id}/messages/{message_id}"
     )
 
@@ -258,7 +251,7 @@ async def _fetch_query_results_if_needed(
 
             # Use the get_message_query_result_by_attachment endpoint
             result_path = (
-                f"/api/2.0/genie/spaces/{_space_id()}"
+                f"/api/2.0/genie/spaces/{GENIE_SPACE_ID}"
                 f"/conversations/{conversation_id}"
                 f"/messages/{message_id}"
                 f"/query-result/{attachment_id}"

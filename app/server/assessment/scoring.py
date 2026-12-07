@@ -18,7 +18,13 @@ from server.pillars import (
     readiness_guidance,
     TOP_GAPS_LIMIT,
 )
-from server.assessment.probes import PROBES, prime_request_sources, _progress_sink, enrich_genie_probe
+from server.assessment.probes import (
+    PROBES,
+    prime_request_sources,
+    reset_request_sources,
+    _progress_sink,
+    enrich_genie_probe,
+)
 from server.assessment.genie_mcp import GENIE_MCP_BUDGET_SECONDS
 from server.behavior_flags import effective, probe_genie_mcp_override, set_behavior_overrides
 from server.config import PROBE_GENIE_MCP, set_user_token
@@ -278,7 +284,6 @@ async def run_single_pillar(
     force_sp: Optional[bool] = None,
     assess_uc_pages: Optional[bool] = None,
     probe_genie_mcp: Optional[bool] = None,
-    genie_space_id: Optional[str] = None,
 ) -> dict:
     """Run ONE pillar's probe in isolation and return its assembled scorecard entry.
 
@@ -294,6 +299,14 @@ async def run_single_pillar(
     * assembles the pillar **without** ``_finalize`` — a one-pillar "overall" would
       renormalize the whole weight onto this pillar and mislead the caller.
 
+    The whole composition runs in its OWN asyncio task. asyncio copies the current
+    context into a task at creation and discards the copy when the task ends, so every
+    contextvar the composition sets (token, scope, schema/workspace filter, behavior
+    flags, SQL submit mode, the primed source cache) stays inside that task and NEVER
+    leaks back to the caller — even on probe failure or cancellation. This mirrors how
+    ``runs.start_run`` isolates a full background run, and means two sequential calls
+    with different scopes/identities can't reuse each other's resolved sources.
+
     Identity stays strictly under the unchanged OBO-first / SP-fallback policy; a
     ``force_sp`` override only forces SP-only mode for this call (no privilege
     escalation). Raises :class:`UnknownPillar` for a key outside ``PILLAR_KEYS``.
@@ -301,25 +314,41 @@ async def run_single_pillar(
     if key not in PILLARS_BY_KEY:
         raise UnknownPillar(key)
 
-    # create_task is NOT used here — the probe runs in THIS context — so set the
-    # contextvars directly; they stay local to the calling request's task.
-    set_user_token(user_token)
-    set_workspace_filter(workspace_filter)
-    set_catalog_scope(catalogs)
-    set_schema_scope(schemas)
-    set_behavior_overrides(force_sp=force_sp, assess_uc_pages=assess_uc_pages,
-                           probe_genie_mcp=probe_genie_mcp, genie_space_id=genie_space_id)
-    # Mirror the full-run path so any SQL the probe issues is cancellable/consistent.
-    submit_without_wait()
+    async def _composition() -> dict:
+        set_user_token(user_token)
+        set_workspace_filter(workspace_filter)
+        set_catalog_scope(catalogs)
+        set_schema_scope(schemas)
+        set_behavior_overrides(force_sp=force_sp, assess_uc_pages=assess_uc_pages,
+                               probe_genie_mcp=probe_genie_mcp)
+        # Never inherit a primed resolution copied in from the caller's context.
+        reset_request_sources()
+        # Mirror the full-run path so any SQL the probe issues is cancellable/consistent.
+        submit_without_wait()
 
-    await prime_request_sources()
-    _, probe = await _run_probe(key)
-    if key == "genie_agents" and probe.get("available"):
-        try:
-            probe = await asyncio.wait_for(enrich_genie_probe(probe),
-                                           timeout=_genie_enrich_timeout_seconds())
-        except Exception:
-            # Deferred drill-down/REST failures must never replace the audit result.
-            probe = {**probe, "metrics": {**probe.get("metrics", {}), "enrichment_status": "unavailable"}}
-        probe = {**probe, "source_queries": captured_queries()}
-    return _assemble_pillar(PILLARS_BY_KEY[key], probe)
+        await prime_request_sources()
+        _, probe = await _run_probe(key)
+        if key == "genie_agents" and probe.get("available"):
+            try:
+                probe = await asyncio.wait_for(enrich_genie_probe(probe),
+                                               timeout=_genie_enrich_timeout_seconds())
+            except Exception:
+                # Deferred drill-down/REST failures must never replace the audit result.
+                probe = {**probe, "metrics": {**probe.get("metrics", {}), "enrichment_status": "unavailable"}}
+            probe = {**probe, "source_queries": captured_queries()}
+        return _assemble_pillar(PILLARS_BY_KEY[key], probe)
+
+    # Run in a child task so the context copy (and everything primed in it) is thrown
+    # away when the task ends; the caller's context is untouched regardless of outcome.
+    task = asyncio.ensure_future(_composition())
+    try:
+        return await task
+    finally:
+        if not task.done():
+            task.cancel()
+            try:
+                await task
+            except BaseException:
+                # The task is being torn down (cancellation/outer error); swallow so
+                # the original exception from the try is what propagates.
+                pass

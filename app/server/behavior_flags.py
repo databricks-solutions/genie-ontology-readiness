@@ -1,12 +1,18 @@
 """Per-request overrides for the assessment behavior flags (#190; shared with #192).
 
-``force_sp``, ``assess_uc_pages``, ``probe_genie_mcp`` and ``genie_space_id`` are
-deploy-time defaults in :mod:`server.config`, read as module constants at import. A
-programmatic request (the assessment API, #190) — and the admin panel (#192) — may
-override any of them for the duration of ONE run or call. Each override lives in a
-contextvar layered over the deployed default: the *effective* value is the request
-override when set, else the deployed default (``effective = request -> deployed
-default``).
+``force_sp``, ``assess_uc_pages`` and ``probe_genie_mcp`` are deploy-time defaults in
+:mod:`server.config`, read as module constants at import. A programmatic request (the
+assessment API, #190) — and the admin panel (#192) — may override any of them for the
+duration of ONE run or call. Each override lives in a contextvar layered over the
+deployed default: the *effective* value is the request override when set, else the
+deployed default (``effective = request -> deployed default``).
+
+Deliberately scoped to flags the assessment probes/identity actually consume.
+``genie_space_id`` is NOT here: the deployed ``GENIE_SPACE_ID`` drives only the live
+Genie *conversation* answer-quality demo (``genie_client`` / ``routes/genie``), while
+the Genie pillar derives the agents it assesses from ``system.access.audit`` — so a
+per-request ``genie_space_id`` would not change which agent the assessment tests. It
+was dropped rather than advertised as a no-op (review of #190).
 
 Scoped exactly like the OBO token (:data:`server.config._user_token`) and the
 workspace filter (:mod:`server.workspace_filter`): the handler sets the overrides
@@ -34,7 +40,6 @@ from typing import Optional
 _force_sp: contextvars.ContextVar = contextvars.ContextVar("force_sp_override", default=None)
 _assess_uc_pages: contextvars.ContextVar = contextvars.ContextVar("assess_uc_pages_override", default=None)
 _probe_genie_mcp: contextvars.ContextVar = contextvars.ContextVar("probe_genie_mcp_override", default=None)
-_genie_space_id: contextvars.ContextVar = contextvars.ContextVar("genie_space_id_override", default=None)
 
 
 def set_behavior_overrides(
@@ -42,19 +47,15 @@ def set_behavior_overrides(
     force_sp: Optional[bool] = None,
     assess_uc_pages: Optional[bool] = None,
     probe_genie_mcp: Optional[bool] = None,
-    genie_space_id: Optional[str] = None,
 ) -> None:
     """Record the per-request overrides for the current context.
 
-    ``None`` for a flag means "no override" — the deployed default stands. A boolean
-    overrides the matching toggle; a non-empty ``genie_space_id`` overrides the agent
-    tested for answer quality (an empty/blank string is treated as no override).
+    ``None`` for a flag means "no override" — the deployed default stands; a boolean
+    overrides the matching toggle.
     """
     _force_sp.set(force_sp if force_sp is None else bool(force_sp))
     _assess_uc_pages.set(assess_uc_pages if assess_uc_pages is None else bool(assess_uc_pages))
     _probe_genie_mcp.set(probe_genie_mcp if probe_genie_mcp is None else bool(probe_genie_mcp))
-    gsid = genie_space_id.strip() if isinstance(genie_space_id, str) else genie_space_id
-    _genie_space_id.set(gsid or None)
 
 
 def clear_behavior_overrides() -> None:
@@ -75,11 +76,6 @@ def assess_uc_pages_override() -> Optional[bool]:
 def probe_genie_mcp_override() -> Optional[bool]:
     """The per-request ``probe_genie_mcp`` override, or ``None`` when unset."""
     return _probe_genie_mcp.get()
-
-
-def genie_space_id_override() -> Optional[str]:
-    """The per-request ``genie_space_id`` override, or ``None`` when unset."""
-    return _genie_space_id.get()
 
 
 def effective(override, default):

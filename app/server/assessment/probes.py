@@ -364,6 +364,13 @@ async def prime_request_sources() -> dict:
     return s
 
 
+def reset_request_sources() -> None:
+    """Drop any primed source resolution from the current context, so a composition
+    that primes fresh (e.g. ``scoring.run_single_pillar``) can never reuse a stale
+    resolution inherited from the caller's context."""
+    _request_sources.set(None)
+
+
 def _has_workspace_scope() -> bool:
     """True when an include-mode workspace filter with specific ids is active —
     the case where the catalog-metadata pillars scope to the bound catalogs."""

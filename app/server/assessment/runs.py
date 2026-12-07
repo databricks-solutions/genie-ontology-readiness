@@ -345,9 +345,9 @@ def start_run(
     blocked by one.
 
     ``behavior`` carries the per-request behavior-flag overrides (#190) — a dict of
-    ``force_sp`` / ``assess_uc_pages`` / ``probe_genie_mcp`` / ``genie_space_id`` with
-    ``None`` entries meaning "keep the deployed default". It is applied inside the run
-    task's context so it reaches the probe tasks exactly like the scope/token do."""
+    ``force_sp`` / ``assess_uc_pages`` / ``probe_genie_mcp`` with ``None`` entries
+    meaning "keep the deployed default". It is applied inside the run task's context so
+    it reaches the probe tasks exactly like the scope/token do."""
     _ensure_sweeper()
     _sweep()
     if exclusive:

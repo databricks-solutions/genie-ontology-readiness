@@ -63,7 +63,6 @@ class AssessRequest(BaseModel):
     force_sp: Optional[bool] = None
     assess_uc_pages: Optional[bool] = None
     probe_genie_mcp: Optional[bool] = None
-    genie_space_id: Optional[str] = None
 
 
 def _behavior_from(req: Optional[AssessRequest]) -> dict:
@@ -75,7 +74,6 @@ def _behavior_from(req: Optional[AssessRequest]) -> dict:
         "force_sp": req.force_sp,
         "assess_uc_pages": req.assess_uc_pages,
         "probe_genie_mcp": req.probe_genie_mcp,
-        "genie_space_id": req.genie_space_id,
     }
 
 
@@ -157,7 +155,7 @@ async def assess_run_start(
     the run keeps going and the status JSON is returned (poll ``…/result`` after).
 
     Per-request behavior-flag overrides (``force_sp``, ``assess_uc_pages``,
-    ``probe_genie_mcp``, ``genie_space_id``) on the body apply to this run only.
+    ``probe_genie_mcp``) on the body apply to this run only.
 
     One run per user at a time: while one is working this returns 409 with its
     ``run_id``, so the page can open it (``GET /assess/runs/active``) or stop it."""

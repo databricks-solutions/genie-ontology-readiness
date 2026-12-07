@@ -529,13 +529,18 @@ inside a full assessment for the same scope + identity.
 
 ### Per-call behavior flags
 
-`force_sp`, `assess_uc_pages`, `probe_genie_mcp`, and `genie_space_id` are deploy-time
-defaults (env in `app.yaml`). Any of them may be overridden **per request** on the run
-or single-pillar body; the effective value is the request override when present, else
-the deployed default (`effective = request → deployed default`). `force_sp: true`
-forces SP-only reads for that call under the **unchanged** OBO-first / SP-fallback
-identity policy — it grants no privilege the SP fallback could not already reach and
-adds no side channel that bypasses it.
+`force_sp`, `assess_uc_pages`, and `probe_genie_mcp` are deploy-time defaults (env in
+`app.yaml`). Any of them may be overridden **per request** on the run or single-pillar
+body; the effective value is the request override when present, else the deployed
+default (`effective = request → deployed default`). `force_sp: true` forces SP-only
+reads for that call under the **unchanged** OBO-first / SP-fallback identity policy — it
+grants no privilege the SP fallback could not already reach and adds no side channel
+that bypasses it.
+
+(The deployed `GENIE_SPACE_ID` is **not** a per-request override: it drives only the
+live Genie *conversation* answer-quality demo, whereas the Genie pillar derives the
+agents it assesses from `system.access.audit` — so a per-request `genie_space_id` would
+not change which agent the assessment tests.)
 
 ### Identity / auth for external callers
 

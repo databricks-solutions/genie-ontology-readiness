@@ -1,8 +1,8 @@
 """Per-request behavior-flag override seam (#190).
 
-The four assessment behavior flags (``force_sp``, ``assess_uc_pages``,
-``probe_genie_mcp``, ``genie_space_id``) are deploy-time defaults that a request may
-override for one run/call. These lock in the contract that matters: effective =
+The assessment behavior flags (``force_sp``, ``assess_uc_pages``, ``probe_genie_mcp``)
+are deploy-time defaults that a request may override for one run/call. These lock in
+the contract that matters: effective =
 request override -> deployed default, the override is contextvar-scoped (so it never
 leaks between requests), and ``force_sp`` stays strictly under the unchanged
 OBO-first / SP-fallback identity policy (no privilege escalation, no bypass of
@@ -30,19 +30,13 @@ class EffectiveTest(unittest.TestCase):
         self.assertIsNone(behavior_flags.force_sp_override())
         self.assertIsNone(behavior_flags.assess_uc_pages_override())
         self.assertIsNone(behavior_flags.probe_genie_mcp_override())
-        self.assertIsNone(behavior_flags.genie_space_id_override())
 
     def test_set_overrides_are_read_back(self):
         behavior_flags.set_behavior_overrides(
-            force_sp=True, assess_uc_pages=True, probe_genie_mcp=False, genie_space_id="abc123")
+            force_sp=True, assess_uc_pages=True, probe_genie_mcp=False)
         self.assertIs(behavior_flags.force_sp_override(), True)
         self.assertIs(behavior_flags.assess_uc_pages_override(), True)
         self.assertIs(behavior_flags.probe_genie_mcp_override(), False)
-        self.assertEqual(behavior_flags.genie_space_id_override(), "abc123")
-
-    def test_blank_genie_space_id_is_not_an_override(self):
-        behavior_flags.set_behavior_overrides(genie_space_id="   ")
-        self.assertIsNone(behavior_flags.genie_space_id_override())
 
     def test_set_overwrites_previous_call(self):
         behavior_flags.set_behavior_overrides(force_sp=True)

@@ -25,8 +25,8 @@ import httpx
 from fastapi import FastAPI
 
 from server import behavior_flags, config
-from server.assessment import runs
-from server.assessment import scoring
+from server import workspace_filter as wf
+from server.assessment import probes, runs, scoring
 from server.routes import _shared
 from server.routes import assess as assess_routes
 
@@ -206,30 +206,152 @@ class SinglePillarApiTest(_RouteBase):
                 behavior_flags.assess_uc_pages_override(), config.ASSESS_UC_PAGES)
             captured["mcp"] = behavior_flags.effective(
                 behavior_flags.probe_genie_mcp_override(), config.PROBE_GENIE_MCP)
-            captured["space"] = behavior_flags.effective(
-                behavior_flags.genie_space_id_override(), config.GENIE_SPACE_ID)
             return {"available": True, "score": 1.0, "signals": [], "gaps": [], "metrics": {}}
 
         patches = (patch.object(scoring, "PROBES", {"metadata": _probe}),
                    patch.object(scoring, "prime_request_sources", AsyncMock(return_value={})),
                    patch.object(config, "FORCE_SP", False),
                    patch.object(config, "ASSESS_UC_PAGES", False),
-                   patch.object(config, "PROBE_GENIE_MCP", False),
-                   patch.object(config, "GENIE_SPACE_ID", "deployed-default"))
-        with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5]:
+                   patch.object(config, "PROBE_GENIE_MCP", False))
+        with patches[0], patches[1], patches[2], patches[3], patches[4]:
             # With overrides on the request → effective reflects the request.
             r = await self.client.post("/api/assess/pillars/metadata", json={
-                "force_sp": True, "assess_uc_pages": True,
-                "probe_genie_mcp": True, "genie_space_id": "req-space"})
+                "force_sp": True, "assess_uc_pages": True, "probe_genie_mcp": True})
             self.assertEqual(r.status_code, 200)
-            self.assertEqual(captured, {"force_sp": True, "pages": True, "mcp": True, "space": "req-space"})
+            self.assertEqual(captured, {"force_sp": True, "pages": True, "mcp": True})
 
             # With NO overrides → effective falls back to the deployed defaults, and
             # the previous request's overrides do NOT leak into this one.
             r = await self.client.post("/api/assess/pillars/metadata", json={})
             self.assertEqual(r.status_code, 200)
-            self.assertEqual(captured, {"force_sp": False, "pages": False, "mcp": False,
-                                        "space": "deployed-default"})
+            self.assertEqual(captured, {"force_sp": False, "pages": False, "mcp": False})
+
+
+class SinglePillarContextIsolationTest(unittest.IsolatedAsyncioTestCase):
+    """``run_single_pillar`` runs in its own task context, so nothing it sets (token,
+    scope, behavior flags, the primed source cache) leaks back to the caller, and two
+    sequential calls with different scopes/identities never reuse each other's state —
+    even on failure or cancellation (review BLOCKING 1)."""
+
+    def tearDown(self):
+        # Prove the CALLER context is clean; also defensively reset for later tests.
+        self.assertIsNone(config.get_user_token())
+        self.assertIsNone(wf.get_catalog_scope())
+        self.assertIsNone(behavior_flags.force_sp_override())
+        self.assertIsNone(probes._request_sources.get())
+        behavior_flags.clear_behavior_overrides()
+        config.set_user_token(None)
+
+    def _capturing_probe(self, sink):
+        async def _probe():
+            sink.append({
+                "token": config.get_user_token(),
+                "catalogs": wf.get_catalog_scope(),
+                "mcp": behavior_flags.effective(
+                    behavior_flags.probe_genie_mcp_override(), config.PROBE_GENIE_MCP),
+                "primed": probes._request_sources.get(),
+            })
+            return {"available": True, "score": 1.0, "signals": [], "gaps": [], "metrics": {}}
+        return _probe
+
+    async def test_sequential_calls_are_not_contaminated(self):
+        seen = []
+
+        async def resolve():
+            # Resolution reflects the scope active in the current (task) context.
+            return {"catalogs": list(wf.get_catalog_scope() or [])}
+
+        with patch.object(scoring, "PROBES", {"metadata": self._capturing_probe(seen)}), \
+             patch.object(probes, "_do_resolve_sources", AsyncMock(side_effect=resolve)), \
+             patch.object(config, "PROBE_GENIE_MCP", False):
+            await scoring.run_single_pillar("metadata", user_token="tok1", catalogs=["c1"])
+            await scoring.run_single_pillar("metadata", user_token="tok2", catalogs=["c2"],
+                                            probe_genie_mcp=True)
+
+        # Each call saw ITS OWN token / scope / flags and its own primed resolution.
+        self.assertEqual(seen[0]["token"], "tok1")
+        self.assertEqual(seen[0]["catalogs"], ["c1"])
+        self.assertIs(seen[0]["mcp"], False)
+        self.assertEqual(seen[0]["primed"], {"catalogs": ["c1"]})
+        self.assertEqual(seen[1]["token"], "tok2")
+        self.assertEqual(seen[1]["catalogs"], ["c2"])
+        self.assertIs(seen[1]["mcp"], True)
+        self.assertEqual(seen[1]["primed"], {"catalogs": ["c2"]})
+        # tearDown asserts the caller context is clean after both calls.
+
+    async def test_context_restored_when_priming_fails(self):
+        with patch.object(scoring, "PROBES", {"metadata": AsyncMock()}), \
+             patch.object(probes, "_do_resolve_sources", AsyncMock(side_effect=RuntimeError("boom"))):
+            with self.assertRaises(RuntimeError):
+                await scoring.run_single_pillar("metadata", user_token="tok", catalogs=["c1"])
+        # tearDown asserts the caller context is still clean after the failure.
+
+    async def test_context_restored_on_cancellation(self):
+        started = asyncio.Event()
+
+        async def hang():
+            started.set()
+            await asyncio.Event().wait()  # never resolves
+
+        with patch.object(scoring, "PROBES", {"metadata": hang}), \
+             patch.object(probes, "_do_resolve_sources", AsyncMock(return_value={"catalogs": []})):
+            task = asyncio.ensure_future(
+                scoring.run_single_pillar("metadata", user_token="tok", catalogs=["c1"]))
+            await started.wait()
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        # tearDown asserts the caller context is still clean after the cancellation.
+
+
+class FullRunRealCompositionTest(unittest.IsolatedAsyncioTestCase):
+    """Exercise the REAL scoring composition in a background run (external reads
+    mocked), asserting that per-request behavior flags propagate into the run task and
+    that an ``available: false`` probe flows through assembly to the scorecard (review
+    non-blocking: the flag-storage test couldn't catch an unused flag)."""
+
+    def tearDown(self):
+        for r in list(runs._runs.values()):
+            if r.task and not r.task.done():
+                r.task.cancel()
+        runs._runs.clear()
+        behavior_flags.clear_behavior_overrides()
+        config.set_user_token(None)
+
+    async def test_flags_reach_the_probe_and_unavailable_flows_through(self):
+        captured = {}
+
+        async def probe_metadata():
+            captured["force_sp"] = behavior_flags.effective(
+                behavior_flags.force_sp_override(), config.FORCE_SP)
+            captured["mcp"] = behavior_flags.effective(
+                behavior_flags.probe_genie_mcp_override(), config.PROBE_GENIE_MCP)
+            captured["token"] = config.get_user_token()
+            return {"available": False, "score": 0.0, "signals": [], "gaps": [],
+                    "metrics": {}, "note": "not readable", "unavailable_reason": "insufficient_permission"}
+
+        with patch.object(scoring, "PROBES", {"metadata": probe_metadata}), \
+             patch.object(scoring, "prime_request_sources", AsyncMock(return_value={})), \
+             patch.object(runs.snapshots, "save_snapshot", AsyncMock(return_value=None)), \
+             patch.object(config, "FORCE_SP", False), \
+             patch.object(config, "PROBE_GENIE_MCP", False):
+            # run_assessment_stream is the REAL composition here (not replaced).
+            run = runs.start_run("a@x", "user-tok", None, None, None,
+                                 behavior={"force_sp": True, "probe_genie_mcp": True})
+            await run.task
+
+        # The override reached the probe inside the background run task.
+        self.assertIs(captured["force_sp"], True)
+        self.assertIs(captured["mcp"], True)
+        # force_sp=True hides the forwarded token from get_user_token (SP-only).
+        self.assertIsNone(captured["token"])
+
+        result = runs.run_result(run)
+        self.assertIsNotNone(result)
+        pillar = next(p for p in result["pillars"] if p["key"] == "metadata")
+        self.assertFalse(pillar["available"])
+        self.assertEqual(pillar["score"], 0.0)
+        self.assertEqual(pillar["unavailable_reason"], "insufficient_permission")
 
 
 class RunHelpersTest(unittest.IsolatedAsyncioTestCase):
