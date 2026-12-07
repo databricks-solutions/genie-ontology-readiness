@@ -16,6 +16,7 @@ sys.path.insert(0, str(ROOT / "app"))
 
 from server import effective_config as ec  # noqa: E402
 from server import admin_settings as asettings  # noqa: E402
+from server import lakebase_client as lc  # noqa: E402
 import server.config as config  # noqa: E402
 from server.routes import admin as admin_route  # noqa: E402
 
@@ -191,6 +192,63 @@ def test_put_reports_not_persisted_when_the_write_fails_despite_a_connection(mon
         assert ec.probe_genie_mcp() is True              # still applied in memory
     finally:
         ec.clear_overrides()
+
+
+class _CtxConn:
+    """A fake Lakebase connection whose INSERT fails only for FORCE_SP."""
+
+    async def execute(self, sql, *a):
+        if a and a[0] == "FORCE_SP":
+            raise RuntimeError("permission denied for table")
+
+    async def fetch(self, sql, *a):
+        return []
+
+
+class _Ctx:
+    def __init__(self, conn):
+        self.conn = conn
+
+    async def __aenter__(self):
+        return self.conn
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+def test_put_response_reflects_aggregate_persistence_not_just_this_write(monkeypatch):
+    # #192 PUT-bypass regression (exercised through the route with the REAL
+    # persistence layer + a fake pool): FORCE_SP fails to save (memory-only), then an
+    # unrelated BRAND_NAME saves fine. The SECOND PUT's response must STILL report
+    # persistence.persisted=False, because FORCE_SP is still only in memory — so the
+    # PUT response and a later GET agree and the panel keeps the degraded banner.
+    ec.clear_overrides()
+    asettings._unsaved_keys.clear()
+
+    async def _models():
+        return []
+    monkeypatch.setattr(admin_route, "list_available_models", _models)
+    monkeypatch.setattr(config, "IS_DATABRICKS_APP", False)  # admin in local dev
+
+    async def _enabled():
+        return True
+    monkeypatch.setattr(asettings, "_enabled", _enabled)
+    monkeypatch.setattr(lc, "_HISTORY_SCHEMA", "genie_ontology_readiness")
+
+    async def _get_pool():
+        return object()
+    monkeypatch.setattr(lc, "get_pool", _get_pool)
+    monkeypatch.setattr(lc, "lakebase_connection", lambda pool: _Ctx(_CtxConn()))
+
+    try:
+        out1 = _put("admin", {"settings": {"FORCE_SP": True}})
+        assert out1["persistence"]["persisted"] is False      # the failed write
+        out2 = _put("admin", {"settings": {"BRAND_NAME": "Acme"}})
+        assert out2["persistence"]["persisted"] is False      # FORCE_SP still unsaved
+        assert asettings._unsaved_keys == {"FORCE_SP"}
+    finally:
+        ec.clear_overrides()
+        asettings._unsaved_keys.clear()
 
 
 def test_concurrent_writes_keep_memory_and_store_consistent(monkeypatch):

@@ -136,10 +136,17 @@ async def put_admin_settings(
         merged.update(coerced)
         ec.set_overrides(merged)
         try:
-            persisted = await admin_settings.save_overrides(coerced, updated_by=principal)
+            write_ok = await admin_settings.save_overrides(coerced, updated_by=principal)
         except Exception as e:  # never crash on a persistence error
             logger.warning(f"admin settings persist failed: {e}")
-            persisted = False
+            write_ok = False
+        # The PUT's persisted status must reflect AGGREGATE persistence health, not
+        # just this write: True only when this write succeeded AND every effective
+        # override is durably stored (no outstanding unsaved key). ``persistence_ok``
+        # already encodes both (save_overrides updated _unsaved_keys above), so PUT
+        # and a later GET agree — a prior failed key keeps the panel degraded even
+        # after an unrelated successful save.
+        persisted = bool(write_ok) and await admin_settings.persistence_ok()
         # Build the response INSIDE the lock so its audit/value snapshot matches the
         # state this writer just committed, not one a concurrent writer overwrote.
         payload = await _consistent_snapshot(principal, persisted=persisted)
