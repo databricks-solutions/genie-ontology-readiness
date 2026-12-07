@@ -23,6 +23,14 @@ logger = logging.getLogger(__name__)
 
 _TABLE = "ontology_admin_settings"
 
+# The last observed write outcome, so persistence health reflects ACTUAL write success
+# — not merely that a connection is available. ``None`` = not yet attempted (treated as
+# healthy while enabled), ``True`` = last write succeeded, ``False`` = last write failed
+# (e.g. a table-permission error or a dropped connection). Set by ``save_overrides`` and
+# reported by ``persistence_ok``, so a failed save degrades the panel on this PUT *and*
+# on subsequent GETs until a write succeeds again.
+_write_healthy: bool | None = None
+
 
 def _table() -> str:
     """The schema-qualified settings table (the schema is chosen at startup)."""
@@ -43,6 +51,17 @@ async def _enabled() -> bool:
 async def saves_settings() -> bool:
     """True when admin overrides are persisted (Lakebase is on and connected)."""
     return await _enabled()
+
+
+async def persistence_ok() -> bool:
+    """The single authoritative persistence health signal the API reports.
+
+    True only when Lakebase is enabled/connected AND the last write did not fail.
+    A failed INSERT (table-permission error, dropped connection) flips this False so
+    the panel shows the degraded state on the failing PUT and on later GETs, rather
+    than falsely reporting "saved" from mere connection availability.
+    """
+    return (await _enabled()) and _write_healthy is not False
 
 
 async def ensure_table() -> None:
@@ -115,6 +134,7 @@ async def save_overrides(changes: dict, updated_by: str | None) -> bool:
     still takes effect for the session; False just means it will not survive a
     restart. Never raises.
     """
+    global _write_healthy
     if not changes:
         return await _enabled()
     if not await _enabled():
@@ -123,6 +143,7 @@ async def save_overrides(changes: dict, updated_by: str | None) -> bool:
         from server.lakebase_client import get_pool, lakebase_connection
         pool = await get_pool()
         if pool is None:
+            _write_healthy = False
             return False
         async with lakebase_connection(pool) as conn:
             for key, value in changes.items():
@@ -137,7 +158,9 @@ async def save_overrides(changes: dict, updated_by: str | None) -> bool:
                     json.dumps(value),
                     updated_by,
                 )
+        _write_healthy = True
         return True
     except Exception as e:
         logger.warning(f"save_overrides failed: {e}")
+        _write_healthy = False
         return False

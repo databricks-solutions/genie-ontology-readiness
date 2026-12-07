@@ -37,6 +37,11 @@ function basePayload(overrides: Partial<AdminSettings> = {}): AdminSettings {
         type: 'str', control: 'model', sensitive: false, options: 'models',
         value: 'm1', default: 'm1', source: 'default',
       },
+      {
+        key: 'ASSESS_CATALOGS', label: 'Default scope', description: 'catalogs',
+        type: 'list', control: 'catalogs', sensitive: false, options: null,
+        value: [], default: [], source: 'default',
+      },
     ],
     deploy_time_settings: [
       { key: 'USE_LAKEBASE', label: 'Lakebase history enabled', value: 'true', rationale: 'infra wiring' },
@@ -117,5 +122,73 @@ describe('AdminPanel', () => {
     (fetch as unknown as ReturnType<typeof vi.fn>).mockResolvedValueOnce(errRes(500, 'boom'));
     render(createElement(AdminPanel));
     expect(await screen.findByTestId('admin-error')).toBeTruthy();
+  });
+
+  it('shows the loading state while the request is pending, then the loaded view', async () => {
+    let resolveGet: (v: unknown) => void = () => {};
+    const pending = new Promise((r) => {
+      resolveGet = r;
+    });
+    (fetch as unknown as ReturnType<typeof vi.fn>).mockReturnValueOnce(pending);
+
+    render(createElement(AdminPanel));
+    // Loading UI is shown while the GET is in flight.
+    expect(screen.getByTestId('admin-loading')).toBeTruthy();
+    expect(screen.queryByTestId('row-PROBE_GENIE_MCP')).toBeNull();
+
+    resolveGet(okRes(basePayload()));
+    // Transitions to the loaded view and the loading UI is gone.
+    expect(await screen.findByTestId('row-PROBE_GENIE_MCP')).toBeTruthy();
+    expect(screen.queryByTestId('admin-loading')).toBeNull();
+  });
+
+  it('surfaces a save error when the PUT fails', async () => {
+    const f = fetch as unknown as ReturnType<typeof vi.fn>;
+    f.mockResolvedValueOnce(okRes(basePayload())); // GET
+    f.mockResolvedValueOnce(errRes(500, 'nope')); // PUT fails
+
+    render(createElement(AdminPanel));
+    fireEvent.click(await screen.findByTestId('setting-PROBE_GENIE_MCP'));
+    const save = screen.getByTestId('admin-save');
+    await waitFor(() => expect(save.hasAttribute('disabled')).toBe(false));
+    fireEvent.click(save);
+    expect(await screen.findByTestId('admin-save-error')).toBeTruthy();
+  });
+
+  it('keeps the raw catalog draft while typing (comma not eaten) and parses on save', async () => {
+    const f = fetch as unknown as ReturnType<typeof vi.fn>;
+    f.mockResolvedValueOnce(okRes(basePayload())); // GET
+    const saved = basePayload();
+    saved.applied = ['ASSESS_CATALOGS'];
+    f.mockResolvedValueOnce(okRes(saved)); // PUT
+
+    render(createElement(AdminPanel));
+    const input = (await screen.findByTestId('setting-ASSESS_CATALOGS')) as HTMLInputElement;
+    // A comma mid-entry (with trailing space) is preserved in the field, not eaten.
+    fireEvent.change(input, { target: { value: 'sales, ' } });
+    expect(input.value).toBe('sales, ');
+    fireEvent.change(input, { target: { value: 'sales, marketing' } });
+
+    const save = screen.getByTestId('admin-save');
+    await waitFor(() => expect(save.hasAttribute('disabled')).toBe(false));
+    fireEvent.click(save);
+    await waitFor(() => expect(f).toHaveBeenCalledTimes(2));
+    expect(JSON.parse(f.mock.calls[1][1].body)).toEqual({
+      settings: { ASSESS_CATALOGS: ['sales', 'marketing'] },
+    });
+  });
+
+  it('shows the degraded banner to non-admin viewers too', async () => {
+    (fetch as unknown as ReturnType<typeof vi.fn>).mockResolvedValueOnce(
+      okRes(
+        basePayload({
+          can_edit: false,
+          persistence: { lakebase_enabled: false, history_ready: false, persisted: false },
+        })
+      )
+    );
+    render(createElement(AdminPanel));
+    expect(await screen.findByTestId('admin-readonly')).toBeTruthy();
+    expect(screen.getByTestId('admin-degraded')).toBeTruthy();
   });
 });

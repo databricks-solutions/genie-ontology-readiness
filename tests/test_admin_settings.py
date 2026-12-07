@@ -144,6 +144,30 @@ def test_reload_from_store_applies_persisted_overrides(monkeypatch):
         ec.clear_overrides()
 
 
+def test_persistence_ok_reflects_write_failure_independent_of_connection(monkeypatch):
+    # A connected deployment whose write fails (e.g. a table-permission error) must
+    # report persistence as NOT ok — connection availability alone is not success.
+    asettings._write_healthy = None
+
+    class _FailConn:
+        async def execute(self, sql, *a):
+            raise RuntimeError("permission denied for table")
+
+        async def fetch(self, sql, *a):
+            return []
+
+    _enable(monkeypatch, _FailConn())
+    assert asyncio.run(asettings.saves_settings()) is True       # connection is "available"
+    assert asyncio.run(asettings.save_overrides({"FORCE_SP": True}, "x")) is False
+    assert asyncio.run(asettings.persistence_ok()) is False      # but write health is degraded
+
+    # A later successful write clears the degraded state.
+    _enable(monkeypatch, _Conn())
+    assert asyncio.run(asettings.save_overrides({"FORCE_SP": True}, "x")) is True
+    assert asyncio.run(asettings.persistence_ok()) is True
+    asettings._write_healthy = None
+
+
 def test_reload_from_store_never_raises_on_error(monkeypatch):
     async def boom():
         raise RuntimeError("db down")
