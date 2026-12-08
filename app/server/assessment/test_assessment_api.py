@@ -24,7 +24,7 @@ from unittest.mock import AsyncMock, patch
 import httpx
 from fastapi import FastAPI
 
-from server import behavior_flags, config
+from server import behavior_flags, config, sql_client
 from server import workspace_filter as wf
 from server.assessment import probes, runs, scoring
 from server.routes import _shared
@@ -416,6 +416,107 @@ class RunHelpersTest(unittest.IsolatedAsyncioTestCase):
         done = await runs.wait_for_done(run, timeout=5)
         await task
         self.assertTrue(done)
+
+
+class RealConsumerOverrideTest(unittest.IsolatedAsyncioTestCase):
+    """The per-request behavior overrides must steer the ACTUAL flag consumers — the
+    real ``probe_domains`` Pages branch and the real ``enrich_genie_probe`` Genie-MCP
+    branch — not just a stand-in probe that echoes the effective value. Each case
+    includes a FALSE override layered over a TRUE deployment default (the #190 seam):
+    the override, not the deployed knob, decides which branch runs."""
+
+    def tearDown(self):
+        behavior_flags.clear_behavior_overrides()
+
+    async def _run_domains(self, *, deploy_pages, override):
+        """Run the real probe_domains hermetically and return whether the Pages API
+        (``_native_pages``) was awaited — i.e. whether the opt-in Pages branch ran."""
+        native_pages = AsyncMock(return_value={"status": "ok", "pages": []})
+
+        async def run_sql(sql, **kw):
+            return [{"used_domains": "1", "assignments": "9"}] if "used_domains" in sql else []
+
+        behavior_flags.set_behavior_overrides(assess_uc_pages=override)
+        with patch.object(probes, "ASSESS_UC_PAGES", deploy_pages), \
+             patch.object(probes, "_native_domains",
+                          AsyncMock(return_value={"status": "ok",
+                                                  "domains": [{"domain_id": "1", "tag_key": "Finance"}]})), \
+             patch.object(probes, "_native_pages", native_pages), \
+             patch.object(probes, "_resolve_sources",
+                          AsyncMock(return_value={"system_ok": True, "catalogs": ["cp"], "schemas": None})), \
+             patch.object(probes, "get_catalog_scope", return_value=None), \
+             patch.object(probes, "execute_sql", side_effect=run_sql), \
+             patch.object(probes, "_scalar", AsyncMock(return_value=5)):
+            await probes.probe_domains()
+        return native_pages.await_count > 0
+
+    async def test_pages_true_override_runs_branch_against_false_deploy(self):
+        self.assertTrue(await self._run_domains(deploy_pages=False, override=True))
+
+    async def test_pages_false_override_skips_branch_against_true_deploy(self):
+        # FALSE override over a TRUE deployment default: the Pages branch must NOT run.
+        self.assertFalse(await self._run_domains(deploy_pages=True, override=False))
+
+    async def test_pages_no_override_follows_true_deploy_default(self):
+        self.assertTrue(await self._run_domains(deploy_pages=True, override=None))
+
+    async def _run_genie(self, *, deploy_mcp, override):
+        """Run the real enrich_genie_probe hermetically and return whether the live
+        Genie-MCP probe (``genie_mcp.run_mcp_probes``) was awaited."""
+        probe = {"metrics": {"genie_agents": 1}, "signals": [], "gaps": [], "score": 50.0}
+        row = {"space_id": "01f1aaaa", "agent": "01f1aaaa", "type": "Standalone"}
+        mcp = AsyncMock(return_value={"summary": {"status": "ok"}, "per_space": {}})
+
+        behavior_flags.set_behavior_overrides(probe_genie_mcp=override)
+        with patch.object(probes, "PROBE_GENIE_MCP", deploy_mcp), \
+             patch.object(probes, "_genie_audit_rows", AsyncMock(return_value=[row])), \
+             patch.object(probes, "_resolve_genie_names_rest", AsyncMock(return_value={"01f1aaaa": "Agent"})), \
+             patch.object(probes, "_genie_curation", AsyncMock(return_value=[{"title": "Agent"}])), \
+             patch.object(probes.genie_mcp, "run_mcp_probes", mcp):
+            await probes.enrich_genie_probe(probe)
+        return mcp.await_count > 0
+
+    async def test_genie_mcp_true_override_runs_branch_against_false_deploy(self):
+        self.assertTrue(await self._run_genie(deploy_mcp=False, override=True))
+
+    async def test_genie_mcp_false_override_skips_branch_against_true_deploy(self):
+        # FALSE override over a TRUE deployment default: the MCP probe must NOT run.
+        self.assertFalse(await self._run_genie(deploy_mcp=True, override=False))
+
+    async def test_genie_mcp_no_override_follows_true_deploy_default(self):
+        self.assertTrue(await self._run_genie(deploy_mcp=True, override=None))
+
+
+class RestForceSpOverrideTest(unittest.IsolatedAsyncioTestCase):
+    """The REST Domains read (``_native_domains``) must attribute identity off the
+    EFFECTIVE force_sp. A request may override a deployed FORCE_SP=True with
+    force_sp=False, re-enabling OBO; the successful OBO read must then record `obo`
+    (via record_rest_identity), not `sp_forced_env` (#190, BLOCKING)."""
+
+    def tearDown(self):
+        behavior_flags.clear_behavior_overrides()
+        config.set_user_token(None)
+
+    async def test_false_override_over_forced_env_deploy_records_obo(self):
+        sql_client.start_identity_capture()
+        behavior_flags.set_behavior_overrides(force_sp=False)
+        config.set_user_token("viewer-tok")  # a forwarded viewer token is present
+
+        async def _list_ok(host, headers):
+            return "ok", [{"domain_id": "1", "tag_key": "Finance"}]
+
+        # Deployed FORCE_SP=True everywhere it is read (sql_client's attribution and
+        # config.get_user_token both key off the effective value).
+        with patch.object(sql_client, "FORCE_SP", True), \
+             patch.object(config, "FORCE_SP", True), \
+             patch.object(probes, "get_workspace_host", return_value="https://example.cloud.databricks.com"), \
+             patch.object(probes, "get_auth_headers", return_value={"Authorization": "Bearer viewer"}), \
+             patch.object(probes, "_list_domains", side_effect=_list_ok):
+            res = await probes._native_domains()
+        self.assertEqual(res["status"], "ok")
+        resolved = sql_client.resolved_identity()
+        self.assertEqual(resolved["via"], "obo")
+        self.assertEqual(resolved["ran_as"], "user")
 
 
 if __name__ == "__main__":

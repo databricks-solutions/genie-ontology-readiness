@@ -548,11 +548,26 @@ The API runs under the **same identity policy as the UI** (OBO-first, SP fallbac
 **Permissions required** below). A caller carries identity with the
 `X-Forwarded-Access-Token` header (OBO reads + token-verified ownership) and
 `X-Forwarded-Email` (ownership fallback). In Databricks Apps the platform proxy injects
-these and strips inbound copies, so a browser user is attributed automatically. An
-**external caller that is not behind the Apps proxy** gets **service-principal reads**
-and shares the `unattributed` history bucket (its runs are not attributed to a specific
-user). The API adds no way to bypass this — it cannot read as a user whose token it
-does not carry.
+these and strips inbound copies, so a browser user is attributed automatically.
+
+An **external caller that is not behind the Apps proxy** is governed by **which headers
+it supplies** — the API still honors what it is given:
+
+- **A valid `X-Forwarded-Access-Token`** → reads run **OBO** as that token's identity
+  (SP fallback as usual), and the run is attributed to the **workspace-verified**
+  identity for that token (`resolve_principal`).
+- **`X-Forwarded-Email` only** (no token) → there is no OBO identity, so reads are
+  **service-principal**, but the run is attributed to that **email**, not the shared
+  bucket.
+- **No forwarded identity headers at all, in a deployed app** → **service-principal
+  reads** that share the `unattributed` history bucket (runs are not attributed to a
+  specific user), and a warning is logged.
+- **Local execution** (not running inside Databricks Apps — e.g. `python app.py`) →
+  reads use the local SP/CLI identity and history is attributed to `LOCAL_PRINCIPAL`
+  (`security.py`).
+
+The API adds no way to bypass this — it cannot read as a user whose token it does not
+carry.
 
 ## Permissions required
 

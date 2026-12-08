@@ -1,8 +1,60 @@
+import contextvars
 import unittest
 from unittest.mock import AsyncMock, patch
 
-from server import sql_client
+from server import behavior_flags, config, sql_client
 from server.routes import workspaces as ws_route
+
+
+class RestIdentityAttributionTest(unittest.TestCase):
+    """record_rest_identity() must attribute a successful REST read to the identity
+    actually used, keyed off the EFFECTIVE force_sp (the per-request override layered
+    over the deploy-time FORCE_SP knob), not the raw module constant (#190)."""
+
+    def _resolve(self, *, deploy_force_sp, override, token):
+        """Run record_rest_identity under the given state in an isolated context and
+        return (recorded_mode, resolved_identity())."""
+        def _run():
+            # sql_client reads its own imported FORCE_SP; get_user_token reads config's.
+            with patch.object(sql_client, "FORCE_SP", deploy_force_sp), \
+                 patch.object(config, "FORCE_SP", deploy_force_sp):
+                behavior_flags.set_behavior_overrides(force_sp=override)
+                config.set_user_token(token)
+                sql_client.start_identity_capture()
+                sql_client.record_rest_identity()
+                return sql_client._identity_recorder.get()[0], sql_client.resolved_identity()
+        return contextvars.copy_context().run(_run)
+
+    def test_false_override_over_forced_env_deploy_attributes_obo(self):
+        # B1 regression: deployed FORCE_SP=True but the request overrides force_sp=False,
+        # so OBO is re-enabled for this call and the REST read succeeds as the viewer.
+        # The recorded/resolved identity must reflect the OBO credential, NOT sp_forced_env.
+        mode, resolved = self._resolve(deploy_force_sp=True, override=False, token="viewer-tok")
+        self.assertEqual(mode, "obo")
+        self.assertNotEqual(mode, "sp_forced_env")
+        self.assertEqual(resolved["via"], "obo")
+        self.assertEqual(resolved["ran_as"], "user")
+
+    def test_forced_env_deploy_without_override_still_sp_forced_env(self):
+        # No per-request override: the deploy-time FORCE_SP knob drives SP-only mode.
+        mode, resolved = self._resolve(deploy_force_sp=True, override=None, token="viewer-tok")
+        self.assertEqual(mode, "sp_forced_env")
+        self.assertEqual(resolved["via"], "sp_forced_env")
+
+    def test_true_override_over_obo_deploy_is_sp_forced_call(self):
+        # A per-request force_sp=True over a deployed FORCE_SP=False forces the SP for
+        # this call only — labelled sp_forced_call (the call forced it, not the deploy).
+        mode, resolved = self._resolve(deploy_force_sp=False, override=True, token="viewer-tok")
+        self.assertEqual(mode, "sp_forced_call")
+        self.assertEqual(resolved["via"], "sp_only")
+
+    def test_obo_default_when_token_present_and_no_force(self):
+        mode, _ = self._resolve(deploy_force_sp=False, override=None, token="viewer-tok")
+        self.assertEqual(mode, "obo")
+
+    def test_sp_no_token_when_no_viewer_token(self):
+        mode, _ = self._resolve(deploy_force_sp=False, override=None, token=None)
+        self.assertEqual(mode, "sp_no_token")
 
 
 class QueryCaptureTest(unittest.TestCase):

@@ -27,6 +27,7 @@ from databricks.sdk.service.sql import (
     StatementParameterListItem,
 )
 
+from server.behavior_flags import effective, force_sp_override
 from server.config import get_user_token, FORCE_SP, WAREHOUSE_ID, CATALOG, SCHEMA
 from server.identity import run_obo_with_sp_fallback, is_authz_error, _AUTHZ_MARKERS  # noqa: F401
 from server.sdk_client import async_call, async_call_protected, workspace_client
@@ -66,11 +67,18 @@ def record_rest_identity() -> None:
     """Record the identity for a REST read that ALREADY succeeded and bypassed
     execute_sql (so it can't be captured centrally). Mirrors execute_sql's base
     OBO-vs-SP decision in one place, so REST callers don't hand-duplicate the mode
-    vocabulary: FORCE_SP → the SP (sp_forced_env; get_user_token() is already None
-    under it), a forwarded viewer token → OBO, otherwise the SP. REST reads have no
-    per-call force_sp or fallback, so those modes don't apply here."""
-    if FORCE_SP:
-        record_identity("sp_forced_env")
+    vocabulary: SP-only mode → the SP, a forwarded viewer token → OBO, otherwise the
+    SP. REST reads have no per-call force_sp or fallback, so those modes don't apply.
+
+    SP-only mode is the EFFECTIVE force_sp — the per-request override (behavior_flags,
+    #190) layered over the deploy-time FORCE_SP knob — not the raw module constant. A
+    request may override a deployed FORCE_SP=True with force_sp=False, which re-enables
+    OBO for that call (get_user_token() reflects the same effective value); attributing
+    such a successful OBO read as 'sp_forced_env' would report an identity inconsistent
+    with the credential actually used. The env-vs-call label mirrors identity.py: the
+    deploy knob drives 'sp_forced_env', a per-request override 'sp_forced_call'."""
+    if effective(force_sp_override(), FORCE_SP):
+        record_identity("sp_forced_env" if FORCE_SP else "sp_forced_call")
     elif get_user_token():
         record_identity("obo")
     else:
