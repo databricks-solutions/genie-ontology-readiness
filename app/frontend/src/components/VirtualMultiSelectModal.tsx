@@ -8,10 +8,31 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   type UIEvent,
 } from 'react';
-import { X, Search, Check, AlertTriangle } from 'lucide-react';
+import { X, Search, Check, AlertTriangle, ArrowUpDown, ListFilter } from 'lucide-react';
 import { selectedFirst } from '../utils/pickerOrder';
 
 type IconComponent = ComponentType<{ size?: number | string; className?: string }>;
+
+// A small badge shown on a row and used to sort/filter by access level. `access` is the
+// raw level key (e.g. READ_WRITE); `label` is the short text in the row (RW / R / open);
+// `className` is the Tailwind token set for the badge chip. Catalogs provide one per row;
+// schemas have none (getBadge omitted), so the access controls simply don't appear.
+export interface RowBadge {
+  access: string;
+  label: string;
+  className: string;
+}
+
+// Higher = more access. Drives "Access high→low" sorting and leaves anything unknown last.
+const ACCESS_RANK: Record<string, number> = { READ_WRITE: 3, READ: 2, OPEN: 1 };
+const ACCESS_LABEL: Record<string, string> = {
+  READ_WRITE: 'Read/write',
+  READ: 'Read',
+  OPEN: 'Open',
+};
+
+type SortMode = 'name-asc' | 'name-desc' | 'access-desc' | 'access-asc';
+type StatusFilter = 'all' | 'selected' | 'unselected';
 
 // A dedicated overlay for choosing many items from a potentially huge list
 // (#175): metastores can have thousands of schemas, so the list is WINDOWED —
@@ -20,10 +41,13 @@ type IconComponent = ComponentType<{ size?: number | string; className?: string 
 // a dependency-free, hand-rolled virtualization (fixed row height): the repo pins
 // the public npm registry and the build can't regenerate the lockfile, so no new
 // package may be added. Client-side only: the full list is passed in and
-// filtered/searched here. Multi-select with Select-all / Clear, search, and keyboard
-// navigation (↑/↓ to move, Enter to toggle the active row from the search box; rows
-// toggle natively with Enter/Space). Selection applies live via `onChange`; the
-// footer button just closes. Reused by the schema picker and any name-list picker.
+// filtered/searched here. Multi-select with Select-all / Clear, search, sort (by name,
+// and by access badge when provided), filter (by selection state, and by access level),
+// and keyboard navigation (↑/↓ to move, Enter to toggle the active row from the search
+// box; rows toggle natively with Enter/Space). Selection applies live via `onChange`; the
+// footer button just closes. Reused by the catalog and schema pickers (#193) and any
+// name-list picker. Centered fixed overlay (never a below-fold dropdown), so opening it
+// near the bottom of a long page never forces the page itself to scroll.
 const ROW_HEIGHT = 34;
 const OVERSCAN = 8;
 
@@ -36,6 +60,7 @@ export default function VirtualMultiSelectModal({
   onClose,
   available = true,
   unavailableNote,
+  getBadge,
   searchPlaceholder = 'Search…',
   emptyText = 'Nothing to show.',
 }: {
@@ -47,10 +72,16 @@ export default function VirtualMultiSelectModal({
   onClose: () => void;
   available?: boolean;
   unavailableNote?: string;
+  /** Per-row access badge (catalogs). Omit for a plain name list (schemas). When
+   *  present, the picker also offers sort-by-access and filter-by-access-level. */
+  getBadge?: (name: string) => RowBadge | null;
   searchPlaceholder?: string;
   emptyText?: string;
 }) {
   const [query, setQuery] = useState('');
+  const [sortMode, setSortMode] = useState<SortMode>('name-asc');
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
+  const [accessFilter, setAccessFilter] = useState<string>('all');
   const [activeIndex, setActiveIndex] = useState(0);
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportH, setViewportH] = useState(0);
@@ -64,15 +95,54 @@ export default function VirtualMultiSelectModal({
   onCloseRef.current = onClose;
 
   const selectedSet = useMemo(() => new Set(value), [value]);
-  // Snapshot the selection when the list opens or the search changes, so ticking a
-  // box never reorders the row under the cursor (mirrors CatalogFilter / #65).
+  // Snapshot the selection when the list opens or the view (search/sort/filter) changes,
+  // so ticking a box never reorders — or filters out — the row under the cursor
+  // (mirrors CatalogFilter / #65). Toggling only flips the checkmark + count until the
+  // next view change re-snapshots.
   const [pinned, setPinned] = useState<Set<string>>(() => new Set(value));
+
+  // The access levels actually present, most-privileged first, for the access filter.
+  const accessLevels = useMemo(() => {
+    if (!getBadge) return [] as string[];
+    const seen = new Set<string>();
+    for (const n of items) {
+      const b = getBadge(n);
+      if (b) seen.add(b.access);
+    }
+    return [...seen].sort((a, b) => (ACCESS_RANK[b] ?? 0) - (ACCESS_RANK[a] ?? 0));
+  }, [items, getBadge]);
+
+  // Re-snapshot the ordering/membership base and return the list to the top. Called
+  // whenever a view control (search/sort/status/access) changes.
+  function resetView() {
+    setPinned(new Set(value));
+    setActiveIndex(0);
+    if (parentRef.current) parentRef.current.scrollTop = 0;
+    setScrollTop(0);
+  }
 
   const shown = useMemo(() => {
     const q = query.trim().toLowerCase();
-    const matches = q ? items.filter((n) => n.toLowerCase().includes(q)) : items;
-    return selectedFirst(matches, (n) => pinned.has(n));
-  }, [query, items, pinned]);
+    let list = q ? items.filter((n) => n.toLowerCase().includes(q)) : items.slice();
+    if (getBadge && accessFilter !== 'all') {
+      list = list.filter((n) => (getBadge(n)?.access ?? '') === accessFilter);
+    }
+    if (statusFilter === 'selected') list = list.filter((n) => pinned.has(n));
+    else if (statusFilter === 'unselected') list = list.filter((n) => !pinned.has(n));
+    list.sort((a, b) => {
+      if (sortMode === 'access-desc' || sortMode === 'access-asc') {
+        const ra = getBadge ? ACCESS_RANK[getBadge(a)?.access ?? ''] ?? 0 : 0;
+        const rb = getBadge ? ACCESS_RANK[getBadge(b)?.access ?? ''] ?? 0 : 0;
+        if (ra !== rb) return sortMode === 'access-desc' ? rb - ra : ra - rb;
+        return a.localeCompare(b);
+      }
+      const c = a.localeCompare(b);
+      return sortMode === 'name-desc' ? -c : c;
+    });
+    // Keep selected items first (spec/#65) so the current picks stay visible; the chosen
+    // sort orders within each group.
+    return selectedFirst(list, (n) => pinned.has(n));
+  }, [query, items, accessFilter, statusFilter, sortMode, pinned, getBadge]);
 
   // Keep the active row in range as the filtered list shrinks/grows.
   useEffect(() => {
@@ -108,7 +178,7 @@ export default function VirtualMultiSelectModal({
         const root = dialogRef.current;
         if (!root) return;
         const focusable = root.querySelectorAll<HTMLElement>(
-          'button:not([disabled]), [href], input, [tabindex]:not([tabindex="-1"])',
+          'button:not([disabled]), [href], input, select, [tabindex]:not([tabindex="-1"])',
         );
         if (focusable.length === 0) return;
         const first = focusable[0];
@@ -137,6 +207,9 @@ export default function VirtualMultiSelectModal({
   const allShownSelected = shown.length > 0 && shown.every((n) => selectedSet.has(n));
   function selectAllOrClear() {
     if (allShownSelected) {
+      // Clear the shown rows. With no search/filter active `shown` is the whole list,
+      // so this returns value to [] — the "assess all" state (#193 constraint #2), never
+      // a distinct "all deselected" sentinel.
       const drop = new Set(shown);
       onChange(value.filter((n) => !drop.has(n)));
     } else {
@@ -190,11 +263,15 @@ export default function VirtualMultiSelectModal({
     setScrollTop((e.target as HTMLDivElement).scrollTop);
   }
 
+  const selectClass =
+    'rounded-md border border-gray-200 bg-white px-1.5 py-1 text-[11px] text-ink-700 focus:outline-hidden focus:border-databricks-400';
+
   const rows = [];
   for (let i = start; i < end; i++) {
     const name = shown[i];
     const on = selectedSet.has(name);
     const active = i === activeIndex;
+    const badge = getBadge ? getBadge(name) : null;
     rows.push(
       <button
         key={name}
@@ -218,6 +295,11 @@ export default function VirtualMultiSelectModal({
           {on && <Check size={11} className="text-white" />}
         </span>
         <span className="flex-1 min-w-0 truncate text-ink-800">{name}</span>
+        {badge && (
+          <span className={`rounded-sm border px-1 py-0.5 text-[10px] shrink-0 ${badge.className}`}>
+            {badge.label}
+          </span>
+        )}
       </button>,
     );
   }
@@ -263,16 +345,71 @@ export default function VirtualMultiSelectModal({
               value={query}
               onChange={(e) => {
                 setQuery(e.target.value);
-                setPinned(new Set(value));
-                setActiveIndex(0);
-                if (parentRef.current) parentRef.current.scrollTop = 0;
-                setScrollTop(0);
+                resetView();
               }}
               onKeyDown={onSearchKeyDown}
               placeholder={searchPlaceholder}
               className="w-full text-sm outline-hidden bg-transparent"
               aria-label={searchPlaceholder}
             />
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <label className="flex items-center gap-1 text-[11px] text-ink-500">
+              <ArrowUpDown size={12} className="text-ink-400" />
+              <span className="sr-only">Sort</span>
+              <select
+                aria-label="Sort"
+                value={sortMode}
+                onChange={(e) => {
+                  setSortMode(e.target.value as SortMode);
+                  resetView();
+                }}
+                className={selectClass}
+              >
+                <option value="name-asc">Name A–Z</option>
+                <option value="name-desc">Name Z–A</option>
+                {getBadge && <option value="access-desc">Access high→low</option>}
+                {getBadge && <option value="access-asc">Access low→high</option>}
+              </select>
+            </label>
+            <label className="flex items-center gap-1 text-[11px] text-ink-500">
+              <ListFilter size={12} className="text-ink-400" />
+              <span className="sr-only">Filter by selection</span>
+              <select
+                aria-label="Filter by selection"
+                value={statusFilter}
+                onChange={(e) => {
+                  setStatusFilter(e.target.value as StatusFilter);
+                  resetView();
+                }}
+                className={selectClass}
+              >
+                <option value="all">All</option>
+                <option value="selected">Selected</option>
+                <option value="unselected">Unselected</option>
+              </select>
+            </label>
+            {getBadge && accessLevels.length > 1 && (
+              <label className="flex items-center gap-1 text-[11px] text-ink-500">
+                <span className="sr-only">Filter by access</span>
+                <select
+                  aria-label="Filter by access"
+                  value={accessFilter}
+                  onChange={(e) => {
+                    setAccessFilter(e.target.value);
+                    resetView();
+                  }}
+                  className={selectClass}
+                >
+                  <option value="all">Any access</option>
+                  {accessLevels.map((a) => (
+                    <option key={a} value={a}>
+                      {ACCESS_LABEL[a] ?? a}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
           </div>
           <div className="flex items-center justify-between gap-2 text-[11px]">
             <button
@@ -281,7 +418,7 @@ export default function VirtualMultiSelectModal({
               disabled={shown.length === 0}
               onClick={selectAllOrClear}
             >
-              {allShownSelected ? 'Clear' : `Select all${query.trim() ? ' matching' : ''} ${shown.length}`}
+              {allShownSelected ? 'Clear' : `Select all${query.trim() || statusFilter !== 'all' || accessFilter !== 'all' ? ' matching' : ''} ${shown.length}`}
             </button>
             <span className="text-ink-400">
               {value.length === 0 ? 'assessing all' : `${value.length} selected`}
