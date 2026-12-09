@@ -207,12 +207,15 @@ export default function VirtualMultiSelectModal({
   const allShownSelected = shown.length > 0 && shown.every((n) => selectedSet.has(n));
   function selectAllOrClear() {
     if (allShownSelected) {
-      // Clear the shown rows. With no search/filter active `shown` is the whole list,
-      // so this returns value to [] — the "assess all" state (#193 constraint #2), never
-      // a distinct "all deselected" sentinel.
-      const drop = new Set(shown);
-      onChange(value.filter((n) => !drop.has(n)));
+      // Clear resets the ENTIRE selection to [] (= "assess all"), regardless of any active
+      // search/access/selection filter — it must never leave hidden selections behind, or a
+      // filtered Clear would send a partial scope instead of "all" (#193 constraints #2/#3).
+      // A partial subset-remove, if ever wanted, would be a separate explicitly-labeled
+      // control, never conflated with Clear.
+      onChange([]);
     } else {
+      // Filtered Select all unions the matching rows with the existing (possibly hidden)
+      // selection, so it never drops previously-selected rows that the filter hides.
       const next = new Set(value);
       for (const n of shown) next.add(n);
       onChange([...next]);

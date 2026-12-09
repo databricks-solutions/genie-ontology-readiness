@@ -105,6 +105,26 @@ describe('CatalogFilter (modal picker — #193)', () => {
     expect(val()).toEqual([]);
   });
 
+  it('Clear resets the ENTIRE selection to [] even when a filter hides selected rows', () => {
+    // Repro for the filtered-Clear regression: both are selected, but only 'finance' is
+    // shown under the search. Clear must return [] (assess-all), never the hidden ['sales'].
+    render(<Harness initial={['finance', 'sales']} />);
+    openPicker();
+    fireEvent.change(screen.getByLabelText('Search catalogs…'), { target: { value: 'fin' } });
+    expect(rowNames()).toEqual(['finance']);
+    fireEvent.click(screen.getByRole('button', { name: /^Clear$/ }));
+    expect(val()).toEqual([]);
+  });
+
+  it('filtered Select all unions matches with hidden selections (never drops them)', () => {
+    render(<Harness initial={['sales']} />);
+    openPicker();
+    fireEvent.change(screen.getByLabelText('Search catalogs…'), { target: { value: 'fin' } });
+    // 'finance' is the only shown row and is unselected → the control is "Select all …".
+    fireEvent.click(screen.getByRole('button', { name: /Select all/ }));
+    expect(val().sort()).toEqual(['finance', 'sales']); // hidden 'sales' preserved
+  });
+
   it('an individual toggle selects only that catalog (never snaps to all)', () => {
     render(<Harness />);
     openPicker();
