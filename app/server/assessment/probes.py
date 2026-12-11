@@ -110,6 +110,11 @@ from server.config import (
     get_user_token,
     PROBE_GENIE_MCP,
 )
+from server.behavior_flags import (
+    effective,
+    assess_uc_pages_override,
+    probe_genie_mcp_override,
+)
 from server.assessment import genie_mcp
 from server.workspace_filter import (
     workspace_predicate,
@@ -357,6 +362,13 @@ async def prime_request_sources() -> dict:
     s = await _resolve_sources()
     _request_sources.set(s)
     return s
+
+
+def reset_request_sources() -> None:
+    """Drop any primed source resolution from the current context, so a composition
+    that primes fresh (e.g. ``scoring.run_single_pillar``) can never reuse a stale
+    resolution inherited from the caller's context."""
+    _request_sources.set(None)
 
 
 def _has_workspace_scope() -> bool:
@@ -1957,7 +1969,7 @@ async def enrich_genie_probe(probe: dict) -> dict:
         # default → no MCP calls, no new columns/metrics, identical output. On → a
         # best-effort, self-bounded probe whose results are NEVER scored (they live only
         # in metrics.mcp_probe + the drill-down); a failure never replaces the enrichment.
-        if PROBE_GENIE_MCP and standalone:
+        if effective(probe_genie_mcp_override(), PROBE_GENIE_MCP) and standalone:
             _emit_progress("genie_agents", 0, 1, "Probing Genie agents over MCP (diagnostic, not scored)…")
             try:
                 mcp = await genie_mcp.run_mcp_probes(standalone, _genie_questions, max_agents=_MAX_INSPECT)
@@ -2476,7 +2488,8 @@ async def probe_domains() -> dict:
 
     # Opt-in UC Pages signals (#127): best-effort, additive. The bonus is 0 whenever
     # Pages can't be read, so it can only ever RAISE the Domains score, never lower it.
-    pages = await _pages_block(published, top_level) if ASSESS_UC_PAGES else _pages_off()
+    pages = (await _pages_block(published, top_level)
+             if effective(assess_uc_pages_override(), ASSESS_UC_PAGES) else _pages_off())
 
     def _with_pages(result: dict) -> dict:
         """Fold the Pages signals/gaps/bonus/note/metrics into a domains result."""

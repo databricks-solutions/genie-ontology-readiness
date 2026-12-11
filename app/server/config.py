@@ -45,13 +45,16 @@ def get_user_token() -> str | None:
     """The forwarded end-user token for this request, or None when OBO is not the
     effective identity.
 
-    Under the deploy-time ``FORCE_SP`` override, OBO is disabled app-wide, so we
-    report None even if a token was forwarded. This makes FORCE_SP a single source
-    of truth: every identity decision keyed off this — auth headers (SQL *and* REST
-    reads via get_auth_headers), the SP source-resolution cache, and the
-    identity-aware user messaging — treats the SP as the identity.
+    Under the deploy-time ``FORCE_SP`` override (or a per-request ``force_sp``
+    override layered over it — see :mod:`server.behavior_flags`), OBO is disabled, so
+    we report None even if a token was forwarded. This makes the effective ``force_sp``
+    a single source of truth: every identity decision keyed off this — auth headers
+    (SQL *and* REST reads via get_auth_headers), the SP source-resolution cache, and
+    the identity-aware user messaging — treats the SP as the identity.
     """
-    if FORCE_SP:
+    from server.behavior_flags import effective, force_sp_override
+
+    if effective(force_sp_override(), FORCE_SP):
         return None
     return _user_token.get()
 

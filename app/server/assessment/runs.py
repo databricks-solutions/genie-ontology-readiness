@@ -30,6 +30,7 @@ from dataclasses import dataclass, field
 from typing import AsyncIterator, Optional
 
 from server import snapshots
+from server.behavior_flags import set_behavior_overrides
 from server.scope import scope_hash
 from server.assessment.scoring import run_assessment_stream
 from server.config import MAX_RUN_SECONDS as CONFIG_MAX_RUN_SECONDS, set_user_token
@@ -211,6 +212,106 @@ def cancel_run(run_id: str, principal: str) -> bool:
     return True
 
 
+def _complete_event(run: AssessmentRun) -> Optional[dict]:
+    """The run's terminal ``complete`` event (the scorecard), if it produced one."""
+    for event in run.events:
+        if event.get("type") == "complete":
+            return event
+    return None
+
+
+def _error_event_of(run: AssessmentRun) -> Optional[dict]:
+    for event in run.events:
+        if event.get("type") == "error":
+            return event
+    return None
+
+
+def run_state(run: AssessmentRun) -> str:
+    """One of ``running`` / ``finished`` / ``cancelled`` / ``error``.
+
+    ``cancelled`` is a user Stop (or a legacy client disconnect); ``error`` is a
+    genuine failure (a probe/limit error, or a run that ended with no scorecard)."""
+    if not run.done:
+        return "running"
+    if run.cancel_why in (USER_STOP, CLIENT_GONE):
+        return "cancelled"
+    if run.has_error():
+        return "error"
+    return "finished" if _complete_event(run) is not None else "error"
+
+
+def run_status(run: AssessmentRun) -> dict:
+    """Machine-readable status with NO SSE and NO Lakebase dependency (#190).
+
+    ``{run_id, state, elapsed_s, error, scope, scope_hash}`` — ``error`` is the
+    failure message when the run failed/was stopped, else ``None``."""
+    err = _error_event_of(run)
+    return {
+        "run_id": run.id,
+        "state": run_state(run),
+        "elapsed_s": round(run.elapsed(), 1),
+        "error": (err.get("error") if err else None),
+        "scope": run.scope,
+        "scope_hash": scope_hash(run.scope),
+    }
+
+
+def run_result(run: AssessmentRun) -> Optional[dict]:
+    """The final scorecard held on the run object, or ``None`` until it completes.
+
+    Read straight from the in-memory ``complete`` event, so it stays retrievable for
+    the run's retained lifetime (``FINISHED_TTL_SECONDS``) even when Lakebase history
+    is off (#190, gap 1). ``{run_id, overall, pillars, top_gaps, scope, scope_hash,
+    snapshot_id?, snapshot_saved?}``."""
+    event = _complete_event(run)
+    if event is None:
+        return None
+    result = {
+        "run_id": run.id,
+        "overall": event.get("overall"),
+        "pillars": event.get("pillars"),
+        "top_gaps": event.get("top_gaps"),
+        "scope": event.get("scope", run.scope),
+        "scope_hash": event.get("scope_hash", scope_hash(run.scope)),
+    }
+    if "snapshot_id" in event:
+        result["snapshot_id"] = event.get("snapshot_id")
+    if "snapshot_saved" in event:
+        result["snapshot_saved"] = event.get("snapshot_saved")
+    return result
+
+
+async def wait_for_done(run: AssessmentRun, timeout: float) -> bool:
+    """Block up to ``timeout`` seconds for ``run`` to finish; return whether it did.
+
+    Counts as a reader for the duration (``readers`` / ``last_read``), so a blocking
+    long-poll keeps a result-only run alive under the no-reader abandon rule exactly
+    as an attached SSE stream does. ``timeout`` is clamped to ``[0, MAX_RUN_SECONDS]``
+    so a client can never ask the server to wait past the hard run cap."""
+    timeout = max(0.0, min(float(timeout), MAX_RUN_SECONDS))
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    run.readers += 1
+    run.last_read = time.monotonic()
+    try:
+        while not run.done:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                break
+            await run.wait_for_change(min(remaining, HEARTBEAT_SECONDS))
+        return run.done
+    finally:
+        run.readers -= 1
+        run.last_read = time.monotonic()
+
+
+def touch(run: AssessmentRun) -> None:
+    """Mark the run as just read, so a bare status/result poll (no long-poll) still
+    counts against the no-reader abandon rule."""
+    run.last_read = time.monotonic()
+
+
 def _on_task_done(run: AssessmentRun, task: asyncio.Task) -> None:
     # Runs even when the task was cancelled before _drive's first step (then its
     # try/finally never ran), so a run can never stay "working" forever.
@@ -234,13 +335,19 @@ def start_run(
     exclusive: bool = True,
     scope: Optional[dict] = None,
     keep_going: bool = True,
+    behavior: Optional[dict] = None,
 ) -> AssessmentRun:
     """Start an assessment in the background and return its handle.
 
     With ``exclusive`` (the UI), the user may have one such run at a time: if one
     is still working, ``ActiveRunExists`` is raised and the caller offers to open
     or stop it. A legacy stream run is not exclusive and never blocks or is
-    blocked by one."""
+    blocked by one.
+
+    ``behavior`` carries the per-request behavior-flag overrides (#190) — a dict of
+    ``force_sp`` / ``assess_uc_pages`` / ``probe_genie_mcp`` with ``None`` entries
+    meaning "keep the deployed default". It is applied inside the run task's context so
+    it reaches the probe tasks exactly like the scope/token do."""
     _ensure_sweeper()
     _sweep()
     if exclusive:
@@ -252,7 +359,7 @@ def start_run(
                         keep_going=keep_going)
     _runs[run.id] = run
     run.task = asyncio.create_task(
-        _drive(run, user_token, workspace_filter, catalogs, schemas),
+        _drive(run, user_token, workspace_filter, catalogs, schemas, behavior or {}),
         name=f"assessment-{run.id[:8]}",
     )
     run.task.add_done_callback(lambda t: _on_task_done(run, t))
@@ -265,6 +372,7 @@ async def _drive(
     workspace_filter: Optional[dict],
     catalogs: Optional[list[str]],
     schemas: Optional[list[str]],
+    behavior: Optional[dict] = None,
 ) -> None:
     # Statements of this run are submitted without a server-side wait, so each one's id
     # is known at once and a Stop can cancel it (see sql_client.execute_sql).
@@ -275,6 +383,8 @@ async def _drive(
     set_workspace_filter(workspace_filter)
     set_catalog_scope(catalogs)
     set_schema_scope(schemas)
+    # Per-request behavior-flag overrides (effective = request -> deployed default).
+    set_behavior_overrides(**(behavior or {}))
     try:
         async for event in run_assessment_stream():
             if event.get("type") == "complete":
