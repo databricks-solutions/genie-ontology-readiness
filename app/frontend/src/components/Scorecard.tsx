@@ -65,6 +65,7 @@ import { levelStyle, scoreColor } from '../theme/levels';
 import { downloadAllZip } from '../utils/exportAll';
 import { defaultTrendScope, resolveTrendScope, scopeDetail, scopeLabel, scopeOptions, trendRuns } from '../utils/scope';
 import { intersectNames } from '../utils/prefill';
+import { buildAssessBody } from '../utils/assessBody';
 import PillarDetail from './PillarDetail';
 import { ExcludedPillarsNote, NOT_SCORED_EXPLAINER } from './NotScored';
 import { historyStatus } from '../utils/history';
@@ -582,11 +583,7 @@ export default function Scorecard({
     if (prefilling) return;
     setConflictRunId(null);
     await follow({
-      body: {
-        workspace_filter: wsFilter,
-        catalogs: catFilter,
-        schemas: schemaFilter,
-      },
+      body: buildAssessBody(wsFilter, catFilter, schemaFilter),
     });
   }
 
