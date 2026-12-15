@@ -15,9 +15,9 @@ class RestIdentityAttributionTest(unittest.TestCase):
         """Run record_rest_identity under the given state in an isolated context and
         return (recorded_mode, resolved_identity())."""
         def _run():
-            # sql_client reads its own imported FORCE_SP; get_user_token reads config's.
-            with patch.object(sql_client, "FORCE_SP", deploy_force_sp), \
-                 patch.object(config, "FORCE_SP", deploy_force_sp):
+            # Both record_rest_identity and get_user_token resolve the deploy default
+            # live through effective_config → config.FORCE_SP (no admin override in test).
+            with patch.object(config, "FORCE_SP", deploy_force_sp):
                 behavior_flags.set_behavior_overrides(force_sp=override)
                 config.set_user_token(token)
                 sql_client.start_identity_capture()

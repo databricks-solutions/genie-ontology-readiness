@@ -88,7 +88,7 @@ class IdentityForceSpOverrideTest(unittest.IsolatedAsyncioTestCase):
             calls.append(force_sp)
             return "served"
 
-        with patch.object(identity, "FORCE_SP", False), patch.object(config, "FORCE_SP", False):
+        with patch.object(config, "FORCE_SP", False):
             config.set_user_token("viewer-token")  # a token IS present
             behavior_flags.set_behavior_overrides(force_sp=True)
             out = await identity.run_obo_with_sp_fallback(attempt, record=labels.append)
@@ -105,7 +105,7 @@ class IdentityForceSpOverrideTest(unittest.IsolatedAsyncioTestCase):
             calls.append(force_sp)
             return "served"
 
-        with patch.object(identity, "FORCE_SP", False), patch.object(config, "FORCE_SP", False):
+        with patch.object(config, "FORCE_SP", False):
             config.set_user_token("viewer-token")
             behavior_flags.clear_behavior_overrides()
             out = await identity.run_obo_with_sp_fallback(attempt, record=labels.append)

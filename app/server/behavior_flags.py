@@ -20,11 +20,13 @@ before dispatching probes, and contextvars are copied into each probe task, so t
 probes and the identity policy read the effective value with no change to their call
 signatures.
 
-Each consumer combines these overrides with ITS OWN module default via
-:func:`effective`, rather than this module reaching into :mod:`server.config`. That
-keeps the deployed defaults patchable in place (``patch.object(config, "FORCE_SP",
-...)`` / ``patch.object(probes, "ASSESS_UC_PAGES", ...)``) and avoids an import cycle
-with :mod:`server.config`.
+Each consumer combines these overrides with the deployed default via
+:func:`effective`, reading that default through the effective-config seam
+(:mod:`server.effective_config`, #192) rather than this module reaching into
+:mod:`server.config`. The seam reads the deployed default live from
+:mod:`server.config` (admin override → env default), so the deployed defaults stay
+patchable in place (``patch.object(config, "FORCE_SP", ...)``) and the import cycle
+with :mod:`server.config` is avoided.
 
 ``force_sp`` stays strictly under the existing identity policy: a request override of
 ``True`` only forces SP-only mode for that call (the same effect the deploy-time

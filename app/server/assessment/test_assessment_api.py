@@ -437,7 +437,7 @@ class RealConsumerOverrideTest(unittest.IsolatedAsyncioTestCase):
             return [{"used_domains": "1", "assignments": "9"}] if "used_domains" in sql else []
 
         behavior_flags.set_behavior_overrides(assess_uc_pages=override)
-        with patch.object(probes, "ASSESS_UC_PAGES", deploy_pages), \
+        with patch.object(config, "ASSESS_UC_PAGES", deploy_pages), \
              patch.object(probes, "_native_domains",
                           AsyncMock(return_value={"status": "ok",
                                                   "domains": [{"domain_id": "1", "tag_key": "Finance"}]})), \
@@ -468,7 +468,7 @@ class RealConsumerOverrideTest(unittest.IsolatedAsyncioTestCase):
         mcp = AsyncMock(return_value={"summary": {"status": "ok"}, "per_space": {}})
 
         behavior_flags.set_behavior_overrides(probe_genie_mcp=override)
-        with patch.object(probes, "PROBE_GENIE_MCP", deploy_mcp), \
+        with patch.object(config, "PROBE_GENIE_MCP", deploy_mcp), \
              patch.object(probes, "_genie_audit_rows", AsyncMock(return_value=[row])), \
              patch.object(probes, "_resolve_genie_names_rest", AsyncMock(return_value={"01f1aaaa": "Agent"})), \
              patch.object(probes, "_genie_curation", AsyncMock(return_value=[{"title": "Agent"}])), \
@@ -506,9 +506,9 @@ class RestForceSpOverrideTest(unittest.IsolatedAsyncioTestCase):
             return "ok", [{"domain_id": "1", "tag_key": "Finance"}]
 
         # Deployed FORCE_SP=True everywhere it is read (sql_client's attribution and
-        # config.get_user_token both key off the effective value).
-        with patch.object(sql_client, "FORCE_SP", True), \
-             patch.object(config, "FORCE_SP", True), \
+        # config.get_user_token both resolve the effective value live through
+        # effective_config → config.FORCE_SP).
+        with patch.object(config, "FORCE_SP", True), \
              patch.object(probes, "get_workspace_host", return_value="https://example.cloud.databricks.com"), \
              patch.object(probes, "get_auth_headers", return_value={"Authorization": "Bearer viewer"}), \
              patch.object(probes, "_list_domains", side_effect=_list_ok):
