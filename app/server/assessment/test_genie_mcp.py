@@ -399,7 +399,7 @@ class _WC:
 def _enrich(flag_on, behaviors=None):
     async def go():
         probes._genie_cache.clear()
-        with patch.object(probes, "PROBE_GENIE_MCP", flag_on), \
+        with patch.object(probes, "_probe_genie_mcp", lambda: flag_on), \
              patch.object(probes, "workspace_client", AsyncMock(return_value=_WC())), \
              patch.object(probes, "get_workspace_host", return_value="https://example.com"), \
              patch.object(probes, "_genie_audit_counts", AsyncMock(return_value=dict(_AUDIT))), \

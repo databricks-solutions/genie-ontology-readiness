@@ -359,7 +359,17 @@ app/
   app.py                     — FastAPI entry (port from DATABRICKS_APP_PORT)
   app/app.yaml                — committed app config (Git deploy); the CLI renders a copy
   server/
-    config.py                — SP/local auth, host resolution, env config
+    config.py                — SP/local auth, host resolution, env config; GOR_ADMIN_PRINCIPALS + is_admin()
+    effective_config.py      — THE effective-config seam (#192): admin override → deployed env
+                               default. The one accessor the runtime-adjustable behavior flags are
+                               read through (FORCE_SP, ASSESS_UC_PAGES, PROBE_GENIE_MCP,
+                               GENIE_ALLOW_SP_FALLBACK, GENIE_SPACE_ID, ASSESS_CATALOGS,
+                               GOR_MAX_RUN_SECONDS, default model, BRAND_NAME), so UI, admin API,
+                               the run path and the Genie/MCP interface agree. Deploy-time infra
+                               settings stay import-time constants in config.py.
+    admin_settings.py        — durable persistence of admin overrides in Lakebase (one
+                               app/workspace-global table ontology_admin_settings), created from
+                               start_history(); degrades gracefully (in-memory only) when off
     sql_client.py            — Statement Execution API
     genie_client.py          — Genie Conversation API (answer-quality test)
     lakebase_client.py       — optional history pool (Autoscaling or Provisioned lakebase-db);
@@ -382,8 +392,9 @@ app/
     content/accelerators.py  — runnable accelerators that lift a pillar's score
     content/methodology.py   — build methodology (5 phases); grounds the Plan LLM
     routes/
-      config.py  assess.py  content.py  plan.py  chat.py  genie.py  _shared.py
-  frontend/                  — React + Vite + Tailwind (4 tabs: Assess/Learn/Plan/Assistant)
+      config.py  admin.py  assess.py  content.py  plan.py  chat.py  genie.py  _shared.py
+                               — admin.py serves GET/PUT /api/admin/settings (admin-guarded)
+  frontend/                  — React + Vite + Tailwind (tabs: Assess/Plan/Learn/Admin)
 scripts/
   post_deploy.py             — render app/app.yaml, grant SP, publish
   setup_app_permissions.py   — UC read grants for the app SP

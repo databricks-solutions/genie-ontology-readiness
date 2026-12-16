@@ -12,10 +12,13 @@ from fastapi import APIRouter, Depends, Header
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from server.config import set_user_token, GENIE_SPACE_ID
+from server.config import set_user_token
+from server.effective_config import genie_space_id
 from server.sdk_client import async_call, workspace_client
 from server.genie_client import (
+    GENIE_CONVERSATION_EXPIRED,
     GENIE_IDENTITY_REQUIRED,
+    GenieConversationExpired,
     GenieIdentityUnavailable,
     send_message,
     start_conversation,
@@ -72,7 +75,7 @@ async def genie_start(
     principal: str = Depends(current_principal),
     x_forwarded_access_token: Optional[str] = Header(default=None),
 ):
-    if not GENIE_SPACE_ID:
+    if not genie_space_id():
         return JSONResponse(status_code=400, content={"error": "No GENIE_SPACE_ID configured."})
     set_user_token(x_forwarded_access_token)
     try:
@@ -87,10 +90,14 @@ async def genie_message(
     principal: str = Depends(current_principal),
     x_forwarded_access_token: Optional[str] = Header(default=None),
 ):
-    if not GENIE_SPACE_ID:
+    if not genie_space_id():
         return JSONResponse(status_code=400, content={"error": "No GENIE_SPACE_ID configured."})
     set_user_token(x_forwarded_access_token)
     try:
         return await send_message(req.conversation_id, req.content)
+    except GenieConversationExpired:
+        # The conversation's space is no longer known — don't route to a possibly
+        # changed current space; ask the user to start a new conversation (#192).
+        return JSONResponse(status_code=409, content={"error": GENIE_CONVERSATION_EXPIRED})
     except GenieIdentityUnavailable:
         return JSONResponse(status_code=403, content={"error": GENIE_IDENTITY_REQUIRED})

@@ -64,6 +64,18 @@ export async function apiPost<T>(
   return res.json() as Promise<T>;
 }
 
+/** PUT JSON to an endpoint and return the parsed response. Throws ApiError
+ * (with the HTTP status) when the server refuses. */
+export async function apiPut<T>(path: string, body: unknown): Promise<T> {
+  const res = await fetch(`${API_BASE}${path}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) throw new ApiError(await parseError(res), res.status);
+  return res.json() as Promise<T>;
+}
+
 /** Read an SSE response and yield each parsed JSON `data:` object. Stops on
  * `data: [DONE]`. Comment lines (`: keepalive`) are skipped. */
 async function* readSseEvents<T>(res: Response): AsyncGenerator<T, void, unknown> {

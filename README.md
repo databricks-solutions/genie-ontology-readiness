@@ -48,6 +48,52 @@ guides, and the public Databricks accelerators that raise each pillar's score.
 
 ![Learn tab walkthrough: browsing a capability's technical and business value, best practices, accelerators, and the downloadable AI-ready-semantics handbook.](assets/learn-cuj.gif)
 
+### Admin — change assessment behavior without a redeploy
+
+The **Admin** tab lets an administrator view and change the settings that only affect **how an
+assessment behaves** — without editing `app.yaml` and redeploying. A saved **override** wins over
+the **deployed default** (the value from the app's environment); a subsequent assessment reflects
+the change immediately. Overrides are stored in the app's Lakebase database (the same persistence
+history uses), so they **survive sessions and redeploys**. When Lakebase is off or unavailable the
+panel still works but says so: edits apply for the running session only and are **not persisted**
+(exactly how history degrades) — the app never crashes.
+
+**Settings are classified in two groups.** `app/server/config.py` and
+`scripts/deploy_settings.py` `KEYS` are the source of truth for what exists; the single
+effective-config accessor that applies the precedence lives in `app/server/effective_config.py`
+(read by the assessment run path, the admin API, and the Genie/MCP interface, so UI, API and runs
+stay consistent).
+
+| Runtime-adjustable (editable in the panel) | What it changes |
+|---|---|
+| `FORCE_SP` *(security-sensitive)* | SP-only vs OBO-first identity for every read |
+| `GENIE_ALLOW_SP_FALLBACK` *(security-sensitive)* | whether a Genie read may fall back to the app SP |
+| `PROBE_GENIE_MCP` | the opt-in, diagnostic-only live Genie-MCP answer-quality probe |
+| `ASSESS_UC_PAGES` | the opt-in UC Knowledge Pages signal |
+| `GENIE_SPACE_ID` | the Genie agent the pillar-5 answer-quality test targets |
+| `ASSESS_CATALOGS` | the default catalog scope when the user selects none |
+| `GOR_MAX_RUN_SECONDS` | the hard cap on one assessment run |
+| default Plan/Chat model | the preferred Foundation Model API endpoint |
+| `BRAND_NAME` | the brand shown in the app shell |
+
+Deploy-time-only settings — Lakebase wiring (`USE_LAKEBASE`, host/endpoint/database/user/instance/SSL),
+`WAREHOUSE_ID`, `WORKSPACE_ID`, `user_api_scopes`, resource bindings, `MAX_REQUEST_BYTES`, port,
+`GOR_VERSION`, cloud/host/token — are **infra/auth/resource** values. They need a redeploy and are
+shown **read-only, with a rationale**; the panel never exposes a secret value (the token is reported
+by presence only).
+
+**Who can edit.** Editing is admin-only, keyed to the same forwarded identity history uses. Set
+`GOR_ADMIN_PRINCIPALS` (a comma-separated list of admin emails) in `app.yaml`/env to name the
+administrators. This key is itself **deploy-time-only**, so the panel can never widen who
+administers it — no privilege-escalation path. With no admins configured, a deployed app shows the
+panel **read-only** for everyone (a safe default); local development (outside Databricks Apps) is
+always treated as admin. The security-sensitive flags (`FORCE_SP`, `GENIE_ALLOW_SP_FALLBACK`) change
+identity/fallback behavior and stay under this same admin gate.
+
+The API is `GET /api/admin/settings` (effective values + per-setting source + classification) and
+`PUT /api/admin/settings` (writes runtime-adjustable overrides; validates input; rejects deploy-time
+and unknown keys; admin-guarded).
+
 ## Quick start
 
 Deploy the app from this Git repo in the Databricks Apps UI. You do not need Node.js, npm,

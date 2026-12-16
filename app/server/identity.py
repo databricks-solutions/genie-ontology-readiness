@@ -34,7 +34,8 @@ import logging
 from typing import Awaitable, Callable, Optional, TypeVar
 
 from server.behavior_flags import effective, force_sp_override
-from server.config import FORCE_SP, get_user_token
+from server.config import get_user_token
+from server.effective_config import force_sp as _effective_force_sp
 
 logger = logging.getLogger(__name__)
 
@@ -125,18 +126,21 @@ async def run_obo_with_sp_fallback(
             raise
 
     # Override: SP only, no OBO attempt. Either the per-call override (force_sp), a
-    # per-request override (behavior_flags, #190), or the deploy-time FORCE_SP knob
-    # (SP-only mode for the whole app). Recorded before the attempt, so even a failed
-    # forced read keeps its attribution. When the SP isn't an allowed identity here
-    # (Genie with its SP fallback switched off, even under FORCE_SP), there is no
-    # identity to serve the read.
-    force_sp_effective = effective(force_sp_override(), FORCE_SP)
+    # per-request override (behavior_flags, #190), or the deployment-global SP-only
+    # mode (admin-persisted override → deploy-time FORCE_SP default, via effective_config,
+    # #192). Recorded before the attempt, so even a failed forced read keeps its
+    # attribution. When the SP isn't an allowed identity here (Genie with its SP fallback
+    # switched off, even under FORCE_SP), there is no identity to serve the read.
+    force_sp_deploy = _effective_force_sp()
+    force_sp_effective = effective(force_sp_override(), force_sp_deploy)
     if force_sp or force_sp_effective:
         if not allow_sp_fallback:
             raise sp_unavailable() if sp_unavailable else RuntimeError("no identity available")
-        # "env" when the deploy-time FORCE_SP knob drives it; a per-call or
-        # per-request override reads as "call" (it forced this read, not the deploy).
-        _record("sp_forced_env" if FORCE_SP else "sp_forced_call")
+        # "env" only when the deployment-global value (admin override → env default)
+        # drives it; the per-call arg and the per-request override both read as "call"
+        # (they forced this read, not the deployment).
+        _record("sp_forced_env" if force_sp_deploy else "sp_forced_call")
+
         return await _attempt_sp()
 
     # No forwarded viewer token → nothing to run OBO as; go straight to the SP.

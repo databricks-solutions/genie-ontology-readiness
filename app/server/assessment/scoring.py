@@ -27,7 +27,8 @@ from server.assessment.probes import (
 )
 from server.assessment.genie_mcp import GENIE_MCP_BUDGET_SECONDS
 from server.behavior_flags import effective, probe_genie_mcp_override, set_behavior_overrides
-from server.config import PROBE_GENIE_MCP, set_user_token
+from server.config import set_user_token
+from server.effective_config import probe_genie_mcp as _effective_probe_genie_mcp
 from server.sql_client import (
     start_identity_capture,
     resolved_identity,
@@ -44,16 +45,18 @@ logger = logging.getLogger(__name__)
 # The deferred Genie enrichment (names + curation) base budget. When the opt-in live
 # MCP probe (#91) is enabled it runs inside the same deferred phase, so the cap is
 # extended by its self-contained wall-clock budget — the default path (flag off) keeps
-# the exact 45 s it always had. The audit-based score is delivered before this runs,
-# so neither value delays the score.
+# the exact 45 s it always had. The flag is read through the EFFECTIVE Genie-MCP value
+# — a per-request override (#190) over the admin-persisted override over the deploy-time
+# default (effective_config, #192) — so an admin can toggle it without a redeploy. The
+# audit-based score is delivered before this runs, so neither value delays the score.
 _GENIE_ENRICH_BASE_SECONDS = 45
 
 
 def _genie_enrich_timeout_seconds() -> float:
-    """The deferred-enrichment timeout for the EFFECTIVE Genie-MCP flag (#190): the
-    base budget, plus the MCP wall-clock budget when the live probe is on (deployed
-    default or per-request override)."""
-    mcp_on = effective(probe_genie_mcp_override(), PROBE_GENIE_MCP)
+    """The deferred-enrichment timeout for the EFFECTIVE Genie-MCP flag: the base budget,
+    plus the MCP wall-clock budget when the live probe is on (per-request override →
+    admin-persisted override → deployed default)."""
+    mcp_on = effective(probe_genie_mcp_override(), _effective_probe_genie_mcp())
     return _GENIE_ENRICH_BASE_SECONDS + (GENIE_MCP_BUDGET_SECONDS if mcp_on else 0)
 
 
