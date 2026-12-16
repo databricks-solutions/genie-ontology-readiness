@@ -627,8 +627,8 @@ def _provision_preview_lakebase(project_id, slug, sp_client_id, env, auth_args, 
     # BY this SP via spec.role) there is nothing to reconcile, so this is skipped. Hard-scoped to this
     # gor-pr-<slug> branch + database, fail-safe on unrecognized owners, and failure-isolated.
     if db_existed:
-        _reconcile_preview_db_ownership(branch, database, branch_id, slug, role_name,
-                                        sp_client_id, endpoint, env, auth_args)
+        _reconcile_preview_db_ownership(database, slug, pid, role_name, sp_client_id, endpoint,
+                                        env, auth_args)
     # Diagnostic ONLY (never rendered): surface the resolved underscore Postgres name so the
     # live operator can see the databricks-postgres trap is handled by runtime resolution.
     pg_name = _postgres_database_name(database, env, auth_args)
@@ -732,28 +732,6 @@ def _redact_role(role):
     return "<redacted-non-sp-role>"
 
 
-def _is_safe_preview_endpoint(endpoint, slug):
-    """True ONLY for this slug's per-PR compute endpoint
-    ``projects/<project>/branches/gor-pr-<slug>/endpoints/<id>`` — the branch-level guard that keeps
-    the recreate from ever operating against the ``production`` source branch, the shared project,
-    or any other branch. Mirrors _is_safe_preview_branch, extended to the endpoint path."""
-    m = re.fullmatch(r"projects/[a-z0-9-]+/branches/(gor-pr-[a-z0-9-]+)/endpoints/[a-z0-9-]+",
-                     (endpoint or "").strip())
-    return bool(m and m.group(1) == _preview_branch_id(slug))
-
-
-def _is_safe_preview_database(database_resource, slug):
-    """True ONLY for this slug's per-PR database resource
-    ``projects/<project>/branches/gor-pr-<slug>/databases/gor-pr-<slug>`` — the hard guard on the
-    DELETE target, so delete/recreate can NEVER hit the shared project, the ``production`` branch,
-    a dev/stg/prod database, or any non-``gor-pr-<slug>`` database. Both the branch AND database id
-    components must equal this slug's ``gor-pr-<slug>``."""
-    m = re.fullmatch(r"projects/[a-z0-9-]+/branches/(gor-pr-[a-z0-9-]+)/databases/(gor-pr-[a-z0-9-]+)",
-                     (database_resource or "").strip())
-    bid = _preview_branch_id(slug)
-    return bool(m and m.group(1) == bid and m.group(2) == bid)
-
-
 def _db_owner_role(database_resource, env, auth_args):
     """The RESOURCE path of the role that OWNS the per-PR database, read authoritatively from the
     CONTROL PLANE (``postgres get-database`` -> status.role, else spec.role). "" if it cannot be
@@ -764,94 +742,159 @@ def _db_owner_role(database_resource, env, auth_args):
     return ((d.get("status") or {}).get("role") or (d.get("spec") or {}).get("role") or "").strip()
 
 
-def _stale_owner_recreate_decision(pg_db_name, slug, endpoint, database_resource, owner_role,
-                                   current_role):
-    """PURE decider: whether to recreate the per-PR database because its owner is a STALE prior app
-    SP. Returns ``(action, reason)`` with ``action`` in ``{"recreate", "noop", "skip"}``.
+def _canonical_recreate_target(slug, project_id, endpoint, database_resource, pg_db_name, role_name):
+    """Derive the ONE canonical per-PR delete/create target from the VALIDATED database resource and
+    CROSS-CHECK every other destructive parameter against it. Returns ``(target, None)`` on success,
+    where ``target`` carries the derived ``project`` / ``branch`` / ``database`` / ``database_id`` /
+    ``pg_name`` — or ``(None, reason)`` on ANY inconsistency.
 
-    ALL destructive-scoping guards live HERE (and the orchestrator re-checks), so a delete can only
-    ever target this slug's own per-PR database:
-      * ENDPOINT/BRANCH GUARD — the endpoint must be ``.../branches/gor-pr-<slug>/endpoints/...``.
-      * DATABASE-RESOURCE GUARD — the delete target must be
-        ``.../branches/gor-pr-<slug>/databases/gor-pr-<slug>``.
-      * DB-NAME GUARD — the resolved Postgres name must be EXACTLY ``gor_pr_<slug>``.
-      * REFUSE UNRESOLVED — a missing db name or owning role -> skip (never act on a guess).
-      * FAIL-SAFE — recreate ONLY when the owning role id is ``gor-<uuid>`` (a prior app SP) and
-        differs from the current app SP role; a human / databricks_superuser / unrecognized owner is
-        skipped (never deleted). Already-current owner -> no-op (idempotent)."""
-    if not _is_safe_preview_endpoint(endpoint, slug):
-        return "skip", (f"endpoint '{endpoint}' is not this preview's gor-pr-{slug} branch endpoint "
-                        "(branch guard)")
-    if not _is_safe_preview_database(database_resource, slug):
-        return "skip", (f"database resource '{database_resource}' is not this preview's "
-                        f"gor-pr-{slug} database (resource guard)")
-    expected = _pg_db_name(slug)
-    if not pg_db_name:
-        return "skip", "could not resolve the live database name (refusing to act on an assumed target)"
-    if pg_db_name != expected:
-        return "skip", f"resolved database '{pg_db_name}' is not this preview's '{expected}' (prefix guard)"
-    cur = (current_role or "").strip()
+    This is the single source of truth for the destructive path: the create PARENT, ``--database-id``
+    and Postgres name are DERIVED here from the same parsed database resource (never taken from a
+    separately-passed branch/parent/id), and EVERY component — the endpoint's project+branch, the
+    database resource's project+branch+id, the resolved Postgres name, and the current-SP role's
+    project+branch — must refer to the SAME ``<project>`` (the expected previews project) AND the SAME
+    ``gor-pr-<slug>`` branch. If any disagrees (different project, different slug, a ``production``/
+    shared branch, a mismatched id/name) the whole operation is refused. So there is no reachable path
+    where delete and create target different projects/branches, or where create lands on a branch
+    other than the exact per-PR ``gor-pr-<slug>`` whose database was just deleted."""
+    bid = _preview_branch_id(slug)          # the canonical per-PR branch + database id: gor-pr-<slug>
+    expected_pg = _pg_db_name(slug)         # the canonical Postgres name: gor_pr_<slug>
+    expected_proj = _pg_id(project_id or "")
+    if not expected_proj:
+        return None, "the expected previews project is unknown (refusing to derive a delete target)"
+
+    dbm = re.fullmatch(r"projects/([a-z0-9-]+)/branches/([a-z0-9-]+)/databases/([a-z0-9-]+)",
+                       (database_resource or "").strip())
+    if not dbm:
+        return None, f"database resource '{database_resource}' is not a well-formed per-PR database path"
+    d_proj, d_branch, d_db = dbm.group(1), dbm.group(2), dbm.group(3)
+    if d_branch != bid or d_db != bid:
+        return None, (f"database resource '{database_resource}' is not this preview's {bid} "
+                      "database (resource guard)")
+    if d_proj != expected_proj:
+        return None, (f"database resource project '{d_proj}' is not the expected previews project "
+                      f"'{expected_proj}' (project guard)")
+
+    epm = re.fullmatch(r"projects/([a-z0-9-]+)/branches/([a-z0-9-]+)/endpoints/[a-z0-9-]+",
+                       (endpoint or "").strip())
+    if not epm:
+        return None, f"endpoint '{endpoint}' is not a well-formed per-PR endpoint path"
+    if epm.group(1) != d_proj or epm.group(2) != bid:
+        return None, (f"endpoint '{endpoint}' project/branch does not match the database target "
+                      f"{d_proj}/{bid} (cross-component guard)")
+
+    if pg_db_name != expected_pg:
+        return None, (f"resolved database name '{pg_db_name}' is not this preview's "
+                      f"'{expected_pg}' (name guard)")
+
+    rm = re.fullmatch(r"projects/([a-z0-9-]+)/branches/([a-z0-9-]+)/roles/.+",
+                      (role_name or "").strip())
+    if not rm:
+        return None, f"current app SP role '{role_name}' is not a well-formed per-PR role path"
+    if rm.group(1) != d_proj or rm.group(2) != bid:
+        return None, ("current app SP role project/branch does not match the database target "
+                      f"{d_proj}/{bid} (cross-component guard)")
+
+    return ({"project": d_proj, "branch": f"projects/{d_proj}/branches/{bid}",
+             "database": database_resource, "database_id": bid, "pg_name": expected_pg}, None)
+
+
+def _stale_owner_recreate_decision(slug, project_id, endpoint, database_resource, pg_db_name,
+                                   owner_role, current_role):
+    """PURE decider: whether to recreate the per-PR database because its owner is a STALE prior app
+    SP. Returns ``(action, reason, target)`` with ``action`` in ``{"recreate", "noop", "skip"}`` and
+    ``target`` the canonical derived target (or None when not recreating).
+
+    It FIRST binds all destructive parameters to ONE canonical validated target (see
+    :func:`_canonical_recreate_target`) — any cross-component inconsistency -> skip, no target. Then
+    the owner decides: already-current -> no-op (idempotent); a stale ``gor-<uuid>`` prior app SP ->
+    recreate; a human / databricks_superuser / unrecognized owner -> skip (fail safe, never deleted);
+    an unresolved owner -> skip (never guess)."""
+    target, reason = _canonical_recreate_target(slug, project_id, endpoint, database_resource,
+                                                pg_db_name, current_role)
+    if target is None:
+        return "skip", reason, None
     owner = (owner_role or "").strip()
-    if not cur:
-        return "skip", "the current app SP Postgres role is unknown"
     if not owner:
-        return "skip", "could not resolve the database's current owning role (refusing to guess)"
+        return "skip", "could not resolve the database's current owning role (refusing to guess)", None
     owner_id = owner.rsplit("/", 1)[-1]
-    cur_id = cur.rsplit("/", 1)[-1]
+    cur_id = (current_role or "").strip().rsplit("/", 1)[-1]
     if owner_id == cur_id:
-        return "noop", "the current app SP already owns the per-PR database"
+        return "noop", "the current app SP already owns the per-PR database", None
     if not _is_app_sp_role_id(owner_id):
         return "skip", (f"the database is owned by {_redact_role(owner_id)}, which is NOT a prior "
-                        "app service principal — refusing to recreate (fail safe)")
+                        "app service principal — refusing to recreate (fail safe)"), None
     return "recreate", (f"the per-PR database is owned by a prior app SP {_redact_role(owner_id)} "
-                        f"!= current {_redact_role(cur_id)}")
+                        f"!= current {_redact_role(cur_id)}"), target
 
 
-def _recreate_preview_database(branch, database_resource, database_id, slug, role_name, env, auth_args):
+def _recreate_preview_database(slug, project_id, endpoint, database_resource, pg_db_name, role_name,
+                               env, auth_args):
     """CONTROL-PLANE recreate (never Postgres SQL): delete the stale-owned per-PR database, then
-    re-create it fresh OWNED BY THE CURRENT app SP role (``spec.role``) — the same create path
-    _provision_preview_lakebase uses. DATA-LOSING for this disposable preview DB (accepted). Raises
-    ValueError on failure; a create failure AFTER a successful delete is a CRITICAL, loudly-surfaced
-    error (the branch is left without its database until the next deploy)."""
-    print(f"  deleting stale-owned preview database {database_resource} (control plane)")
-    d = _run(["databricks", "postgres", "delete-database", database_resource, *auth_args],
+    re-create it fresh OWNED BY THE CURRENT app SP role (``spec.role``). DATA-LOSING for this
+    disposable preview DB (accepted).
+
+    The helper ITSELF re-derives + cross-validates the ONE canonical target (it does not trust the
+    caller): every destructive parameter — delete target, create PARENT, ``--database-id`` and the
+    Postgres name — comes from :func:`_canonical_recreate_target`, so delete and create can never
+    target different projects/branches and create can never land on a ``production``/other branch.
+    Raises ValueError if the target is inconsistent (nothing is deleted).
+
+    After a SUCCESSFUL delete, ANY create failure — nonzero return, exception, OR timeout — is a
+    loud CRITICAL (the branch may be left without its database), still raised so it is isolated by
+    the orchestrator rather than aborting unrelated deploy steps."""
+    target, reason = _canonical_recreate_target(slug, project_id, endpoint, database_resource,
+                                                pg_db_name, role_name)
+    if target is None:
+        raise ValueError(f"refusing to recreate the preview database: {reason}")
+    db_resource = target["database"]
+    print(f"  deleting stale-owned preview database {db_resource} (control plane)")
+    d = _run(["databricks", "postgres", "delete-database", db_resource, *auth_args],
              env, capture=True, timeout=LAKEBASE_CALL_TIMEOUT)
     if d.returncode and not any(s in (d.stdout + d.stderr).lower()
                                 for s in ("does not exist", "not found",
                                           "resource_does_not_exist", "no such")):
-        raise ValueError(f"could not delete stale preview database {database_resource}: "
+        raise ValueError(f"could not delete stale preview database {db_resource}: "
                          f"{(d.stderr or d.stdout).strip()[:160] or 'delete-database failed'}")
-    # delete-database waits for completion by default, so the database is gone here; a fresh create
-    # must succeed. Any failure (including an unexpected ALREADY_EXISTS) is a CRITICAL error — do NOT
-    # treat already-exists as success, or a still-stale database would be reported as recreated.
-    db_body = json.dumps({"spec": {"postgres_database": _pg_db_name(slug), "role": role_name}})
-    c = _run(["databricks", "postgres", "create-database", branch, "--database-id", database_id,
-              "--json", db_body, *auth_args], env, capture=True, timeout=LAKEBASE_CALL_TIMEOUT)
-    if c.returncode:
+    # The database is gone (delete-database waits for completion). From here ANY create failure —
+    # nonzero return, exception, or timeout — is CRITICAL: the branch may be left without its
+    # database. All create params are DERIVED from the canonical target.
+    db_body = json.dumps({"spec": {"postgres_database": target["pg_name"], "role": role_name}})
+    try:
+        c = _run(["databricks", "postgres", "create-database", target["branch"],
+                  "--database-id", target["database_id"], "--json", db_body, *auth_args],
+                 env, capture=True, timeout=LAKEBASE_CALL_TIMEOUT)
+        failed = bool(c.returncode)
+        detail = (c.stderr or c.stdout).strip()[:160] if failed else ""
+    except (ValueError, OSError) as exc:  # _run turns a timeout/hung call into ValueError
+        failed, detail = True, f"{type(exc).__name__}: {str(exc)[:160]}"
+    if failed:
         raise ValueError(
-            f"CRITICAL: deleted stale preview database {database_resource} but FAILED to recreate "
-            f"it ({(c.stderr or c.stdout).strip()[:160] or 'create-database failed'}); the per-PR "
-            "branch is left WITHOUT its database — re-run the deploy to recreate it before using "
-            "this preview.")
+            f"CRITICAL: preview database {target['pg_name']} was DELETED but recreation failed or "
+            f"is of uncertain completion ({detail or 'create-database failed'}) — the branch may be "
+            "left WITHOUT its database; re-run the deploy to recreate it before using this preview.")
 
 
-def _reconcile_preview_db_ownership(branch, database_resource, database_id, slug, role_name,
-                                    sp_client_id, endpoint, env, auth_args):
+def _reconcile_preview_db_ownership(database_resource, slug, project_id, role_name, sp_client_id,
+                                    endpoint, env, auth_args):
     """On a REUSED per-PR database, if the database is OWNED BY A STALE prior app SP, RECREATE it
     fresh (control plane) so it is owned by the CURRENT app SP and the app's start_history can create
     its schema+tables as owner -> history on.
 
-    SAFETY, in layers (so a delete can only ever target this slug's own per-PR database):
-      * ENDPOINT/BRANCH + DATABASE-RESOURCE + DB-NAME GUARDS — enforced by the pure decider AND
-        re-checked implicitly here; a ``production``/shared/dev/stg/prod or non-``gor-pr-<slug>``
-        target is impossible.
+    SAFETY, in layers:
+      * SINGLE CANONICAL TARGET — every destructive parameter (delete target, create parent/id/name)
+        is DERIVED from the one validated database resource, and the endpoint, resolved name, and
+        current-SP role must ALL agree on the SAME previews ``<project>`` + ``gor-pr-<slug>`` branch
+        (see _canonical_recreate_target). A project-A endpoint + project-B database, or a
+        ``production``/shared create branch, is unreachable — both the decider and the recreate
+        helper refuse before any delete.
       * REFUSE UNRESOLVED — a missing db name / owning role -> skip (never act on a guess).
-      * CONTROL-PLANE ONLY — the owner is read from ``get-database`` (status.role) and the recreate
-        is ``postgres delete-database`` + ``create-database``; no Postgres SQL / superuser needed.
+      * CONTROL-PLANE ONLY — owner read from ``get-database`` (status.role); recreate is
+        ``postgres delete-database`` + ``create-database``; no Postgres SQL / superuser needed.
       * FAIL-SAFE — recreate ONLY from a ``gor-<uuid>`` prior app SP owner; a human / superuser /
         unrecognized owner is logged and skipped (never deleted).
-      * FAILURE-ISOLATED — never raises; a failure leaves the reconcile undone and the deploy
-        proceeds (a delete-then-create failure is surfaced LOUDLY as CRITICAL).
+      * FAILURE-ISOLATED — never raises; a delete-then-create failure (incl. timeout/exception) is
+        surfaced LOUDLY as CRITICAL but still does not abort the deploy.
       * IDEMPOTENT — once the current SP owns the fresh database, a re-run is a no-op.
 
     FOLLOW-UP (out of scope here): scripts/post_deploy.py (real dev/stg/prod deploys) carries the
@@ -863,8 +906,8 @@ def _reconcile_preview_db_ownership(branch, database_resource, database_id, slug
             return
         pg_db_name = _postgres_database_name(database_resource, env, auth_args)
         owner_role = _db_owner_role(database_resource, env, auth_args)
-        action, reason = _stale_owner_recreate_decision(pg_db_name, slug, endpoint,
-                                                        database_resource, owner_role, role_name)
+        action, reason, _target = _stale_owner_recreate_decision(
+            slug, project_id, endpoint, database_resource, pg_db_name, owner_role, role_name)
         if action == "noop":
             print("  Lakebase per-PR database already owned by the current app SP; "
                   "no recreate needed")
@@ -874,8 +917,8 @@ def _reconcile_preview_db_ownership(branch, database_resource, database_id, slug
             return
         print(f"  recreating stale-owned preview database {pg_db_name} ({reason}); "
               "prior preview history discarded")
-        _recreate_preview_database(branch, database_resource, database_id, slug, role_name,
-                                   env, auth_args)
+        _recreate_preview_database(slug, project_id, endpoint, database_resource, pg_db_name,
+                                   role_name, env, auth_args)
         print(f"  recreated preview database {pg_db_name} owned by the current app SP "
               "(history will initialize on app start)")
     except Exception as exc:  # noqa: BLE001 — a recreate failure must never abort the deploy

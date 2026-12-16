@@ -1692,99 +1692,112 @@ def test_destroy_finds_orphan_warehouse_by_name_when_app_gone(monkeypatch):
 # FIX 1 — reused-branch stale-owner RECREATE (the "History is off" fix)
 # ============================================================================================
 #
-# In-Postgres ownership reassignment is unexecutable under the real Lakebase privilege model
-# (deploying user is not a superuser, not a member of the prior SP role, cannot SET ROLE
-# databricks_superuser). So a STALE-owned per-PR database is RECREATED via the control plane.
+# In-Postgres ownership reassignment is unexecutable under the real Lakebase privilege model, so a
+# STALE-owned per-PR database is RECREATED via the control plane. EVERY destructive parameter is
+# derived from ONE canonical validated database resource, with all components cross-checked.
 
-# Service-principal client-id UUIDs and their gor-<uuid> Postgres role RESOURCES on the gor-pr-159
-# branch. CUR = the CURRENT app SP; OLD = a PRIOR app SP that still owns a reused branch.
+_PROJ = "gor-previews"
 _CUR_SP = "11111111-1111-1111-1111-111111111111"
 _OLD_SP = "22222222-2222-2222-2222-222222222222"
 _BR_159 = "projects/gor-previews/branches/gor-pr-159"
 _EP_159 = _BR_159 + "/endpoints/primary"
 _DB_159 = _BR_159 + "/databases/gor-pr-159"
-_EP_PROD = "projects/gor-previews/branches/production/endpoints/primary"
 _ROLE_CUR = _BR_159 + "/roles/gor-" + _CUR_SP
 _ROLE_OLD = _BR_159 + "/roles/gor-" + _OLD_SP
+# Production / cross-project paths that MUST be refused before any delete.
+_EP_PROD = "projects/gor-previews/branches/production/endpoints/primary"
+_DB_PROD = "projects/gor-previews/branches/production/databases/gor-pr-159"
+_DB_OTHER_PROJ = "projects/other-project/branches/gor-pr-159/databases/gor-pr-159"
+_EP_OTHER_PROJ = "projects/other-project/branches/gor-pr-159/endpoints/primary"
 
 
 def _cp(cmd, rc=0, out="", err=""):
     return subprocess.CompletedProcess(cmd, rc, stdout=out, stderr=err)
 
 
+# ---- single canonical target (the cross-component binding) --------------------------------
+
+def test_canonical_target_derives_everything_from_the_database_resource():
+    """All destructive params are DERIVED from the one validated database resource — never taken
+    from separate inputs."""
+    target, reason = preview._canonical_recreate_target(
+        "159", _PROJ, _EP_159, _DB_159, "gor_pr_159", _ROLE_CUR)
+    assert reason is None
+    assert target == {"project": "gor-previews", "branch": _BR_159, "database": _DB_159,
+                      "database_id": "gor-pr-159", "pg_name": "gor_pr_159"}
+
+
+@pytest.mark.parametrize("kwargs, needle", [
+    # endpoint in project A (gor-previews) but database in project B -> project guard
+    (dict(endpoint=_EP_159, database_resource=_DB_OTHER_PROJ), "project"),
+    # database in gor-previews but endpoint in another project -> cross-component
+    (dict(endpoint=_EP_OTHER_PROJ, database_resource=_DB_159), "cross-component"),
+    # production branch in the database resource -> resource guard (never a production delete)
+    (dict(endpoint=_EP_159, database_resource=_DB_PROD), "resource guard"),
+    # production endpoint with a valid gor-pr-159 database -> cross-component (branch mismatch)
+    (dict(endpoint=_EP_PROD, database_resource=_DB_159), "cross-component"),
+])
+def test_canonical_target_rejects_cross_component_inconsistency(kwargs, needle):
+    target, reason = preview._canonical_recreate_target(
+        "159", _PROJ, kwargs["endpoint"], kwargs["database_resource"], "gor_pr_159", _ROLE_CUR)
+    assert target is None and needle in reason
+
+
+def test_canonical_target_rejects_name_and_role_mismatch():
+    # resolved Postgres name not gor_pr_159 -> name guard
+    t, r = preview._canonical_recreate_target("159", _PROJ, _EP_159, _DB_159, "databricks_postgres", _ROLE_CUR)
+    assert t is None and "name guard" in r
+    # current-SP role on a different branch -> cross-component
+    bad_role = "projects/gor-previews/branches/production/roles/gor-" + _CUR_SP
+    t, r = preview._canonical_recreate_target("159", _PROJ, _EP_159, _DB_159, "gor_pr_159", bad_role)
+    assert t is None and "cross-component" in r
+
+
 # ---- pure decider -------------------------------------------------------------------------
 
 def test_recreate_decision_recreate_on_stale_prior_sp():
-    """A per-PR database owned by a PRIOR app SP role (gor-<uuid> != current) -> recreate."""
-    action, reason = preview._stale_owner_recreate_decision(
-        "gor_pr_159", "159", _EP_159, _DB_159, _ROLE_OLD, _ROLE_CUR)
-    assert action == "recreate"
-    assert "prior app SP" in reason
+    action, reason, target = preview._stale_owner_recreate_decision(
+        "159", _PROJ, _EP_159, _DB_159, "gor_pr_159", _ROLE_OLD, _ROLE_CUR)
+    assert action == "recreate" and "prior app SP" in reason
+    assert target["branch"] == _BR_159 and target["database"] == _DB_159
 
 
 def test_recreate_decision_noop_when_current_owns():
-    """Already owned by the current app SP -> no-op (idempotent; the fresh-create case)."""
-    action, _ = preview._stale_owner_recreate_decision(
-        "gor_pr_159", "159", _EP_159, _DB_159, _ROLE_CUR, _ROLE_CUR)
-    assert action == "noop"
+    action, _reason, target = preview._stale_owner_recreate_decision(
+        "159", _PROJ, _EP_159, _DB_159, "gor_pr_159", _ROLE_CUR, _ROLE_CUR)
+    assert action == "noop" and target is None
 
 
 def test_recreate_decision_fail_safe_on_non_sp_owner():
-    """FAIL SAFE: an owner whose role id is NOT gor-<uuid> (a human, databricks_superuser) is never
-    recreated-from — skip, and the role is redacted (no principal leak)."""
     for tail in ("ralph.laite@example.com", "databricks_superuser"):
         owner = _BR_159 + "/roles/" + tail
-        action, reason = preview._stale_owner_recreate_decision(
-            "gor_pr_159", "159", _EP_159, _DB_159, owner, _ROLE_CUR)
-        assert action == "skip" and "fail safe" in reason
+        action, reason, target = preview._stale_owner_recreate_decision(
+            "159", _PROJ, _EP_159, _DB_159, "gor_pr_159", owner, _ROLE_CUR)
+        assert action == "skip" and "fail safe" in reason and target is None
         assert "ralph.laite@example.com" not in reason
 
 
 def test_recreate_decision_rejects_production_endpoint():
-    """BRANCH GUARD: a production endpoint is refused even when the DB name/resource look like this
-    slug's gor_pr_159 — the exact dangerous combination from the live run."""
-    action, reason = preview._stale_owner_recreate_decision(
-        "gor_pr_159", "159", _EP_PROD, _DB_159, _ROLE_OLD, _ROLE_CUR)
-    assert action == "skip" and "branch guard" in reason
-
-
-@pytest.mark.parametrize("database_resource", [
-    "projects/gor-previews/branches/production/databases/gor-pr-159",      # wrong branch
-    "projects/gor-previews/branches/gor-pr-159/databases/databricks-postgres",  # wrong db id
-    "projects/gor-previews/branches/gor-pr-158/databases/gor-pr-158",      # another preview
-])
-def test_recreate_decision_rejects_foreign_database_resource(database_resource):
-    """RESOURCE GUARD on the DELETE target: only this slug's gor-pr-<slug>/databases/gor-pr-<slug>
-    is ever eligible — never the shared project, production, or another preview's database."""
-    action, reason = preview._stale_owner_recreate_decision(
-        "gor_pr_159", "159", _EP_159, database_resource, _ROLE_OLD, _ROLE_CUR)
-    assert action == "skip" and "resource guard" in reason
-
-
-def test_recreate_decision_prefix_guard_on_db_name():
-    """Even with a valid per-PR endpoint + resource, a resolved Postgres name that is not
-    gor_pr_<slug> -> skip (prefix guard)."""
-    action, reason = preview._stale_owner_recreate_decision(
-        "databricks_postgres", "159", _EP_159, _DB_159, _ROLE_OLD, _ROLE_CUR)
-    assert action == "skip" and "prefix guard" in reason
+    action, reason, target = preview._stale_owner_recreate_decision(
+        "159", _PROJ, _EP_PROD, _DB_159, "gor_pr_159", _ROLE_OLD, _ROLE_CUR)
+    assert action == "skip" and "cross-component" in reason and target is None
 
 
 def test_recreate_decision_refuses_unresolved_db_name():
-    action, reason = preview._stale_owner_recreate_decision(
-        "", "159", _EP_159, _DB_159, _ROLE_OLD, _ROLE_CUR)
-    assert action == "skip" and "assumed target" in reason
+    action, reason, _t = preview._stale_owner_recreate_decision(
+        "159", _PROJ, _EP_159, _DB_159, "", _ROLE_OLD, _ROLE_CUR)
+    assert action == "skip" and "name guard" in reason
 
 
 def test_recreate_decision_refuses_unresolved_owner():
-    action, reason = preview._stale_owner_recreate_decision(
-        "gor_pr_159", "159", _EP_159, _DB_159, "", _ROLE_CUR)
+    action, reason, _t = preview._stale_owner_recreate_decision(
+        "159", _PROJ, _EP_159, _DB_159, "gor_pr_159", "", _ROLE_CUR)
     assert action == "skip" and "owning role" in reason
 
 
 # ---- control-plane owner read + recreate --------------------------------------------------
 
 def test_db_owner_role_reads_status_then_spec(monkeypatch):
-    """The owning role is read from the control plane (get-database status.role, else spec.role)."""
     def run(cmd, **kw):
         if cmd[:3] == ["databricks", "postgres", "get-database"]:
             return _cp(cmd, 0, json.dumps({"spec": {"role": _ROLE_OLD}}))  # no status.role present
@@ -1793,111 +1806,157 @@ def test_db_owner_role_reads_status_then_spec(monkeypatch):
     assert preview._db_owner_role(_DB_159, {}, []) == _ROLE_OLD
 
 
-def _owner_run(role, *, delete_rc=0, create_rc=0, create_err=""):
-    """A fake subprocess.run: get-database returns gor_pr_159 owned by `role`; delete/create return
-    the given rcs. Records all calls."""
+def _owner_run(role, *, delete_rc=0, create_rc=0, create_err="", create_raise=None,
+               db_resource=_DB_159, pg_name="gor_pr_159"):
+    """Fake subprocess.run: get-database(db_resource) -> pg_name owned by `role`; delete/create per
+    args (create_raise simulates a timeout/exception). Records all calls."""
     calls = []
 
     def run(cmd, **kw):
         calls.append(cmd)
         if cmd[:3] == ["databricks", "postgres", "get-database"]:
-            return _cp(cmd, 0, json.dumps({"status": {"postgres_database": "gor_pr_159", "role": role}}))
+            return _cp(cmd, 0, json.dumps({"status": {"postgres_database": pg_name, "role": role}}))
         if cmd[:3] == ["databricks", "postgres", "delete-database"]:
             return _cp(cmd, delete_rc, "", "" if delete_rc == 0 else "delete failed")
         if cmd[:3] == ["databricks", "postgres", "create-database"]:
+            if create_raise is not None:
+                raise create_raise
             return _cp(cmd, create_rc, "", create_err)
         return _cp(cmd, 0, "")
     return run, calls
 
 
+def _reconcile(**over):
+    """Call the orchestrator with the canonical gor-pr-159 args, overridable per-test."""
+    args = dict(database_resource=_DB_159, slug="159", project_id=_PROJ, role_name=_ROLE_CUR,
+                sp_client_id="sp-abc-123", endpoint=_EP_159, env={}, auth_args=[])
+    args.update(over)
+    preview._reconcile_preview_db_ownership(
+        args["database_resource"], args["slug"], args["project_id"], args["role_name"],
+        args["sp_client_id"], args["endpoint"], args["env"], args["auth_args"])
+
+
 def test_reconcile_recreates_stale_db_via_control_plane(monkeypatch):
-    """A stale prior-SP-owned database is RECREATED via the exact control-plane delete+create
-    (delete the gor-pr-159 database, then create it owned by the CURRENT SP role) — NEVER a SQL
-    DROP/ALTER, and only the gor-pr-159 target."""
+    """A stale prior-SP-owned DB is recreated via the exact control-plane delete+create — delete the
+    gor-pr-159 database, then create with PARENT + --database-id + name all DERIVED from that same
+    resource and owned by the CURRENT SP role. NEVER a SQL DROP/ALTER."""
     run, calls = _owner_run(_ROLE_OLD)
     monkeypatch.setattr(preview.subprocess, "run", run)
-    preview._reconcile_preview_db_ownership(
-        _BR_159, _DB_159, "gor-pr-159", "159", _ROLE_CUR, _CUR_SP, _EP_159, {}, [])
+    _reconcile()
     delete = next(c for c in calls if c[:3] == ["databricks", "postgres", "delete-database"])
     assert delete == ["databricks", "postgres", "delete-database", _DB_159]
     create = next(c for c in calls if c[:3] == ["databricks", "postgres", "create-database"])
-    assert create[3] == _BR_159
+    assert create[3] == _BR_159                                   # PARENT derived from the resource
     assert create[create.index("--database-id") + 1] == "gor-pr-159"
     assert json.loads(create[create.index("--json") + 1]) == {
         "spec": {"postgres_database": "gor_pr_159", "role": _ROLE_CUR}}
-    # delete precedes create
     i_del = next(i for i, c in enumerate(calls) if c[:3] == ["databricks", "postgres", "delete-database"])
     i_cre = next(i for i, c in enumerate(calls) if c[:3] == ["databricks", "postgres", "create-database"])
     assert i_del < i_cre
-    # control-plane ONLY: no Postgres SQL anywhere (no DROP/ALTER/REASSIGN/OWNER)
     joined = " ".join(" ".join(c) for c in calls).upper()
     assert "DROP" not in joined and "ALTER" not in joined
     assert "REASSIGN" not in joined and "OWNER TO" not in joined
 
 
 def test_reconcile_noop_when_current_sp_already_owns(monkeypatch):
-    """Idempotent: when the current SP already owns the fresh database, no delete/create happens."""
     run, calls = _owner_run(_ROLE_CUR)
     monkeypatch.setattr(preview.subprocess, "run", run)
-    preview._reconcile_preview_db_ownership(
-        _BR_159, _DB_159, "gor-pr-159", "159", _ROLE_CUR, _CUR_SP, _EP_159, {}, [])
+    _reconcile()
     assert all(c[:3] != ["databricks", "postgres", "delete-database"] for c in calls)
     assert all(c[:3] != ["databricks", "postgres", "create-database"] for c in calls)
 
 
 def test_reconcile_fail_safe_skips_delete_on_non_sp_owner(monkeypatch, capsys):
-    """FAIL SAFE: a database owned by a non-app-SP role (databricks_superuser) is NEVER deleted."""
     run, calls = _owner_run(_BR_159 + "/roles/databricks_superuser")
     monkeypatch.setattr(preview.subprocess, "run", run)
-    preview._reconcile_preview_db_ownership(
-        _BR_159, _DB_159, "gor-pr-159", "159", _ROLE_CUR, _CUR_SP, _EP_159, {}, [])
+    _reconcile()
     assert all(c[:3] != ["databricks", "postgres", "delete-database"] for c in calls)
     assert "fail safe" in capsys.readouterr().out
 
 
+def test_reconcile_aborts_cross_project_endpoint_vs_database(monkeypatch, capsys):
+    """codex attack (i): a valid endpoint in gor-previews + a same-slug database in ANOTHER project
+    must ABORT before any delete (project guard)."""
+    run, calls = _owner_run(_ROLE_OLD, db_resource=_DB_OTHER_PROJ)
+    monkeypatch.setattr(preview.subprocess, "run", run)
+    _reconcile(database_resource=_DB_OTHER_PROJ)   # endpoint stays _EP_159 in gor-previews
+    assert all(c[:3] != ["databricks", "postgres", "delete-database"] for c in calls)
+    assert all(c[:3] != ["databricks", "postgres", "create-database"] for c in calls)
+    assert "project" in capsys.readouterr().out
+
+
+def test_reconcile_aborts_production_branch_database(monkeypatch, capsys):
+    """codex attack (ii): a production-branch database (or any non-gor-pr-<slug>) is refused — no
+    delete, no create — and create can only ever be DERIVED onto the gor-pr-<slug> branch."""
+    run, calls = _owner_run(_ROLE_OLD, db_resource=_DB_PROD)
+    monkeypatch.setattr(preview.subprocess, "run", run)
+    _reconcile(database_resource=_DB_PROD)
+    assert all(c[:3] != ["databricks", "postgres", "delete-database"] for c in calls)
+    assert all(c[:3] != ["databricks", "postgres", "create-database"] for c in calls)
+    assert "resource guard" in capsys.readouterr().out
+
+
 def test_reconcile_rejects_production_endpoint_no_delete(monkeypatch, capsys):
-    """BRANCH GUARD at the orchestrator: a production endpoint (even with a gor_pr_159 DB) -> no
-    delete."""
     run, calls = _owner_run(_ROLE_OLD)
     monkeypatch.setattr(preview.subprocess, "run", run)
-    preview._reconcile_preview_db_ownership(
-        _BR_159, _DB_159, "gor-pr-159", "159", _ROLE_CUR, _CUR_SP, _EP_PROD, {}, [])
+    _reconcile(endpoint=_EP_PROD)
     assert all(c[:3] != ["databricks", "postgres", "delete-database"] for c in calls)
-    assert "branch guard" in capsys.readouterr().out
+    assert "cross-component" in capsys.readouterr().out
 
 
 def test_reconcile_refuses_unresolved_db_name_no_delete(monkeypatch, capsys):
-    """REFUSE UNRESOLVED: if get-database can't resolve the db name, never delete (no guessed
-    target)."""
-    def run(cmd, **kw):
-        if cmd[:3] == ["databricks", "postgres", "get-database"]:
-            return _cp(cmd, 1, "")
-        return _cp(cmd, 0, "")
     calls = []
-    orig = run
-    def rec(cmd, **kw):
+
+    def run(cmd, **kw):
         calls.append(cmd)
-        return orig(cmd, **kw)
-    monkeypatch.setattr(preview.subprocess, "run", rec)
-    preview._reconcile_preview_db_ownership(
-        _BR_159, _DB_159, "gor-pr-159", "159", _ROLE_CUR, _CUR_SP, _EP_159, {}, [])
-    assert all(c[:3] != ["databricks", "postgres", "delete-database"] for c in calls)
-    assert "assumed target" in capsys.readouterr().out
-
-
-def test_reconcile_delete_succeeds_create_fails_surfaces_critical(monkeypatch, capsys):
-    """If the delete succeeds but the recreate FAILS, surface a loud CRITICAL error (the branch is
-    left without its database) — but still never abort the deploy (failure-isolated)."""
-    run, calls = _owner_run(_ROLE_OLD, create_rc=1, create_err="quota exceeded")
+        if cmd[:3] == ["databricks", "postgres", "get-database"]:
+            return _cp(cmd, 1, "")   # name + owner unresolved
+        return _cp(cmd, 0, "")
     monkeypatch.setattr(preview.subprocess, "run", run)
-    preview._reconcile_preview_db_ownership(  # must NOT raise
-        _BR_159, _DB_159, "gor-pr-159", "159", _ROLE_CUR, _CUR_SP, _EP_159, {}, [])
+    _reconcile()
+    assert all(c[:3] != ["databricks", "postgres", "delete-database"] for c in calls)
+    assert "name guard" in capsys.readouterr().out
+
+
+def test_recreate_helper_itself_refuses_inconsistent_target(monkeypatch):
+    """The recreate helper re-derives + re-validates independently: called directly with a
+    production-branch database it raises and does NOT delete (does not trust the caller)."""
+    calls = []
+    monkeypatch.setattr(preview.subprocess, "run", lambda cmd, **kw: calls.append(cmd) or _cp(cmd, 0, ""))
+    with pytest.raises(ValueError, match="refusing to recreate"):
+        preview._recreate_preview_database("159", _PROJ, _EP_159, _DB_PROD, "gor_pr_159", _ROLE_CUR, {}, [])
+    assert all(c[:3] != ["databricks", "postgres", "delete-database"] for c in calls)
+
+
+def test_reconcile_delete_succeeds_create_fails_returncode_critical(monkeypatch, capsys):
+    run, _calls = _owner_run(_ROLE_OLD, create_rc=1, create_err="quota exceeded")
+    monkeypatch.setattr(preview.subprocess, "run", run)
+    _reconcile()   # must NOT raise
     out = capsys.readouterr().out
     assert "CRITICAL" in out and "WITHOUT its database" in out
 
 
+def test_reconcile_delete_succeeds_create_raises_exception_critical(monkeypatch, capsys):
+    """FIX B: a create that RAISES (not just nonzero) after a successful delete is still CRITICAL."""
+    run, _calls = _owner_run(_ROLE_OLD, create_raise=OSError("exec failed"))
+    monkeypatch.setattr(preview.subprocess, "run", run)
+    _reconcile()   # must NOT raise
+    out = capsys.readouterr().out
+    assert "CRITICAL" in out and "WITHOUT its database" in out
+
+
+def test_reconcile_delete_succeeds_create_times_out_critical(monkeypatch, capsys):
+    """FIX B: a create that TIMES OUT after a successful delete is still CRITICAL (not a generic
+    warning)."""
+    run, _calls = _owner_run(_ROLE_OLD,
+                             create_raise=subprocess.TimeoutExpired(["create"], 1))
+    monkeypatch.setattr(preview.subprocess, "run", run)
+    _reconcile()   # must NOT raise
+    out = capsys.readouterr().out
+    assert "CRITICAL" in out and ("uncertain completion" in out or "WITHOUT its database" in out)
+
+
 def test_reconcile_delete_tolerates_already_gone_then_creates(monkeypatch):
-    """A delete that reports the database already gone is tolerated; the create still runs."""
     def run(cmd, **kw):
         if cmd[:3] == ["databricks", "postgres", "get-database"]:
             return _cp(cmd, 0, json.dumps({"status": {"postgres_database": "gor_pr_159", "role": _ROLE_OLD}}))
@@ -1905,18 +1964,16 @@ def test_reconcile_delete_tolerates_already_gone_then_creates(monkeypatch):
             return _cp(cmd, 1, "", "RESOURCE_DOES_NOT_EXIST: database does not exist")
         return _cp(cmd, 0, "")
     calls = []
+
     def rec(cmd, **kw):
         calls.append(cmd)
         return run(cmd, **kw)
     monkeypatch.setattr(preview.subprocess, "run", rec)
-    preview._reconcile_preview_db_ownership(
-        _BR_159, _DB_159, "gor-pr-159", "159", _ROLE_CUR, _CUR_SP, _EP_159, {}, [])
+    _reconcile()
     assert any(c[:3] == ["databricks", "postgres", "create-database"] for c in calls)
 
 
 def test_reconcile_not_triggered_on_fresh_database(monkeypatch):
-    """A FRESH per-PR database (created owned by this SP) needs no recreate — the orchestrator is
-    not invoked during provisioning on a brand-new branch."""
     recorded = []
     monkeypatch.setattr(preview, "_reconcile_preview_db_ownership",
                         lambda *a, **k: recorded.append(a))
@@ -1926,8 +1983,8 @@ def test_reconcile_not_triggered_on_fresh_database(monkeypatch):
 
 
 def test_reconcile_triggered_on_reused_database(monkeypatch):
-    """A REUSED per-PR database invokes the orchestrator with the branch, database resource +id, the
-    current SP role resource, and the per-PR endpoint (for the guards)."""
+    """A REUSED per-PR database invokes the orchestrator with (database_resource, slug, project_id,
+    role_name, sp_client_id, endpoint) — the database resource + project are the source of truth."""
     recorded = []
     monkeypatch.setattr(preview, "_reconcile_preview_db_ownership",
                         lambda *a, **k: recorded.append(a))
@@ -1935,12 +1992,10 @@ def test_reconcile_triggered_on_reused_database(monkeypatch):
           lb_existing=("get-project", "get-branch", "get-endpoint", "get-role", "get-database"))
     preview.main(["deploy", "--pr", "159"])
     assert len(recorded) == 1
-    branch, database_resource, database_id, slug = recorded[0][:4]
-    role_name, sp_client_id, endpoint = recorded[0][4:7]
-    assert branch == _BR_159
+    database_resource, slug, project_id, role_name, sp_client_id, endpoint = recorded[0][:6]
     assert database_resource == _DB_159
-    assert database_id == "gor-pr-159"
     assert slug == "159"
+    assert project_id == _PROJ
     assert role_name == "projects/gor-previews/branches/gor-pr-159/roles/gor-sp-abc-123"
     assert sp_client_id == "sp-abc-123"
     assert endpoint == _EP_159
