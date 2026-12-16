@@ -95,6 +95,32 @@ SP_ID_TIMEOUT = int(os.environ.get("PREVIEW_SP_ID_TIMEOUT", "180"))
 # Values that opt a preview OUT of Lakebase (PREVIEW_LAKEBASE=…); anything else = on.
 _LAKEBASE_OFF_VALUES = {"off", "false", "0", "no", "none", "disable", "disabled"}
 
+# --- Reused-branch ownership reconcile (the "History is off" fix) -------------------------
+# A per-PR Lakebase branch is REUSED across previews, so on a redeploy under a NEW app service
+# principal the database `gor_pr_<slug>` and its `genie_ontology_readiness` schema can still be
+# OWNED BY A PRIOR app SP. The new SP has only CONNECT/CREATE on the database, so its startup
+# `CREATE TABLE ... IN genie_ontology_readiness` is denied (Postgres 42501) and the app degrades
+# to "History is off". On a reused database preview.py therefore reconciles ownership to the
+# CURRENT app SP (REASSIGN OWNED + ALTER DATABASE OWNER) BEFORE the app starts, over a brief
+# superuser connection opened AS THE DEPLOYING USER (the previews-project owner / databricks_superuser)
+# — the SAME connection mechanism post_deploy.py uses (asyncpg + a token minted on the endpoint via
+# `postgres generate-database-credential`). Mirrored natively here rather than imported (post_deploy
+# reads globals at import and uses a different subprocess wrapper, which would defeat the mockable
+# `_run` seam the preview tests rely on).
+#
+# The history schema whose ownership is reconciled (mirrors app/server/history_schema.py).
+PREVIEW_HISTORY_SCHEMA = "genie_ontology_readiness"
+# TLS for the brief superuser connection (mirrors post_deploy.py / lakebase_client.py). `require`
+# encrypts but verifies nothing; verify-full builds an SSLContext from a trusted CA bundle.
+PREVIEW_LAKEBASE_SSL_MODE = os.environ.get("PREVIEW_LAKEBASE_SSL_MODE", "verify-full")
+# An app SP's Postgres role login name is the RAW service-principal client-id UUID (set as
+# `postgres_role` in _ensure_sp_postgres_role; also the app's resolve_lakebase_user fallback). This
+# matches that UUID shape and is the ONLY owner preview.py will REASSIGN from: any owner that is NOT
+# a UUID (a human user email, databricks_superuser, or another built-in) is treated as NOT a prior
+# app SP and is left untouched (fail safe) — preview.py never wrests ownership from a human/superuser.
+_SP_ROLE_UUID_RE = re.compile(r"\A[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+                              r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z")
+
 # --- Per-PR dedicated SQL warehouse ------------------------------------------------------
 # Each preview owns a DEDICATED serverless SQL warehouse named gor-pr-<slug> (the same name as
 # the app), created-or-reused on deploy and reaped on destroy — so a preview never borrows (and
@@ -547,7 +573,7 @@ def _pg_db_name(slug):
 
 
 def _provision_preview_lakebase(project_id, slug, sp_client_id, env, auth_args, *,
-                                source_branch_id, ttl):
+                                source_branch_id, ttl, user_email=""):
     """Create-or-reuse the dedicated project, the per-PR branch (copy-on-write off the source
     branch), its read-write endpoint, the app SP's OWNING Postgres role, and the database. Returns
     the attach destination ``{"branch", "database", "endpoint"}``; raises ValueError on a hard
@@ -588,10 +614,21 @@ def _provision_preview_lakebase(project_id, slug, sp_client_id, env, auth_args, 
     #    ("Field 'database.spec.role' is required ..."). The resource id stays hyphenated
     #    (gor-pr-<slug>); the Postgres name is gor_pr_<slug>; the app resolves the underscore name
     #    from the attached resource at runtime (databricks-postgres trap handled there).
+    # Whether the per-PR database already exists BEFORE this ensure: a reused branch's database is
+    # the case that needs an ownership reconcile (it may still be owned by a PRIOR app SP).
+    db_existed = _pg_get_json("get-database", database, env, auth_args) is not None
     db_body = json.dumps({"spec": {"postgres_database": _pg_db_name(slug), "role": role_name}})
     _pg_ensure("get-database", database,
                ["create-database", branch, "--database-id", branch_id, "--json", db_body],
                env, auth_args, "Lakebase database")
+    # REUSED database: its `genie_ontology_readiness` schema (and the database itself) may be OWNED
+    # BY A PRIOR app SP, so THIS (new) SP would be denied CREATE TABLE and the preview would show
+    # "History is off". Reconcile ownership to the current SP BEFORE compute starts. On a FRESH
+    # create (just made OWNED BY this SP via spec.role) there is nothing to reconcile, so this is
+    # skipped. Scoped strictly to this gor_pr_<slug> database, fail-safe, and failure-isolated.
+    if db_existed:
+        _reconcile_preview_db_ownership(endpoint, database, slug, sp_client_id, user_email,
+                                        env, auth_args)
     # Diagnostic ONLY (never rendered): surface the resolved underscore Postgres name so the
     # live operator can see the databricks-postgres trap is handled by runtime resolution.
     pg_name = _postgres_database_name(database, env, auth_args)
@@ -665,6 +702,199 @@ def _ensure_sp_postgres_role(branch, sp_client_id, env, auth_args):
         raise ValueError(f"could not create the SP Postgres role: "
                          f"{(r.stderr or r.stdout).strip()[:160] or 'create-role failed'}")
     return name
+
+
+def _endpoint_host(endpoint, env, auth_args):
+    """The host of an Autoscaling compute endpoint (``get-endpoint … .status.hosts.host``), or ""
+    if it cannot be read. Mirrors post_deploy._endpoint_host."""
+    ep = _pg_get_json("get-endpoint", endpoint, env, auth_args)
+    if ep:
+        return (((ep.get("status") or {}).get("hosts") or {}).get("host")) or ""
+    return ""
+
+
+def _pg_generate_credential(endpoint, env, auth_args):
+    """A short-lived OAuth token for the Autoscaling endpoint, minted via
+    ``postgres generate-database-credential`` (mirrors post_deploy._credential_autoscaling). "" on
+    any failure — the caller then skips the ownership reconcile (fail safe)."""
+    r = _run(["databricks", "postgres", "generate-database-credential", endpoint, *auth_args,
+              "--output", "json"], env, capture=True, timeout=LAKEBASE_CALL_TIMEOUT)
+    if r.returncode:
+        return ""
+    try:
+        parsed = json.loads(r.stdout) if r.stdout.strip() else {}
+    except (ValueError, TypeError):
+        return ""
+    return (parsed.get("token") or "") if isinstance(parsed, dict) else ""
+
+
+def _lakebase_ssl():
+    """The asyncpg ``ssl`` arg for PREVIEW_LAKEBASE_SSL_MODE (mirrors post_deploy._lakebase_ssl):
+    verify-ca / verify-full build an SSLContext from a trusted CA bundle (the Lakebase endpoint is
+    publicly signed); any other mode passes through as the plain string."""
+    import ssl
+    mode = (PREVIEW_LAKEBASE_SSL_MODE or "").lower()
+    if mode not in ("verify-ca", "verify-full"):
+        return PREVIEW_LAKEBASE_SSL_MODE
+    try:
+        import certifi
+        ctx = ssl.create_default_context(cafile=certifi.where())
+    except Exception:
+        ctx = ssl.create_default_context()
+    if mode == "verify-ca":
+        ctx.check_hostname = False
+    return ctx
+
+
+def _looks_like_app_sp_role(role):
+    """True only when ``role`` is a service-principal client-id UUID — the ONLY owner preview.py
+    will REASSIGN from. Fail-safe: a human user email, databricks_superuser, or any non-UUID role
+    is NOT recognized as a prior app SP and is never reassigned."""
+    return bool(role and _SP_ROLE_UUID_RE.match(role.strip()))
+
+
+def _redact_role(role):
+    """A redaction-safe rendering of a Postgres role for logs: an SP UUID shows only its prefix;
+    any other role (e.g. a human email) is fully masked, so the log never leaks a principal."""
+    role = (role or "").strip()
+    if not role:
+        return "<none>"
+    if _SP_ROLE_UUID_RE.match(role):
+        return role[:8] + "…"
+    return "<redacted-non-sp-role>"
+
+
+def _owner_reconcile_statements(pg_db_name, slug, db_owner, schema_owner, current_role):
+    """PURE planner: the SQL to reconcile ownership of the per-PR database + its history schema to
+    ``current_role`` (the current app SP's Postgres role), plus a list of human-readable skip
+    reasons. All three safety properties are enforced HERE so the I/O path cannot run a stray
+    statement:
+
+      * PREFIX GUARD — returns NO statements unless ``pg_db_name`` is EXACTLY this slug's
+        ``gor_pr_<slug>`` database (so the reconcile can only ever touch the per-PR database).
+      * FAIL-SAFE on unknown owners — only REASSIGN from an owner that is a prior app SP (a UUID);
+        a human/superuser owner is recorded as a skip and left untouched.
+      * IDEMPOTENT — when the database and schema are already owned by ``current_role`` (or the
+        schema is absent), returns no statements.
+
+    Returns ``(statements, skips)``."""
+    skips = []
+    expected = _pg_db_name(slug)
+    if pg_db_name != expected:
+        return [], [f"resolved database '{pg_db_name}' is not this preview's '{expected}' — "
+                    "refusing to touch ownership (prefix guard)"]
+    if not current_role:
+        return [], ["the current app SP Postgres role is unknown — skipping ownership reconcile"]
+    statements = []
+    reassigned = set()
+    for label, owner in (("database", db_owner), (f"schema {PREVIEW_HISTORY_SCHEMA}", schema_owner)):
+        owner = (owner or "").strip()
+        if not owner or owner == current_role:
+            continue
+        if not _looks_like_app_sp_role(owner):
+            skips.append(f"{label} is owned by {_redact_role(owner)}, which is NOT a prior app "
+                         "service principal — leaving ownership unchanged (fail safe)")
+            continue
+        if owner not in reassigned:
+            # REASSIGN OWNED reassigns the schema AND all its tables/sequences (and any public-schema
+            # objects) owned by this prior SP, in one statement; data is preserved, never dropped.
+            statements.append(f'REASSIGN OWNED BY "{owner}" TO "{current_role}"')
+            reassigned.add(owner)
+    # The database itself: ALTER DATABASE OWNER is the authoritative owner change (only when the db
+    # is currently owned by a recognized prior app SP).
+    dbo = (db_owner or "").strip()
+    if dbo and dbo != current_role and _looks_like_app_sp_role(dbo):
+        statements.append(f'ALTER DATABASE "{pg_db_name}" OWNER TO "{current_role}"')
+    return statements, skips
+
+
+def _apply_owner_reconcile_sql(host, pg_db_name, user, token, slug, current_role):
+    """Open the brief superuser connection (asyncpg, as the deploying user) to ``pg_db_name``,
+    detect the current owners of the database and the ``genie_ontology_readiness`` schema, and run
+    the reconcile plan from :func:`_owner_reconcile_statements`. Separated from the orchestrator so
+    tests can stub the actual DB round-trip. Raises on a connection/SQL failure; the orchestrator
+    isolates it."""
+    import asyncio
+
+    async def _go():
+        import asyncpg
+        conn = await asyncpg.connect(host=host, port=5432, database=pg_db_name, user=user,
+                                     password=token, ssl=_lakebase_ssl(),
+                                     timeout=LAKEBASE_CALL_TIMEOUT)
+        try:
+            db_owner = await conn.fetchval(
+                "SELECT pg_catalog.pg_get_userbyid(datdba) FROM pg_catalog.pg_database "
+                "WHERE datname = current_database()")
+            schema_owner = await conn.fetchval(
+                "SELECT pg_catalog.pg_get_userbyid(nspowner) FROM pg_catalog.pg_namespace "
+                "WHERE nspname = $1", PREVIEW_HISTORY_SCHEMA)
+            statements, skips = _owner_reconcile_statements(pg_db_name, slug, db_owner,
+                                                            schema_owner, current_role)
+            for reason in skips:
+                print(f"  (owner reconcile) {reason}")
+            if not statements:
+                print(f"  Lakebase ownership on {pg_db_name} already current "
+                      f"(db owner {_redact_role(db_owner)}, schema owner {_redact_role(schema_owner)})"
+                      "; nothing to reconcile")
+                return
+            print(f"  reconciling Lakebase ownership on {pg_db_name}: db owner "
+                  f"{_redact_role(db_owner)} / schema owner {_redact_role(schema_owner)} -> "
+                  f"{_redact_role(current_role)}")
+            for stmt in statements:
+                await conn.execute(stmt)
+            print(f"  reconciled Lakebase ownership on {pg_db_name} "
+                  f"({len(statements)} statement(s))")
+        finally:
+            await conn.close()
+
+    asyncio.run(_go())
+
+
+def _reconcile_preview_db_ownership(endpoint, database_resource, slug, sp_client_id, user_email,
+                                    env, auth_args):
+    """On a REUSED per-PR database, reconcile ownership of the database + its
+    ``genie_ontology_readiness`` schema to the CURRENT app SP, so the SP can create/own its history
+    tables and the preview is NOT stuck on "History is off".
+
+    Runs destructive-ish DDL (REASSIGN OWNED / ALTER DATABASE OWNER) over a brief superuser
+    connection opened AS THE DEPLOYING USER. SAFETY, in layers:
+      * SCOPE — only ever the single per-PR ``gor_pr_<slug>`` database (prefix-guarded both here and
+        inside the pure planner); never the shared project, the ``production`` source branch, or any
+        dev/stg/prod database.
+      * FAIL-SAFE — only reassigns from a role recognized as a prior app SP (a UUID); a human /
+        superuser owner is logged and skipped.
+      * FAILURE-ISOLATED — never raises; a failure just leaves the reconcile undone and the deploy
+        proceeds (the app itself is unaffected).
+
+    FOLLOW-UP (out of scope here): scripts/post_deploy.py (real dev/stg/prod deploys) carries the
+    same latent "owner assumed fresh" assumption, but is not currently biting (stable prod SP). If a
+    prod SP ever rotates, give post_deploy.py an equivalent reconcile."""
+    try:
+        if not sp_client_id:
+            print("  (owner reconcile) the app SP id is unknown — skipping")
+            return
+        if not user_email:
+            print("  (owner reconcile) no deploying-user identity to connect as — skipping")
+            return
+        pg_db_name = _postgres_database_name(database_resource, env, auth_args) or _pg_db_name(slug)
+        # PREFIX GUARD (defense in depth; the planner re-checks): never touch a database that is not
+        # this preview's gor_pr_<slug>.
+        if pg_db_name != _pg_db_name(slug):
+            print(f"  (owner reconcile) resolved database '{pg_db_name}' is not "
+                  f"'{_pg_db_name(slug)}' — skipping (prefix guard)")
+            return
+        host = _endpoint_host(endpoint, env, auth_args)
+        if not host:
+            print("  (owner reconcile) could not resolve the endpoint host — skipping")
+            return
+        token = _pg_generate_credential(endpoint, env, auth_args)
+        if not token:
+            print("  (owner reconcile) could not mint a database credential — skipping")
+            return
+        _apply_owner_reconcile_sql(host, pg_db_name, user_email, token, slug, sp_client_id)
+    except Exception as exc:  # noqa: BLE001 — a reconcile failure must never abort the deploy
+        print(f"  (warning) Lakebase ownership reconcile failed ({type(exc).__name__}: "
+              f"{str(exc)[:120]}); continuing — history may remain off until ownership is fixed")
 
 
 def _attached_lakebase_branch(app):
@@ -791,7 +1021,8 @@ def _ensure_lakebase_detached(app_name, resource_app, git_app, env, auth_args):
     return False
 
 
-def _reconcile_preview_lakebase(app_name, app, project_id, slug, lakebase_on, env, auth_args):
+def _reconcile_preview_lakebase(app_name, app, project_id, slug, lakebase_on, env, auth_args, *,
+                                user_email=""):
     """Bring the app to the intended history state, FAILURE-ISOLATED (never raises) so the git
     deploy always runs and the app always reaches RUNNING.
 
@@ -822,7 +1053,8 @@ def _reconcile_preview_lakebase(app_name, app, project_id, slug, lakebase_on, en
         # auto-deploy container already has both its role and the attached resource.
         sp = _resolve_sp_client_id(app_name, env, auth_args, initial=_sp_client_id(app))
         prov = _provision_preview_lakebase(project_id, slug, sp, env, auth_args,
-                                           source_branch_id=source_branch, ttl=ttl)
+                                           source_branch_id=source_branch, ttl=ttl,
+                                           user_email=user_email)
         _attach_lakebase(app_name, app, _lakebase_postgres_resource(prov), env, auth_args)
         return True
     except (ValueError, OSError) as exc:
@@ -1173,6 +1405,87 @@ def _delete_preview_warehouse(warehouse_id, slug, env, auth_args):
           f"{(r.stderr or r.stdout).strip()[:160]}")
 
 
+# --- Admin-principals injection (whoever deploys a preview is its admin) ------------------
+# The app gates its admin panel on the GOR_ADMIN_PRINCIPALS env (os.environ in app/server/config.py).
+# A preview is a GIT deploy of the COMMITTED app.yaml, and the Apps App API has NO env field — the
+# only per-deploy lever is the AppDeployment `env_vars` list, which OVERRIDES the app.yaml env. To
+# avoid betting on whether that override merges per-key or replaces the whole env, preview.py sends
+# the COMPLETE committed env set (every entry re-emitted verbatim, each `valueFrom` resource
+# reference passed through UNCHANGED as the API's value_from — never resolved to a literal) plus
+# GOR_ADMIN_PRINCIPALS merged with the deploying principal. The committed code carries only the
+# mechanism (resolve-at-deploy + inject); the principal is resolved at deploy via `current-user me`.
+
+
+def _app_yaml_env_entries():
+    """The env entries from the COMMITTED app.yaml, each shaped as a deployment EnvVar dict that
+    preserves the entry: ``{"name", "value"}`` or ``{"name", "value_from"}`` (app.yaml's camelCase
+    ``valueFrom`` reference is passed through UNCHANGED as the API's ``value_from``).
+
+    FAIL SAFE: raises ValueError when app.yaml is missing/unparseable or has no non-empty ``env:``
+    section (or an entry is missing a name), so a preview is NEVER deployed with a partial/empty
+    deployment env that would drop its warehouse/Lakebase wiring."""
+    path = ROOT / APP_SOURCE_PATH / "app.yaml"
+    try:
+        import yaml
+        data = yaml.safe_load(path.read_text())
+    except FileNotFoundError as exc:
+        raise ValueError(f"{path} not found; refusing to deploy without the app's committed env (a "
+                         "deployment env_vars override replaces app.yaml, so dropping it would "
+                         "break the preview's warehouse/Lakebase wiring).") from exc
+    except Exception as exc:  # noqa: BLE001 — any parse failure is a hard, fail-safe abort
+        raise ValueError(f"could not parse {path} ({type(exc).__name__}); refusing to deploy a "
+                         "preview with a partial/empty env.") from exc
+    env = (data or {}).get("env") if isinstance(data, dict) else None
+    if not isinstance(env, list) or not env:
+        raise ValueError(f"{path} has no non-empty `env:` section; refusing to deploy a preview "
+                         "with a partial/empty env (a deployment env_vars override would drop the "
+                         "app's warehouse/Lakebase variables).")
+    entries = []
+    for item in env:
+        if not isinstance(item, dict) or not str(item.get("name") or "").strip():
+            raise ValueError(f"{path} has an env entry without a name; refusing to deploy with a "
+                             "malformed env.")
+        out = {"name": str(item["name"])}
+        if item.get("valueFrom") is not None:
+            out["value_from"] = str(item["valueFrom"])
+        else:
+            out["value"] = "" if item.get("value") is None else str(item["value"])
+        entries.append(out)
+    return entries
+
+
+def _merge_admin_principals(entries, deploy_user):
+    """Return ``(entries_with_admin, admins)``: append (or merge-by-key) GOR_ADMIN_PRINCIPALS so
+    ``deploy_user`` is an admin of this preview, APPENDING to any already-configured literal admin
+    list rather than clobbering it. De-duplicated case-insensitively, order preserved. No principal
+    is hardcoded — ``deploy_user`` is resolved at deploy time."""
+    deploy_user = (deploy_user or "").strip()
+    kept, existing_raw = [], ""
+    for e in entries:
+        if e.get("name") == "GOR_ADMIN_PRINCIPALS":
+            existing_raw = e.get("value", "") or ""  # merge any already-configured literal list
+            continue
+        kept.append(e)
+    admins, seen = [], set()
+    for principal in existing_raw.split(",") + ([deploy_user] if deploy_user else []):
+        principal = principal.strip()
+        if principal and principal.lower() not in seen:
+            admins.append(principal)
+            seen.add(principal.lower())
+    kept.append({"name": "GOR_ADMIN_PRINCIPALS", "value": ",".join(admins)})
+    return kept, admins
+
+
+def _deploy_user_name(auth_stdout):
+    """The deploying principal (``current-user me`` .userName), or "". Used both as the owner-
+    reconcile superuser identity and as the admin principal injected into the preview."""
+    try:
+        me = json.loads(auth_stdout) if (auth_stdout or "").strip() else {}
+    except (ValueError, TypeError):
+        return ""
+    return (me.get("userName") or "").strip() if isinstance(me, dict) else ""
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         prog="scripts/preview.sh",
@@ -1259,6 +1572,9 @@ def main(argv=None):
                          "DATABRICKS_PROFILE / DATABRICKS_HOST with credentials, or configure CLI default auth. "
                          + auth.stderr.strip())
         print(f"{args.action.capitalize()} preview {app_name} using {profile or 'CLI default auth'}", flush=True)
+        # The deploying principal: the superuser identity for the owner reconcile (FIX 1) AND the
+        # admin principal injected into the preview (FIX 2). Resolved here, never hardcoded.
+        deploy_user = _deploy_user_name(auth.stdout)
 
         lakebase_on = _lakebase_requested(args, env)
         project_id = _resolve_lakebase_project(args, env)
@@ -1399,7 +1715,8 @@ def main(argv=None):
         # Fully failure-isolated: ANY error (provision/attach/role) degrades to a stateless app and
         # the deploy still runs; opt-out or a failed provision leaves NO lakebase-db attached.
         history_attached = _reconcile_preview_lakebase(app_name, app_for_reconcile, project_id, slug,
-                                                       lakebase_on, env, auth_args)
+                                                       lakebase_on, env, auth_args,
+                                                       user_email=deploy_user)
         # The app must be RUNNING before `apps deploy` (the CLI refuses otherwise, "Cannot deploy
         # app ... as it is not in RUNNING state"): start it and wait for compute ACTIVE. Idempotent
         # for an already-running existing preview (reconcile path).
@@ -1414,8 +1731,19 @@ def main(argv=None):
         # --no-wait: do not let the CLI run its own ~20-min blocking waiter; _wait_for_deployment
         # below is the single authority bounded by DEPLOY_TIMEOUT.
         print(f"  deploying {app_name} from branch {git_branch} (server-side build)")
+        # FIX 2: make the DEPLOYING user an admin of this preview's admin panel. Deployment env_vars
+        # OVERRIDE the committed app.yaml env, so send the COMPLETE committed env set (valueFrom
+        # references unchanged) with GOR_ADMIN_PRINCIPALS merged with the deployer — never a partial
+        # env (that would drop warehouse/Lakebase wiring). FAIL SAFE: _app_yaml_env_entries raises
+        # (aborting this deploy) if app.yaml env is missing/unparseable. Git ref stays on the flags;
+        # env_vars rides the --json body (disjoint fields, merged by the CLI).
+        env_entries, admins = _merge_admin_principals(_app_yaml_env_entries(), deploy_user)
+        if deploy_user:
+            print(f"  injecting GOR_ADMIN_PRINCIPALS ({len(admins)} admin(s)) so the deploying "
+                  "principal can edit this preview's admin panel")
         dep = _run(["databricks", "apps", "deploy", app_name, "--git-branch", git_branch,
                     "--git-source-code-path", APP_SOURCE_PATH, "--no-wait", "--output", "json",
+                    "--json", json.dumps({"env_vars": env_entries}),
                     *auth_args], env, capture=True)
         if dep.returncode:
             # A fresh git-source app auto-deploys on start, so our explicit deploy can race it.

@@ -103,6 +103,7 @@ def _compat_app(env):
 
 
 def _mock(monkeypatch, env, *, existing=None, auth_ok=True, isatty=True, confirm="y",
+          deploy_user="deployer@example.com",
           fail=None, pr_head="pr-head-branch", pr_owner="databricks-solutions",
           pr_repo="genie-ontology-readiness", already_active=None, compute_states=None,
           start_rc=0, start_stderr="", deploy_rc=0, deploy_stderr="", new_deploy_id="dep-new",
@@ -182,7 +183,10 @@ def _mock(monkeypatch, env, *, existing=None, auth_ok=True, isatty=True, confirm
                               "headRepositoryOwner": {"login": pr_owner},
                               "headRepository": {"name": pr_repo}})
         elif cmd[:3] == ["databricks", "current-user", "me"]:
-            rc, err = (0, "") if auth_ok else (1, "auth unavailable")
+            if auth_ok:
+                rc, out = 0, json.dumps({"userName": deploy_user} if deploy_user else {})
+            else:
+                rc, err = 1, "auth unavailable"
         elif cmd[:3] == ["databricks", "apps", "get"]:
             if live is not None:
                 base = dict(live)
@@ -339,6 +343,14 @@ def _json_body(calls):
     raise AssertionError("no apps create call recorded")
 
 
+def _deploy_env_vars(calls):
+    """The deployment `env_vars` list passed to `apps deploy --json` (FIX 2)."""
+    for cmd, _ in calls:
+        if cmd[:3] == ["databricks", "apps", "deploy"] and "--json" in cmd:
+            return json.loads(cmd[cmd.index("--json") + 1]).get("env_vars", [])
+    raise AssertionError("no apps deploy --json env_vars recorded")
+
+
 def test_deploy_creates_git_app_built_server_side(monkeypatch, capsys):
     # A fresh `apps create --no-compute --no-wait` brings compute up in STARTING on its own.
     # Lakebase is ON by default; the branch is attached via `apps update` before compute start.
@@ -359,8 +371,11 @@ def test_deploy_creates_git_app_built_server_side(monkeypatch, capsys):
     assert all("gor-pr-159" not in c for c in cmds if c[:3] == ["databricks", "apps", "create"])
     deploy = next(c for c in cmds if c[:3] == ["databricks", "apps", "deploy"])
     # --no-wait: the CLI must not run its own blocking waiter; our bounded poll is the authority.
+    # The deployment carries --json {"env_vars": …} (FIX 2) so the deploying principal is an admin;
+    # the git ref stays on the flags (disjoint fields merged by the CLI).
     assert deploy == ["databricks", "apps", "deploy", "gor-pr-159", "--git-branch", "pr-head-branch",
                       "--git-source-code-path", "app", "--no-wait", "--output", "json",
+                      "--json", json.dumps({"env_vars": _deploy_env_vars(calls)}),
                       "--profile", "contributor"]
     # A fresh create is already STARTING, so the app is NOT started again.
     assert all(c[:3] != ["databricks", "apps", "start"] for c in cmds)
@@ -423,8 +438,14 @@ def test_deploy_creates_git_app_built_server_side(monkeypatch, capsys):
     i_cdb = next(i for i, c in enumerate(cmds) if c[:3] == ["databricks", "postgres", "create-database"])
     assert i_role < i_cdb  # role before the database (G: database spec.role references it)
     assert i_role < i_deploy  # role before the tracked git deploy
-    # No app.yaml rendering and no Postgres database NAME rendered into env anywhere.
-    assert all("LAKEBASE_DATABASE" not in " ".join(c) for c in cmds)
+    # No RESOLVED Postgres database NAME rendered into env (the databricks-postgres trap): the
+    # deploy env_vars re-emit app.yaml's LAKEBASE_DATABASE with its committed EMPTY value, never the
+    # resolved gor_pr_<slug> name. The underscore name appears ONLY in the create-database
+    # spec.postgres_database body, never as an env value.
+    env_vars = _deploy_env_vars(calls)
+    lb_db = next((e for e in env_vars if e["name"] == "LAKEBASE_DATABASE"), None)
+    assert lb_db is not None and lb_db.get("value", "") == ""
+    assert all(e.get("value", "") != "gor_pr_159" for e in env_vars)
     assert capsys.readouterr().out.rstrip().endswith("https://preview.example.test")
 
 
@@ -1647,3 +1668,269 @@ def test_destroy_finds_orphan_warehouse_by_name_when_app_gone(monkeypatch):
     preview.main(["destroy", "--pr", "159", "--yes"])
     delete = next(c for c in _cmds(calls) if c[:3] == ["databricks", "warehouses", "delete"])
     assert delete == ["databricks", "warehouses", "delete", "wh-orphan"]
+
+
+# ============================================================================================
+# FIX 1 — reused-branch ownership reconcile (the "History is off" fix)
+# ============================================================================================
+
+# Two service-principal Postgres role login names (the raw client-id UUID shape the app owns its
+# objects under). CUR = the CURRENT app SP; OLD = a PRIOR app SP that still owns a reused branch.
+_CUR_SP = "11111111-1111-1111-1111-111111111111"
+_OLD_SP = "22222222-2222-2222-2222-222222222222"
+
+
+def _cp(cmd, rc=0, out="", err=""):
+    return subprocess.CompletedProcess(cmd, rc, stdout=out, stderr=err)
+
+
+def test_owner_reconcile_statements_reassigns_on_mismatch():
+    """A reused database+schema owned by a PRIOR app SP -> REASSIGN OWNED (schema + its objects)
+    then ALTER DATABASE OWNER, both TO the current SP. Data is preserved (REASSIGN, never DROP)."""
+    stmts, skips = preview._owner_reconcile_statements("gor_pr_159", "159", _OLD_SP, _OLD_SP, _CUR_SP)
+    assert skips == []
+    assert stmts == [f'REASSIGN OWNED BY "{_OLD_SP}" TO "{_CUR_SP}"',
+                     f'ALTER DATABASE "gor_pr_159" OWNER TO "{_CUR_SP}"']
+
+
+def test_owner_reconcile_statements_idempotent_when_already_current():
+    """Already owned by the current SP (or the schema is absent) -> no statements (idempotent)."""
+    assert preview._owner_reconcile_statements("gor_pr_159", "159", _CUR_SP, _CUR_SP, _CUR_SP) == ([], [])
+    assert preview._owner_reconcile_statements("gor_pr_159", "159", _CUR_SP, None, _CUR_SP) == ([], [])
+
+
+def test_owner_reconcile_statements_schema_only_mismatch_skips_alter_database():
+    """Database already owned by the current SP but the schema by a prior SP -> REASSIGN only (no
+    ALTER DATABASE, since the database owner already matches)."""
+    stmts, skips = preview._owner_reconcile_statements("gor_pr_159", "159", _CUR_SP, _OLD_SP, _CUR_SP)
+    assert stmts == [f'REASSIGN OWNED BY "{_OLD_SP}" TO "{_CUR_SP}"']
+    assert skips == []
+
+
+@pytest.mark.parametrize("pg_db_name", ["production", "gor_pr_158", "databricks_postgres", "postgres"])
+def test_owner_reconcile_statements_prefix_guarded_to_this_slug(pg_db_name):
+    """PREFIX GUARD: any database name that is not THIS slug's gor_pr_<slug> yields no statements —
+    the reconcile can never touch the shared project, the source branch, or another preview's DB."""
+    stmts, skips = preview._owner_reconcile_statements(pg_db_name, "159", _OLD_SP, _OLD_SP, _CUR_SP)
+    assert stmts == []
+    assert skips and "prefix guard" in skips[0]
+
+
+def test_owner_reconcile_statements_fail_safe_on_non_sp_owner():
+    """FAIL SAFE: an owner that is NOT a prior app SP (a human user, or a superuser role) is never
+    reassigned — statements stay empty and the skip is logged with the role redacted."""
+    stmts, skips = preview._owner_reconcile_statements(
+        "gor_pr_159", "159", "someuser@example.com", "databricks_superuser", _CUR_SP)
+    assert stmts == []
+    assert len(skips) == 2 and all("fail safe" in s for s in skips)
+    # redaction-safe: the human email never appears in the log line.
+    assert all("someuser@example.com" not in s for s in skips)
+
+
+def test_owner_reconcile_statements_mixed_sp_and_non_sp_owners():
+    """Database owned by a prior SP (reassign) but schema owned by a non-SP role (skip): only the
+    database is reassigned + re-owned; the non-SP schema owner is left untouched."""
+    stmts, skips = preview._owner_reconcile_statements(
+        "gor_pr_159", "159", _OLD_SP, "databricks_superuser", _CUR_SP)
+    assert stmts == [f'REASSIGN OWNED BY "{_OLD_SP}" TO "{_CUR_SP}"',
+                     f'ALTER DATABASE "gor_pr_159" OWNER TO "{_CUR_SP}"']
+    assert len(skips) == 1 and "fail safe" in skips[0]
+
+
+def test_owner_reconcile_not_triggered_on_fresh_database(monkeypatch):
+    """A FRESH per-PR database (created owned by this SP via spec.role) needs no reconcile, so it is
+    NOT invoked on a brand-new branch."""
+    recorded = []
+    monkeypatch.setattr(preview, "_reconcile_preview_db_ownership",
+                        lambda *a, **k: recorded.append(a))
+    _mock(monkeypatch, {"WAREHOUSE_ID": "wh"}, existing=None)
+    preview.main(["deploy", "--pr", "159"])
+    assert recorded == []
+
+
+def test_owner_reconcile_triggers_on_reused_database(monkeypatch):
+    """A REUSED per-PR database (branch/role/database all pre-exist) DOES invoke the reconcile,
+    passing this slug, the CURRENT app SP, and the deploying user as the superuser identity."""
+    recorded = []
+    monkeypatch.setattr(preview, "_reconcile_preview_db_ownership",
+                        lambda *a, **k: recorded.append(a))
+    _mock(monkeypatch, {"WAREHOUSE_ID": "wh"}, existing=None, deploy_user="alice@example.com",
+          lb_existing=("get-project", "get-branch", "get-endpoint", "get-role", "get-database"))
+    preview.main(["deploy", "--pr", "159"])
+    assert len(recorded) == 1
+    endpoint, database, slug, sp, user_email = recorded[0][:5]
+    assert slug == "159"
+    assert sp == "sp-abc-123"                  # the current app SP client id
+    assert user_email == "alice@example.com"   # the deploying principal = the superuser identity
+    assert database == "projects/gor-previews/branches/gor-pr-159/databases/gor-pr-159"
+
+
+def test_reconcile_db_ownership_applies_sql_as_deploying_user(monkeypatch):
+    """The orchestrator resolves the endpoint host + a minted credential and connects AS THE
+    DEPLOYING USER to the resolved underscore database name (gor_pr_<slug>)."""
+    applied = {}
+    monkeypatch.setattr(preview, "_apply_owner_reconcile_sql",
+                        lambda host, db, user, token, slug, cur: applied.update(
+                            host=host, db=db, user=user, token=token, slug=slug, cur=cur))
+
+    def run(cmd, **kw):
+        if cmd[:3] == ["databricks", "postgres", "get-endpoint"]:
+            return _cp(cmd, 0, json.dumps({"status": {"hosts": {"host": "pg.example.test"}}}))
+        if cmd[:3] == ["databricks", "postgres", "generate-database-credential"]:
+            return _cp(cmd, 0, json.dumps({"token": "tok-123"}))
+        if cmd[:3] == ["databricks", "postgres", "get-database"]:
+            return _cp(cmd, 0, json.dumps({"status": {"postgres_database": "gor_pr_159"}}))
+        return _cp(cmd, 1, "")
+    monkeypatch.setattr(preview.subprocess, "run", run)
+
+    preview._reconcile_preview_db_ownership(
+        "projects/gor-previews/branches/gor-pr-159/endpoints/primary",
+        "projects/gor-previews/branches/gor-pr-159/databases/gor-pr-159",
+        "159", "sp-abc-123", "deployer@example.com", {}, [])
+    assert applied == {"host": "pg.example.test", "db": "gor_pr_159", "user": "deployer@example.com",
+                       "token": "tok-123", "slug": "159", "cur": "sp-abc-123"}
+
+
+def test_reconcile_db_ownership_prefix_guard_skips_foreign_db(monkeypatch, capsys):
+    """If the resolved Postgres database name is NOT this slug's gor_pr_<slug>, the orchestrator
+    skips WITHOUT connecting — a second guard behind the pure planner."""
+    called = []
+    monkeypatch.setattr(preview, "_apply_owner_reconcile_sql", lambda *a: called.append(a))
+
+    def run(cmd, **kw):
+        if cmd[:3] == ["databricks", "postgres", "get-database"]:
+            return _cp(cmd, 0, json.dumps({"status": {"postgres_database": "production"}}))
+        return _cp(cmd, 0, "{}")
+    monkeypatch.setattr(preview.subprocess, "run", run)
+
+    preview._reconcile_preview_db_ownership("ep", "db-res", "159", "sp-abc-123",
+                                            "deployer@example.com", {}, [])
+    assert called == []
+    assert "prefix guard" in capsys.readouterr().out
+
+
+def test_reconcile_db_ownership_skips_when_host_unresolved(monkeypatch, capsys):
+    """No endpoint host (or no credential) -> skip without connecting; never aborts the deploy."""
+    called = []
+    monkeypatch.setattr(preview, "_apply_owner_reconcile_sql", lambda *a: called.append(a))
+    monkeypatch.setattr(preview.subprocess, "run", lambda cmd, **kw: _cp(cmd, 1, ""))
+    preview._reconcile_preview_db_ownership("ep", "db-res", "159", "sp-abc-123",
+                                            "deployer@example.com", {}, [])
+    assert called == []
+    assert "skipping" in capsys.readouterr().out.lower()
+
+
+def test_reconcile_db_ownership_never_raises(monkeypatch, capsys):
+    """A failure inside the SQL apply is swallowed (failure-isolated): the deploy proceeds."""
+    def boom(*a):
+        raise RuntimeError("connection reset")
+    monkeypatch.setattr(preview, "_apply_owner_reconcile_sql", boom)
+
+    def run(cmd, **kw):
+        if cmd[:3] == ["databricks", "postgres", "get-endpoint"]:
+            return _cp(cmd, 0, json.dumps({"status": {"hosts": {"host": "h"}}}))
+        if cmd[:3] == ["databricks", "postgres", "generate-database-credential"]:
+            return _cp(cmd, 0, json.dumps({"token": "t"}))
+        if cmd[:3] == ["databricks", "postgres", "get-database"]:
+            return _cp(cmd, 0, json.dumps({"status": {"postgres_database": "gor_pr_159"}}))
+        return _cp(cmd, 1, "")
+    monkeypatch.setattr(preview.subprocess, "run", run)
+
+    preview._reconcile_preview_db_ownership("ep", "db", "159", "sp-abc-123",
+                                            "deployer@example.com", {}, [])  # must NOT raise
+    assert "reconcile failed" in capsys.readouterr().out
+
+
+def test_reconcile_db_ownership_skips_without_deploying_user(monkeypatch, capsys):
+    """No deploying-user identity -> no superuser connection is opened (skip)."""
+    called = []
+    monkeypatch.setattr(preview, "_apply_owner_reconcile_sql", lambda *a: called.append(a))
+    monkeypatch.setattr(preview.subprocess, "run", lambda cmd, **kw: _cp(cmd, 0, "{}"))
+    preview._reconcile_preview_db_ownership("ep", "db", "159", "sp-abc-123", "", {}, [])
+    assert called == []
+    assert "no deploying-user identity" in capsys.readouterr().out
+
+
+# ============================================================================================
+# FIX 2 — make the deploying user an admin of the preview's admin panel
+# ============================================================================================
+
+def test_app_yaml_env_entries_reemits_committed_env_preserving_valuefrom():
+    """The committed app.yaml env is re-emitted verbatim as deployment EnvVars — crucially the
+    valueFrom resource references (DATABRICKS_WAREHOUSE_ID / LAKEBASE_HOST) are passed through as
+    `value_from`, NOT resolved to literals."""
+    entries = preview._app_yaml_env_entries()
+    assert {"name": "DATABRICKS_WAREHOUSE_ID", "value_from": "sql-warehouse"} in entries
+    assert {"name": "LAKEBASE_HOST", "value_from": "lakebase-db"} in entries
+    assert {"name": "USE_LAKEBASE", "value": "auto"} in entries
+    # no committed entry carries BOTH a value and a value_from
+    assert all(("value" in e) ^ ("value_from" in e) for e in entries)
+
+
+def test_app_yaml_env_entries_fail_safe_on_missing_file(monkeypatch, tmp_path):
+    monkeypatch.setattr(preview, "ROOT", tmp_path)  # no app/app.yaml under tmp_path
+    with pytest.raises(ValueError, match="not found"):
+        preview._app_yaml_env_entries()
+
+
+def test_app_yaml_env_entries_fail_safe_on_no_env_section(monkeypatch, tmp_path):
+    appdir = tmp_path / "app"
+    appdir.mkdir()
+    (appdir / "app.yaml").write_text("command:\n  - python\n  - app.py\n")  # no env section
+    monkeypatch.setattr(preview, "ROOT", tmp_path)
+    with pytest.raises(ValueError, match="no non-empty"):
+        preview._app_yaml_env_entries()
+
+
+def test_merge_admin_principals_appends_deployer_when_none_configured():
+    out, admins = preview._merge_admin_principals(
+        [{"name": "USE_LAKEBASE", "value": "auto"}], "deployer@example.com")
+    assert {"name": "USE_LAKEBASE", "value": "auto"} in out       # other entries preserved
+    assert {"name": "GOR_ADMIN_PRINCIPALS", "value": "deployer@example.com"} in out
+    assert admins == ["deployer@example.com"]
+
+
+def test_merge_admin_principals_appends_not_clobbers_existing_list():
+    out, admins = preview._merge_admin_principals(
+        [{"name": "GOR_ADMIN_PRINCIPALS", "value": "boss@example.com, boss@example.com "}],
+        "deployer@example.com")
+    adm = [e for e in out if e["name"] == "GOR_ADMIN_PRINCIPALS"]
+    assert len(adm) == 1  # exactly one entry, not a duplicate
+    assert adm[0]["value"] == "boss@example.com,deployer@example.com"  # existing kept, deployer appended
+    assert admins == ["boss@example.com", "deployer@example.com"]
+
+
+def test_merge_admin_principals_dedups_deployer_case_insensitively():
+    out, admins = preview._merge_admin_principals(
+        [{"name": "GOR_ADMIN_PRINCIPALS", "value": "Deployer@Example.com"}], "deployer@example.com")
+    assert admins == ["Deployer@Example.com"]  # dedup, original casing preserved, no clobber
+
+
+def test_deploy_injects_full_env_plus_deployer_admin(monkeypatch):
+    """End-to-end: the git deploy sends the COMPLETE committed env (valueFrom preserved) PLUS
+    GOR_ADMIN_PRINCIPALS resolved to the deploying principal."""
+    calls = _mock(monkeypatch, {"WAREHOUSE_ID": "wh"}, existing=None, deploy_user="alice@example.com")
+    preview.main(["deploy", "--pr", "159"])
+    env_vars = _deploy_env_vars(calls)
+    # full committed env re-emitted, including the valueFrom resource references
+    assert {"name": "DATABRICKS_WAREHOUSE_ID", "value_from": "sql-warehouse"} in env_vars
+    assert {"name": "LAKEBASE_HOST", "value_from": "lakebase-db"} in env_vars
+    # the deploying principal is injected as an admin (resolved at deploy, never hardcoded)
+    adm = next(e for e in env_vars if e["name"] == "GOR_ADMIN_PRINCIPALS")
+    assert adm["value"] == "alice@example.com"
+
+
+def test_deploy_aborts_when_app_yaml_env_unavailable(monkeypatch, tmp_path, capsys):
+    """FAIL SAFE: if the committed app.yaml env cannot be read, the deploy ABORTS rather than
+    deploying with a partial env (which, since env_vars overrides app.yaml, would drop the
+    warehouse/Lakebase wiring). The git deploy must never run."""
+    appdir = tmp_path / "app"
+    appdir.mkdir()
+    (appdir / "app.yaml").write_text("command:\n  - python\n  - app.py\n")  # no env section
+    calls = _mock(monkeypatch, {"WAREHOUSE_ID": "wh"}, existing=None)
+    monkeypatch.setattr(preview, "ROOT", tmp_path)
+    with pytest.raises(SystemExit) as exc:
+        preview.main(["deploy", "--pr", "159"])
+    assert exc.value.code != 0
+    assert all(c[:3] != ["databricks", "apps", "deploy"] for c in _cmds(calls))  # never deployed
+    assert "partial/empty env" in capsys.readouterr().err
