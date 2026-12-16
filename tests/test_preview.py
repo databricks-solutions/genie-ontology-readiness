@@ -1797,6 +1797,27 @@ def test_owner_reconcile_statements_quotes_identifiers():
     assert f'ALTER TABLE "genie_ontology_readiness"."we""ird" OWNER TO "{_CUR_SP}"' in stmts
 
 
+def test_owner_reconcile_statements_skips_table_owned_sequence_regardless_of_order():
+    """A table-owned (BIGSERIAL/IDENTITY) sequence listed BEFORE its owning table must NOT get a
+    standalone ALTER SEQUENCE (Postgres rejects that and would roll back the whole reconcile): it
+    is transferred automatically WITH its table. A free-standing sequence is still transferred."""
+    objs = [
+        # catalog order deliberately puts the dependent sequence FIRST (4th elem True = table-owned)
+        ("S", "ontology_assessment_snapshots_id_seq", _OLD_SP, True),
+        ("r", "ontology_assessment_snapshots", _OLD_SP, False),
+        ("S", "standalone_counter", _OLD_SP, False),  # free-standing -> still transferred
+    ]
+    stmts, skips = preview._owner_reconcile_statements(
+        "gor_pr_159", "159", _CUR_SP, _OLD_SP, objs, _CUR_SP)
+    assert skips == []
+    # the table is transferred (carrying its dependent sequence); the dependent sequence gets NO
+    # standalone statement; the free-standing sequence IS transferred.
+    assert f'ALTER TABLE "genie_ontology_readiness"."ontology_assessment_snapshots" OWNER TO "{_CUR_SP}"' in stmts
+    assert f'ALTER SEQUENCE "genie_ontology_readiness"."standalone_counter" OWNER TO "{_CUR_SP}"' in stmts
+    assert all("ontology_assessment_snapshots_id_seq" not in s for s in stmts)
+    assert all("REASSIGN OWNED" not in s for s in stmts)
+
+
 def test_owner_reconcile_not_triggered_on_fresh_database(monkeypatch):
     """A FRESH per-PR database (created owned by this SP via spec.role) needs no reconcile, so it is
     NOT invoked on a brand-new branch."""
@@ -1984,7 +2005,7 @@ def test_apply_owner_reconcile_sql_runs_in_one_transaction(monkeypatch):
             return _OLD_SP  # db + schema owned by a prior SP
 
         async def fetch(self, sql, *a):
-            return [{"relkind": "r", "name": "snap", "owner": _OLD_SP}]
+            return [{"relkind": "r", "name": "snap", "owner": _OLD_SP, "table_owned": False}]
 
         async def execute(self, sql, *a):
             assert self.in_tx, "ownership statements must run inside the transaction"
@@ -2039,45 +2060,70 @@ def test_parse_app_yaml_env_fail_safe_on_unparseable():
         preview._parse_app_yaml_env("::: not valid yaml :::\n\t- broken")
 
 
-def test_deployed_app_yaml_text_reads_the_deployed_ref(monkeypatch):
-    """The env text comes from `git show <deployed_ref>:app/app.yaml`, NOT the local working copy."""
-    seen = {}
-
-    def run(cmd, **kw):
-        if cmd[:2] == ["git", "show"]:
-            seen["ref"] = cmd[2]
-            return _cp(cmd, 0, "env:\n  - name: FROM_DEPLOYED_REF\n    value: yes\n")
-        return _cp(cmd, 1, "")
-    monkeypatch.setattr(preview.subprocess, "run", run)
-    text = preview._deployed_app_yaml_text("feature/x", "https://github.com/org/repo.git", {})
-    assert seen["ref"] == "feature/x:app/app.yaml"
-    assert "FROM_DEPLOYED_REF" in text
-
-
-def test_deployed_app_yaml_text_fetches_fork_ref_when_not_local(monkeypatch):
-    """When the ref is not a local object (a fork), it fetches the exact ref from the deploy remote
-    and reads FETCH_HEAD."""
+def test_deployed_app_yaml_text_fetches_the_selected_remote_ref_first(monkeypatch):
+    """The env text comes AUTHORITATIVELY from the fetched remote ref (`git fetch <url> <branch>`
+    then `git show FETCH_HEAD:app/app.yaml`) — the fetch of the SELECTED remote happens first."""
     calls = []
 
     def run(cmd, **kw):
         calls.append(cmd)
-        if cmd[:2] == ["git", "show"] and cmd[2].startswith("FETCH_HEAD:"):
-            return _cp(cmd, 0, "env:\n  - name: FROM_FORK\n    value: yes\n")
-        if cmd[:2] == ["git", "show"]:
-            return _cp(cmd, 1, "")           # not a local ref
         if cmd[:2] == ["git", "fetch"]:
-            return _cp(cmd, 0, "")            # fetch succeeds
+            return _cp(cmd, 0, "")
+        if cmd[:2] == ["git", "show"] and cmd[2] == "FETCH_HEAD:app/app.yaml":
+            return _cp(cmd, 0, "env:\n  - name: FROM_DEPLOYED_REF\n    value: yes\n")
+        return _cp(cmd, 1, "")
+    monkeypatch.setattr(preview.subprocess, "run", run)
+    text = preview._deployed_app_yaml_text("feature/x", "https://github.com/org/repo.git", {})
+    assert "FROM_DEPLOYED_REF" in text
+    fetch = next(c for c in calls if c[:2] == ["git", "fetch"])
+    assert fetch[-2:] == ["https://github.com/org/repo.git", "feature/x"]  # the SELECTED remote+ref
+    # the FETCH_HEAD read happens only AFTER the fetch (authoritative, not a local ref)
+    assert [c[:2] for c in calls].index(["git", "fetch"]) < \
+           next(i for i, c in enumerate(calls) if c[:2] == ["git", "show"])
+
+
+def test_deployed_app_yaml_text_ignores_local_same_named_fork_branch(monkeypatch):
+    """A fork branch that SHARES A NAME with a LOCAL branch: the fetched FORK ref must win — a local
+    `git show <branch>:...` is NEVER consulted."""
+    def run(cmd, **kw):
+        if cmd[:2] == ["git", "fetch"]:
+            return _cp(cmd, 0, "")
+        if cmd[:2] == ["git", "show"] and cmd[2] == "FETCH_HEAD:app/app.yaml":
+            return _cp(cmd, 0, "env:\n  - name: FORK_WINS\n    value: yes\n")
+        if cmd[:2] == ["git", "show"]:
+            # a LOCAL same-named branch exists with DIFFERENT content — must be ignored
+            return _cp(cmd, 0, "env:\n  - name: LOCAL_STALE\n    value: no\n")
         return _cp(cmd, 1, "")
     monkeypatch.setattr(preview.subprocess, "run", run)
     text = preview._deployed_app_yaml_text("topic", "https://github.com/fork/repo.git", {})
-    assert "FROM_FORK" in text
-    assert any(c[:2] == ["git", "fetch"] for c in calls)
+    assert "FORK_WINS" in text and "LOCAL_STALE" not in text
 
 
-def test_deployed_app_yaml_text_fail_safe_when_unresolved(monkeypatch):
-    """If neither a local ref nor a fetch can produce the deployed app.yaml, ABORT (fail-safe) — do
-    NOT fall back to the local working copy."""
-    monkeypatch.setattr(preview.subprocess, "run", lambda cmd, **kw: _cp(cmd, 1, ""))
+def test_deployed_app_yaml_text_ignores_stale_local_and_origin_refs(monkeypatch):
+    """With stale local AND origin/<branch> tracking refs present, the FRESHLY-FETCHED ref wins."""
+    def run(cmd, **kw):
+        if cmd[:2] == ["git", "fetch"]:
+            return _cp(cmd, 0, "")
+        if cmd[:2] == ["git", "show"] and cmd[2] == "FETCH_HEAD:app/app.yaml":
+            return _cp(cmd, 0, "env:\n  - name: FRESH\n    value: yes\n")
+        if cmd[:2] == ["git", "show"]:  # local `main`/`origin/main` tracking refs, stale
+            return _cp(cmd, 0, "env:\n  - name: STALE\n    value: no\n")
+        return _cp(cmd, 1, "")
+    monkeypatch.setattr(preview.subprocess, "run", run)
+    text = preview._deployed_app_yaml_text("main", "https://github.com/org/repo.git", {})
+    assert "FRESH" in text and "STALE" not in text
+
+
+def test_deployed_app_yaml_text_fail_safe_when_fetch_fails(monkeypatch):
+    """If the authoritative remote ref cannot be fetched, ABORT (fail-safe) — NEVER fall back to a
+    local/tracking copy (even if a local `git show` would succeed)."""
+    def run(cmd, **kw):
+        if cmd[:2] == ["git", "fetch"]:
+            return _cp(cmd, 1, "fatal: couldn't fetch")
+        if cmd[:2] == ["git", "show"]:
+            return _cp(cmd, 0, "env:\n  - name: LOCAL\n    value: no\n")  # present but must be ignored
+        return _cp(cmd, 1, "")
+    monkeypatch.setattr(preview.subprocess, "run", run)
     with pytest.raises(ValueError, match="deployed ref"):
         preview._deployed_app_yaml_text("feature/x", "https://github.com/org/repo.git", {})
 

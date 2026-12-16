@@ -803,8 +803,13 @@ def _owner_reconcile_statements(pg_db_name, slug, db_owner, schema_owner, schema
         human / superuser / unknown owner is recorded as a skip and left untouched.
       * IDEMPOTENT — objects/schema/database already owned by ``current_role`` yield no statement.
 
-    ``schema_objects`` is a list of ``(relkind, name, owner)`` rows read from pg_catalog SCOPED to
-    the connected database's ``genie_ontology_readiness`` schema. Returns ``(statements, skips)``."""
+    ``schema_objects`` is a list of ``(relkind, name, owner[, table_owned_seq])`` rows read from
+    pg_catalog SCOPED to the connected database's ``genie_ontology_readiness`` schema, ordered so
+    tables/views precede any remaining standalone sequences. ``table_owned_seq`` (4th element, for a
+    sequence) marks a SERIAL/BIGSERIAL/IDENTITY sequence that a table in this schema owns — those are
+    SKIPPED: changing a table's owner automatically transfers its dependent sequences, and a
+    standalone ``ALTER SEQUENCE ... OWNER`` on a table-linked sequence is REJECTED by Postgres.
+    Returns ``(statements, skips)``."""
     skips = []
     expected = _pg_db_name(slug)
     if pg_db_name != expected:
@@ -831,11 +836,17 @@ def _owner_reconcile_statements(pg_db_name, slug, db_owner, schema_owner, schema
     # 1. the schema object itself.
     _transfer(schema_owner, f"schema {PREVIEW_HISTORY_SCHEMA}",
               f'ALTER SCHEMA {schema_q} OWNER TO {cur_q}')
-    # 2. every table/sequence/view IN that schema (object-scoped; never cluster-wide).
-    for relkind, name, owner in (schema_objects or []):
+    # 2. every table/view/matview IN that schema (object-scoped; never cluster-wide). A
+    #    table-owned (SERIAL/BIGSERIAL/IDENTITY) sequence is SKIPPED — it follows its table's owner
+    #    automatically, and altering it standalone is rejected by Postgres.
+    for obj in (schema_objects or []):
+        relkind, name, owner = obj[0], obj[1], obj[2]
+        table_owned_seq = obj[3] if len(obj) > 3 else False
         verb = _RELKIND_ALTER.get(relkind)
         if not verb:
             continue
+        if relkind == "S" and table_owned_seq:
+            continue  # dependent sequence — transferred with its owning table
         _transfer(owner, f"{PREVIEW_HISTORY_SCHEMA}.{name}",
                   f'ALTER {verb} {schema_q}.{_q(name)} OWNER TO {cur_q}')
     # 3. the single validated per-PR database (optional, authoritative owner change).
@@ -865,17 +876,30 @@ def _apply_owner_reconcile_sql(host, pg_db_name, user, token, slug, current_role
                 "SELECT pg_catalog.pg_get_userbyid(nspowner) FROM pg_catalog.pg_namespace "
                 "WHERE nspname = $1", PREVIEW_HISTORY_SCHEMA)
             # Objects are read SCOPED to this schema in the CONNECTED database (pg_class is per-DB),
-            # so nothing outside the per-PR database is ever enumerated or altered.
+            # so nothing outside the per-PR database is ever enumerated or altered. `table_owned`
+            # flags a sequence that a table column owns (SERIAL/BIGSERIAL via pg_depend deptype 'a',
+            # or IDENTITY via 'i') — such a sequence is transferred WITH its table and must not be
+            # altered standalone. ORDER BY puts tables/views before any remaining standalone
+            # sequence, then by name, for deterministic, dependency-safe output.
             rows = await conn.fetch(
                 "SELECT c.relkind AS relkind, c.relname AS name, "
-                "       pg_catalog.pg_get_userbyid(c.relowner) AS owner "
+                "       pg_catalog.pg_get_userbyid(c.relowner) AS owner, "
+                "       EXISTS (SELECT 1 FROM pg_catalog.pg_depend d "
+                "               WHERE d.classid = 'pg_catalog.pg_class'::regclass "
+                "                 AND d.objid = c.oid "
+                "                 AND d.refclassid = 'pg_catalog.pg_class'::regclass "
+                "                 AND d.refobjsubid > 0 AND d.deptype IN ('a', 'i')) AS table_owned "
                 "FROM pg_catalog.pg_class c "
                 "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
-                "WHERE n.nspname = $1 AND c.relkind IN ('r', 'p', 'S', 'v', 'm')",
+                "WHERE n.nspname = $1 AND c.relkind IN ('r', 'p', 'S', 'v', 'm') "
+                "ORDER BY (c.relkind = 'S'), c.relname",
                 PREVIEW_HISTORY_SCHEMA)
-            objects = [((r["relkind"] if isinstance(r["relkind"], str)
-                         else r["relkind"].decode() if isinstance(r["relkind"], (bytes, bytearray))
-                         else str(r["relkind"])), r["name"], r["owner"]) for r in rows]
+
+            def _kind(v):
+                return (v if isinstance(v, str)
+                        else v.decode() if isinstance(v, (bytes, bytearray)) else str(v))
+            objects = [(_kind(r["relkind"]), r["name"], r["owner"], bool(r["table_owned"]))
+                       for r in rows]
             statements, skips = _owner_reconcile_statements(pg_db_name, slug, db_owner, schema_owner,
                                                             objects, current_role)
             for reason in skips:
@@ -1483,31 +1507,27 @@ def _delete_preview_warehouse(warehouse_id, slug, env, auth_args):
 
 
 def _deployed_app_yaml_text(git_branch, git_url, env):
-    """The committed ``app/app.yaml`` text from the GIT REF ACTUALLY BEING DEPLOYED (``git_url`` at
-    ``git_branch``) — NOT the orchestrator's local working copy, which can diverge when --pr/--branch
-    deploys a different branch or a fork. Tries a local ref first (current checkout / same-repo
-    branch, incl. its remote-tracking ref), then fetches the exact ref from the deploy remote.
+    """The committed ``app/app.yaml`` text from the EXACT GIT REF BEING DEPLOYED — the same remote
+    (``git_url``) and branch (``git_branch``) the subsequent ``apps deploy`` checks out server-side.
 
-    FAIL SAFE: raises ValueError when the file cannot be read from the deployed ref, so a preview is
-    never deployed with a possibly-divergent local env (which, under env_vars override semantics,
-    could drop/overwrite the deployed branch's variables)."""
+    AUTHORITATIVE, never local: it ALWAYS fetches ``git_url`` at ``git_branch`` and reads
+    ``FETCH_HEAD`` — it deliberately does NOT consult the local working copy, a local same-named
+    branch, or an ``origin/<branch>`` tracking ref, any of which can be stale or (for a fork) a
+    same-named but different branch, and would supply the WRONG env under env_vars override semantics.
+
+    FAIL SAFE: raises ValueError when the ref cannot be fetched/read, so a preview is never deployed
+    with a divergent or guessed env (never silently falls back to the local app/app.yaml)."""
     rel = f"{APP_SOURCE_PATH}/app.yaml"
-    for ref in (git_branch, f"origin/{git_branch}"):
-        r = _run(["git", "show", f"{ref}:{rel}"], env, capture=True)
-        if r.returncode == 0 and r.stdout.strip():
-            return r.stdout
-    # Not a local ref (e.g. a fork, or an unfetched branch): fetch the exact ref from the deploy
-    # remote, then read it from FETCH_HEAD.
     f = _run(["git", "fetch", "--depth=1", git_url, git_branch], env, capture=True,
              timeout=DEFAULT_CALL_TIMEOUT)
     if f.returncode == 0:
         r = _run(["git", "show", f"FETCH_HEAD:{rel}"], env, capture=True)
         if r.returncode == 0 and r.stdout.strip():
             return r.stdout
-    raise ValueError(f"could not read {rel} from the deployed ref '{git_branch}' of {git_url}; "
-                     "refusing to deploy with a possibly-divergent local env (the deployment "
-                     "env_vars override replaces app.yaml, so the full committed env must come from "
-                     "the exact source that will run).")
+    raise ValueError(f"could not fetch/read {rel} from the deployed ref '{git_branch}' of {git_url}; "
+                     "refusing to deploy with a possibly-divergent or guessed env (the deployment "
+                     "env_vars override replaces app.yaml, so the full committed env MUST come from "
+                     "the exact remote ref that will run — never a local/tracking copy).")
 
 
 def _parse_app_yaml_env(text, source="the deployed app.yaml"):
