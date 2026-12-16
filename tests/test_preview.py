@@ -2030,18 +2030,32 @@ def test_canonical_target_rejects_overlong_slug():
 
 def test_overlong_slug_collision_pair_both_refused_zero_destructive(monkeypatch):
     """The exact collision pair: two DISTINCT overlong slugs that previously TRUNCATED (at 63 chars)
-    to the SAME destructive target are BOTH refused — in the decider AND the helper — with zero
-    delete-database / create-database, so they can never resolve to the same database."""
-    for slug in ("a" * 56 + "x", "a" * 56 + "y"):
+    to the SAME destructive target. The test builds EVERY component (database resource, endpoint,
+    roles, Postgres name) from that shared TRUNCATED target, so the resource-mismatch guard would
+    NOT catch these — ONLY slug length-validation does. Both slugs must be refused in the decider AND
+    the helper with zero delete/create, so this test fails if length-validation is ever removed."""
+    slug_x, slug_y = "a" * 56 + "x", "a" * 56 + "y"
+    tb = "gor-pr-" + "a" * 56                      # the shared truncated branch id both normalize to
+    assert preview._preview_branch_id(slug_x) == tb == preview._preview_branch_id(slug_y)
+    base = "projects/gor-previews/branches/" + tb
+    db_trunc = base + "/databases/" + tb
+    ep_trunc = base + "/endpoints/primary"
+    role_cur = base + "/roles/gor-" + _CUR_SP
+    role_old = base + "/roles/gor-" + _OLD_SP
+    pg_trunc = preview._pg_db_name(slug_x)         # the shared truncated Postgres name
+    assert pg_trunc == preview._pg_db_name(slug_y)
+    for slug in (slug_x, slug_y):
+        # Every component is consistent with the truncated target, so the resource guard passes; only
+        # the length check can reject -> decider returns no target, helper refuses with no calls.
         action, _reason, target = preview._stale_owner_recreate_decision(
-            slug, _PROJ, _EP_159, _DB_159, "gor_pr_159", _ROLE_OLD, _ROLE_CUR)
+            slug, _PROJ, ep_trunc, db_trunc, pg_trunc, role_old, role_cur)
         assert action == "skip" and target is None
         calls = []
         monkeypatch.setattr(preview.subprocess, "run",
                             lambda cmd, **kw: calls.append(cmd) or _cp(cmd, 0, ""))
         with pytest.raises(ValueError, match="refusing to recreate"):
             preview._recreate_preview_database(
-                slug, _PROJ, _EP_159, _DB_159, "gor_pr_159", _ROLE_CUR, {}, [])
+                slug, _PROJ, ep_trunc, db_trunc, pg_trunc, role_cur, {}, [])
         assert all(c[:3] != ["databricks", "postgres", "delete-database"] for c in calls)
         assert all(c[:3] != ["databricks", "postgres", "create-database"] for c in calls)
 
