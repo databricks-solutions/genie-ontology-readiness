@@ -95,30 +95,29 @@ SP_ID_TIMEOUT = int(os.environ.get("PREVIEW_SP_ID_TIMEOUT", "180"))
 # Values that opt a preview OUT of Lakebase (PREVIEW_LAKEBASE=…); anything else = on.
 _LAKEBASE_OFF_VALUES = {"off", "false", "0", "no", "none", "disable", "disabled"}
 
-# --- Reused-branch ownership reconcile (the "History is off" fix) -------------------------
+# --- Reused-branch stale-owner recreate (the "History is off" fix) ------------------------
 # A per-PR Lakebase branch is REUSED across previews, so on a redeploy under a NEW app service
-# principal the database `gor_pr_<slug>` and its `genie_ontology_readiness` schema can still be
-# OWNED BY A PRIOR app SP. The new SP has only CONNECT/CREATE on the database, so its startup
-# `CREATE TABLE ... IN genie_ontology_readiness` is denied (Postgres 42501) and the app degrades
-# to "History is off". On a reused database preview.py therefore reconciles ownership to the
-# CURRENT app SP (OBJECT-SCOPED ALTER SCHEMA/TABLE/SEQUENCE/… + ALTER DATABASE, confined to the
-# connected per-PR database — never cluster-wide REASSIGN OWNED) BEFORE the app starts, over a brief
-# superuser connection opened AS THE DEPLOYING USER (the previews-project owner / databricks_superuser)
-# — the SAME connection mechanism post_deploy.py uses (asyncpg + a token minted on the endpoint via
-# `postgres generate-database-credential`). Mirrored natively here rather than imported (post_deploy
-# reads globals at import and uses a different subprocess wrapper, which would defeat the mockable
-# `_run` seam the preview tests rely on).
+# principal the per-PR database `gor_pr_<slug>` (and the `genie_ontology_readiness` schema the app
+# creates in it) can still be OWNED BY A PRIOR app SP. The new SP has only CONNECT/CREATE on the
+# database, so its startup `CREATE TABLE ... IN genie_ontology_readiness` is denied (Postgres 42501)
+# and the app degrades to "History is off".
 #
-# The history schema whose ownership is reconciled (mirrors app/server/history_schema.py).
-PREVIEW_HISTORY_SCHEMA = "genie_ontology_readiness"
-# TLS for the brief superuser connection (mirrors post_deploy.py / lakebase_client.py). `require`
-# encrypts but verifies nothing; verify-full builds an SSLContext from a trusted CA bundle.
-PREVIEW_LAKEBASE_SSL_MODE = os.environ.get("PREVIEW_LAKEBASE_SSL_MODE", "verify-full")
-# An app SP's Postgres role login name is the RAW service-principal client-id UUID (set as
-# `postgres_role` in _ensure_sp_postgres_role; also the app's resolve_lakebase_user fallback). This
-# matches that UUID shape and is the ONLY owner preview.py will REASSIGN from: any owner that is NOT
-# a UUID (a human user email, databricks_superuser, or another built-in) is treated as NOT a prior
-# app SP and is left untouched (fail safe) — preview.py never wrests ownership from a human/superuser.
+# Reassigning ownership in-Postgres is NOT possible under the real Lakebase privilege model: the
+# deploying user is not a Postgres superuser, is not a member of the prior SP role, and cannot
+# `SET ROLE databricks_superuser` — a live run proved `ALTER ... OWNER` is rejected (42501). So the
+# fix is a CONTROL-PLANE recreate: when the per-PR database's OWNING ROLE (read authoritatively from
+# `postgres get-database` → status.role) is a STALE prior-app-SP role, DELETE the per-PR database and
+# re-CREATE it (via `databricks postgres` delete-database / create-database — never Postgres SQL) so
+# the fresh database is OWNED BY THE CURRENT app SP (the same spec.role create path preview.py already
+# uses). The app's start_history then creates its schema+tables as owner → history on. This DISCARDS
+# the disposable preview DB's prior history (accepted + logged). All of it is hard-scoped to exactly
+# this slug's gor-pr-<slug> branch + database, fail-safe on unrecognized owners, and failure-isolated.
+#
+# An app SP's Postgres role id is `gor-<service-principal client-id UUID>` (see _pg_role_id /
+# _ensure_sp_postgres_role). This matches that UUID shape and is the ONLY owner preview.py will
+# recreate FROM: any owner whose role id is not `gor-<uuid>` (a human, databricks_superuser, or
+# another built-in) is NOT recognized as a prior app SP and is left untouched (fail safe) — preview.py
+# never deletes a database owned by a human/superuser.
 _SP_ROLE_UUID_RE = re.compile(r"\A[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
                               r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z")
 
@@ -574,7 +573,7 @@ def _pg_db_name(slug):
 
 
 def _provision_preview_lakebase(project_id, slug, sp_client_id, env, auth_args, *,
-                                source_branch_id, ttl, user_email=""):
+                                source_branch_id, ttl):
     """Create-or-reuse the dedicated project, the per-PR branch (copy-on-write off the source
     branch), its read-write endpoint, the app SP's OWNING Postgres role, and the database. Returns
     the attach destination ``{"branch", "database", "endpoint"}``; raises ValueError on a hard
@@ -622,14 +621,14 @@ def _provision_preview_lakebase(project_id, slug, sp_client_id, env, auth_args, 
     _pg_ensure("get-database", database,
                ["create-database", branch, "--database-id", branch_id, "--json", db_body],
                env, auth_args, "Lakebase database")
-    # REUSED database: its `genie_ontology_readiness` schema (and the database itself) may be OWNED
-    # BY A PRIOR app SP, so THIS (new) SP would be denied CREATE TABLE and the preview would show
-    # "History is off". Reconcile ownership to the current SP BEFORE compute starts. On a FRESH
-    # create (just made OWNED BY this SP via spec.role) there is nothing to reconcile, so this is
-    # skipped. Scoped strictly to this gor_pr_<slug> database, fail-safe, and failure-isolated.
+    # REUSED database: it may still be OWNED BY A PRIOR app SP, so THIS (new) SP would be denied
+    # CREATE TABLE and the preview would show "History is off". If so, RECREATE it fresh (owned by
+    # the current SP) via the control plane BEFORE compute starts. On a FRESH create (just made OWNED
+    # BY this SP via spec.role) there is nothing to reconcile, so this is skipped. Hard-scoped to this
+    # gor-pr-<slug> branch + database, fail-safe on unrecognized owners, and failure-isolated.
     if db_existed:
-        _reconcile_preview_db_ownership(endpoint, database, slug, sp_client_id, user_email,
-                                        env, auth_args)
+        _reconcile_preview_db_ownership(branch, database, branch_id, slug, role_name,
+                                        sp_client_id, endpoint, env, auth_args)
     # Diagnostic ONLY (never rendered): surface the resolved underscore Postgres name so the
     # live operator can see the databricks-postgres trap is handled by runtime resolution.
     pg_name = _postgres_database_name(database, env, auth_args)
@@ -705,284 +704,183 @@ def _ensure_sp_postgres_role(branch, sp_client_id, env, auth_args):
     return name
 
 
-def _endpoint_host(endpoint, env, auth_args):
-    """The host of an Autoscaling compute endpoint (``get-endpoint … .status.hosts.host``), or ""
-    if it cannot be read. Mirrors post_deploy._endpoint_host."""
-    ep = _pg_get_json("get-endpoint", endpoint, env, auth_args)
-    if ep:
-        return (((ep.get("status") or {}).get("hosts") or {}).get("host")) or ""
-    return ""
-
-
-def _pg_generate_credential(endpoint, env, auth_args):
-    """A short-lived OAuth token for the Autoscaling endpoint, minted via
-    ``postgres generate-database-credential`` (mirrors post_deploy._credential_autoscaling). "" on
-    any failure — the caller then skips the ownership reconcile (fail safe)."""
-    r = _run(["databricks", "postgres", "generate-database-credential", endpoint, *auth_args,
-              "--output", "json"], env, capture=True, timeout=LAKEBASE_CALL_TIMEOUT)
-    if r.returncode:
-        return ""
-    try:
-        parsed = json.loads(r.stdout) if r.stdout.strip() else {}
-    except (ValueError, TypeError):
-        return ""
-    return (parsed.get("token") or "") if isinstance(parsed, dict) else ""
-
-
-def _lakebase_ssl():
-    """The asyncpg ``ssl`` arg for PREVIEW_LAKEBASE_SSL_MODE (mirrors post_deploy._lakebase_ssl):
-    verify-ca / verify-full build an SSLContext from a trusted CA bundle (the Lakebase endpoint is
-    publicly signed); any other mode passes through as the plain string."""
-    import ssl
-    mode = (PREVIEW_LAKEBASE_SSL_MODE or "").lower()
-    if mode not in ("verify-ca", "verify-full"):
-        return PREVIEW_LAKEBASE_SSL_MODE
-    try:
-        import certifi
-        ctx = ssl.create_default_context(cafile=certifi.where())
-    except Exception:
-        ctx = ssl.create_default_context()
-    if mode == "verify-ca":
-        ctx.check_hostname = False
-    return ctx
-
-
 def _looks_like_app_sp_role(role):
-    """True only when ``role`` is a service-principal client-id UUID — the ONLY owner preview.py
-    will REASSIGN from. Fail-safe: a human user email, databricks_superuser, or any non-UUID role
-    is NOT recognized as a prior app SP and is never reassigned."""
+    """True only when ``role`` is a service-principal client-id UUID — the UUID portion of an app
+    SP's ``gor-<uuid>`` Postgres role id. Fail-safe: a human user, databricks_superuser, or any
+    non-UUID role is NOT recognized as a prior app SP."""
     return bool(role and _SP_ROLE_UUID_RE.match(role.strip()))
 
 
+def _is_app_sp_role_id(role_id):
+    """True only when ``role_id`` is an app SP's Postgres role id ``gor-<uuid>`` — the ONLY owner
+    preview.py will recreate FROM. A human/databricks_superuser/other role id is NOT a prior app SP
+    (fail safe: never delete a database owned by such a role)."""
+    role_id = (role_id or "").strip()
+    return role_id.startswith("gor-") and _looks_like_app_sp_role(role_id[len("gor-"):])
+
+
 def _redact_role(role):
-    """A redaction-safe rendering of a Postgres role for logs: an SP UUID shows only its prefix;
-    any other role (e.g. a human email) is fully masked, so the log never leaks a principal."""
+    """A redaction-safe rendering of a Postgres role / role id for logs: a recognized app SP role
+    (``gor-<uuid>`` or a bare uuid) shows only a short prefix; anything else is fully masked so the
+    log never leaks a principal."""
     role = (role or "").strip()
     if not role:
         return "<none>"
-    if _SP_ROLE_UUID_RE.match(role):
-        return role[:8] + "…"
+    core = role[len("gor-"):] if role.startswith("gor-") else role
+    if _SP_ROLE_UUID_RE.match(core):
+        return f"{core[:8]}…(sp)"
     return "<redacted-non-sp-role>"
-
-
-def _q(ident):
-    """A safely double-quoted Postgres identifier (embedded quotes doubled). The owner role is also
-    quoted this way; role/object names come from pg_catalog, but quoting keeps the DDL robust."""
-    return '"' + str(ident).replace('"', '""') + '"'
 
 
 def _is_safe_preview_endpoint(endpoint, slug):
     """True ONLY for this slug's per-PR compute endpoint
     ``projects/<project>/branches/gor-pr-<slug>/endpoints/<id>`` — the branch-level guard that keeps
-    the reconcile from ever operating against the ``production`` source branch, the shared project,
+    the recreate from ever operating against the ``production`` source branch, the shared project,
     or any other branch. Mirrors _is_safe_preview_branch, extended to the endpoint path."""
     m = re.fullmatch(r"projects/[a-z0-9-]+/branches/(gor-pr-[a-z0-9-]+)/endpoints/[a-z0-9-]+",
                      (endpoint or "").strip())
     return bool(m and m.group(1) == _preview_branch_id(slug))
 
 
-# pg_class.relkind -> the ALTER verb for an ownership change. Only these object kinds are reconciled
-# (the history schema holds tables + their sequences; views/matviews are covered defensively).
-_RELKIND_ALTER = {"r": "TABLE", "p": "TABLE", "S": "SEQUENCE", "v": "VIEW", "m": "MATERIALIZED VIEW"}
+def _is_safe_preview_database(database_resource, slug):
+    """True ONLY for this slug's per-PR database resource
+    ``projects/<project>/branches/gor-pr-<slug>/databases/gor-pr-<slug>`` — the hard guard on the
+    DELETE target, so delete/recreate can NEVER hit the shared project, the ``production`` branch,
+    a dev/stg/prod database, or any non-``gor-pr-<slug>`` database. Both the branch AND database id
+    components must equal this slug's ``gor-pr-<slug>``."""
+    m = re.fullmatch(r"projects/[a-z0-9-]+/branches/(gor-pr-[a-z0-9-]+)/databases/(gor-pr-[a-z0-9-]+)",
+                     (database_resource or "").strip())
+    bid = _preview_branch_id(slug)
+    return bool(m and m.group(1) == bid and m.group(2) == bid)
 
 
-def _owner_reconcile_statements(pg_db_name, slug, db_owner, schema_owner, schema_objects,
-                                current_role):
-    """PURE planner: OBJECT-SCOPED ownership-transfer SQL that reconciles the per-PR database's
-    ``genie_ontology_readiness`` schema (and the objects IN it, and optionally the database) to
-    ``current_role``, plus a list of human-readable skip reasons.
+def _db_owner_role(database_resource, env, auth_args):
+    """The RESOURCE path of the role that OWNS the per-PR database, read authoritatively from the
+    CONTROL PLANE (``postgres get-database`` -> status.role, else spec.role). "" if it cannot be
+    read. No SQL connection needed — this matched the live Postgres owner in testing."""
+    d = _pg_get_json("get-database", database_resource, env, auth_args)
+    if not d:
+        return ""
+    return ((d.get("status") or {}).get("role") or (d.get("spec") or {}).get("role") or "").strip()
 
-    Deliberately NOT ``REASSIGN OWNED BY`` — that reassigns EVERY object the old role owns across the
-    whole cluster (other databases, tablespaces), which a per-DB connection cannot contain. Instead
-    this emits ``ALTER SCHEMA`` / ``ALTER TABLE|SEQUENCE|VIEW|MATERIALIZED VIEW`` / ``ALTER DATABASE``
-    confined to the connected per-PR database only.
 
-    Safety enforced HERE so the I/O path cannot run a stray statement:
-      * PREFIX GUARD — no statements unless ``pg_db_name`` is EXACTLY this slug's ``gor_pr_<slug>``.
-      * FAIL-SAFE on unknown owners — only transfers FROM an owner that is a prior app SP (a UUID); a
-        human / superuser / unknown owner is recorded as a skip and left untouched.
-      * IDEMPOTENT — objects/schema/database already owned by ``current_role`` yield no statement.
+def _stale_owner_recreate_decision(pg_db_name, slug, endpoint, database_resource, owner_role,
+                                   current_role):
+    """PURE decider: whether to recreate the per-PR database because its owner is a STALE prior app
+    SP. Returns ``(action, reason)`` with ``action`` in ``{"recreate", "noop", "skip"}``.
 
-    ``schema_objects`` is a list of ``(relkind, name, owner[, table_owned_seq])`` rows read from
-    pg_catalog SCOPED to the connected database's ``genie_ontology_readiness`` schema, ordered so
-    tables/views precede any remaining standalone sequences. ``table_owned_seq`` (4th element, for a
-    sequence) marks a SERIAL/BIGSERIAL/IDENTITY sequence that a table in this schema owns — those are
-    SKIPPED: changing a table's owner automatically transfers its dependent sequences, and a
-    standalone ``ALTER SEQUENCE ... OWNER`` on a table-linked sequence is REJECTED by Postgres.
-    Returns ``(statements, skips)``."""
-    skips = []
+    ALL destructive-scoping guards live HERE (and the orchestrator re-checks), so a delete can only
+    ever target this slug's own per-PR database:
+      * ENDPOINT/BRANCH GUARD — the endpoint must be ``.../branches/gor-pr-<slug>/endpoints/...``.
+      * DATABASE-RESOURCE GUARD — the delete target must be
+        ``.../branches/gor-pr-<slug>/databases/gor-pr-<slug>``.
+      * DB-NAME GUARD — the resolved Postgres name must be EXACTLY ``gor_pr_<slug>``.
+      * REFUSE UNRESOLVED — a missing db name or owning role -> skip (never act on a guess).
+      * FAIL-SAFE — recreate ONLY when the owning role id is ``gor-<uuid>`` (a prior app SP) and
+        differs from the current app SP role; a human / databricks_superuser / unrecognized owner is
+        skipped (never deleted). Already-current owner -> no-op (idempotent)."""
+    if not _is_safe_preview_endpoint(endpoint, slug):
+        return "skip", (f"endpoint '{endpoint}' is not this preview's gor-pr-{slug} branch endpoint "
+                        "(branch guard)")
+    if not _is_safe_preview_database(database_resource, slug):
+        return "skip", (f"database resource '{database_resource}' is not this preview's "
+                        f"gor-pr-{slug} database (resource guard)")
     expected = _pg_db_name(slug)
+    if not pg_db_name:
+        return "skip", "could not resolve the live database name (refusing to act on an assumed target)"
     if pg_db_name != expected:
-        return [], [f"resolved database '{pg_db_name}' is not this preview's '{expected}' — "
-                    "refusing to touch ownership (prefix guard)"]
-    if not current_role:
-        return [], ["the current app SP Postgres role is unknown — skipping ownership reconcile"]
-    statements = []
-    cur_q = _q(current_role)
-    schema_q = _q(PREVIEW_HISTORY_SCHEMA)
-
-    def _transfer(owner, label, emit):
-        """Append ``emit`` when ``owner`` is a prior app SP that is not already the current role;
-        skip (log) a non-SP owner; no-op when already current."""
-        owner = (owner or "").strip()
-        if not owner or owner == current_role:
-            return
-        if not _looks_like_app_sp_role(owner):
-            skips.append(f"{label} is owned by {_redact_role(owner)}, which is NOT a prior app "
-                         "service principal — leaving ownership unchanged (fail safe)")
-            return
-        statements.append(emit)
-
-    # 1. the schema object itself.
-    _transfer(schema_owner, f"schema {PREVIEW_HISTORY_SCHEMA}",
-              f'ALTER SCHEMA {schema_q} OWNER TO {cur_q}')
-    # 2. every table/view/matview IN that schema (object-scoped; never cluster-wide). A
-    #    table-owned (SERIAL/BIGSERIAL/IDENTITY) sequence is SKIPPED — it follows its table's owner
-    #    automatically, and altering it standalone is rejected by Postgres.
-    for obj in (schema_objects or []):
-        relkind, name, owner = obj[0], obj[1], obj[2]
-        table_owned_seq = obj[3] if len(obj) > 3 else False
-        verb = _RELKIND_ALTER.get(relkind)
-        if not verb:
-            continue
-        if relkind == "S" and table_owned_seq:
-            continue  # dependent sequence — transferred with its owning table
-        _transfer(owner, f"{PREVIEW_HISTORY_SCHEMA}.{name}",
-                  f'ALTER {verb} {schema_q}.{_q(name)} OWNER TO {cur_q}')
-    # 3. the single validated per-PR database (optional, authoritative owner change).
-    _transfer(db_owner, "database", f'ALTER DATABASE {_q(pg_db_name)} OWNER TO {cur_q}')
-    return statements, skips
+        return "skip", f"resolved database '{pg_db_name}' is not this preview's '{expected}' (prefix guard)"
+    cur = (current_role or "").strip()
+    owner = (owner_role or "").strip()
+    if not cur:
+        return "skip", "the current app SP Postgres role is unknown"
+    if not owner:
+        return "skip", "could not resolve the database's current owning role (refusing to guess)"
+    owner_id = owner.rsplit("/", 1)[-1]
+    cur_id = cur.rsplit("/", 1)[-1]
+    if owner_id == cur_id:
+        return "noop", "the current app SP already owns the per-PR database"
+    if not _is_app_sp_role_id(owner_id):
+        return "skip", (f"the database is owned by {_redact_role(owner_id)}, which is NOT a prior "
+                        "app service principal — refusing to recreate (fail safe)")
+    return "recreate", (f"the per-PR database is owned by a prior app SP {_redact_role(owner_id)} "
+                        f"!= current {_redact_role(cur_id)}")
 
 
-def _apply_owner_reconcile_sql(host, pg_db_name, user, token, slug, current_role):
-    """Open the brief superuser connection (asyncpg, as the deploying user) to ``pg_db_name``,
-    detect the owners of the database, the ``genie_ontology_readiness`` schema, and every object IN
-    that schema, then run the object-scoped reconcile plan INSIDE A SINGLE TRANSACTION so a mid-way
-    failure rolls back (never a half-applied ownership state). Separated from the orchestrator so
-    tests can stub the DB round-trip; raises on a connection/SQL failure (the orchestrator isolates
-    it)."""
-    import asyncio
-
-    async def _go():
-        import asyncpg
-        conn = await asyncpg.connect(host=host, port=5432, database=pg_db_name, user=user,
-                                     password=token, ssl=_lakebase_ssl(),
-                                     timeout=LAKEBASE_CALL_TIMEOUT)
-        try:
-            db_owner = await conn.fetchval(
-                "SELECT pg_catalog.pg_get_userbyid(datdba) FROM pg_catalog.pg_database "
-                "WHERE datname = current_database()")
-            schema_owner = await conn.fetchval(
-                "SELECT pg_catalog.pg_get_userbyid(nspowner) FROM pg_catalog.pg_namespace "
-                "WHERE nspname = $1", PREVIEW_HISTORY_SCHEMA)
-            # Objects are read SCOPED to this schema in the CONNECTED database (pg_class is per-DB),
-            # so nothing outside the per-PR database is ever enumerated or altered. `table_owned`
-            # flags a sequence that a table column owns (SERIAL/BIGSERIAL via pg_depend deptype 'a',
-            # or IDENTITY via 'i') — such a sequence is transferred WITH its table and must not be
-            # altered standalone. ORDER BY puts tables/views before any remaining standalone
-            # sequence, then by name, for deterministic, dependency-safe output.
-            rows = await conn.fetch(
-                "SELECT c.relkind AS relkind, c.relname AS name, "
-                "       pg_catalog.pg_get_userbyid(c.relowner) AS owner, "
-                "       EXISTS (SELECT 1 FROM pg_catalog.pg_depend d "
-                "               WHERE d.classid = 'pg_catalog.pg_class'::regclass "
-                "                 AND d.objid = c.oid "
-                "                 AND d.refclassid = 'pg_catalog.pg_class'::regclass "
-                "                 AND d.refobjsubid > 0 AND d.deptype IN ('a', 'i')) AS table_owned "
-                "FROM pg_catalog.pg_class c "
-                "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
-                "WHERE n.nspname = $1 AND c.relkind IN ('r', 'p', 'S', 'v', 'm') "
-                "ORDER BY (c.relkind = 'S'), c.relname",
-                PREVIEW_HISTORY_SCHEMA)
-
-            def _kind(v):
-                return (v if isinstance(v, str)
-                        else v.decode() if isinstance(v, (bytes, bytearray)) else str(v))
-            objects = [(_kind(r["relkind"]), r["name"], r["owner"], bool(r["table_owned"]))
-                       for r in rows]
-            statements, skips = _owner_reconcile_statements(pg_db_name, slug, db_owner, schema_owner,
-                                                            objects, current_role)
-            for reason in skips:
-                print(f"  (owner reconcile) {reason}")
-            if not statements:
-                print(f"  Lakebase ownership on {pg_db_name} already current "
-                      f"(db owner {_redact_role(db_owner)}, schema owner {_redact_role(schema_owner)})"
-                      "; nothing to reconcile")
-                return
-            print(f"  reconciling Lakebase ownership on {pg_db_name}: db owner "
-                  f"{_redact_role(db_owner)} / schema owner {_redact_role(schema_owner)} -> "
-                  f"{_redact_role(current_role)} ({len(statements)} object-scoped statement(s))")
-            # ONE transaction: all-or-nothing, so a failure mid-way leaves nothing committed.
-            async with conn.transaction():
-                for stmt in statements:
-                    await conn.execute(stmt)
-            print(f"  reconciled Lakebase ownership on {pg_db_name} "
-                  f"({len(statements)} statement(s))")
-        finally:
-            await conn.close()
-
-    asyncio.run(_go())
+def _recreate_preview_database(branch, database_resource, database_id, slug, role_name, env, auth_args):
+    """CONTROL-PLANE recreate (never Postgres SQL): delete the stale-owned per-PR database, then
+    re-create it fresh OWNED BY THE CURRENT app SP role (``spec.role``) — the same create path
+    _provision_preview_lakebase uses. DATA-LOSING for this disposable preview DB (accepted). Raises
+    ValueError on failure; a create failure AFTER a successful delete is a CRITICAL, loudly-surfaced
+    error (the branch is left without its database until the next deploy)."""
+    print(f"  deleting stale-owned preview database {database_resource} (control plane)")
+    d = _run(["databricks", "postgres", "delete-database", database_resource, *auth_args],
+             env, capture=True, timeout=LAKEBASE_CALL_TIMEOUT)
+    if d.returncode and not any(s in (d.stdout + d.stderr).lower()
+                                for s in ("does not exist", "not found",
+                                          "resource_does_not_exist", "no such")):
+        raise ValueError(f"could not delete stale preview database {database_resource}: "
+                         f"{(d.stderr or d.stdout).strip()[:160] or 'delete-database failed'}")
+    # delete-database waits for completion by default, so the database is gone here; a fresh create
+    # must succeed. Any failure (including an unexpected ALREADY_EXISTS) is a CRITICAL error — do NOT
+    # treat already-exists as success, or a still-stale database would be reported as recreated.
+    db_body = json.dumps({"spec": {"postgres_database": _pg_db_name(slug), "role": role_name}})
+    c = _run(["databricks", "postgres", "create-database", branch, "--database-id", database_id,
+              "--json", db_body, *auth_args], env, capture=True, timeout=LAKEBASE_CALL_TIMEOUT)
+    if c.returncode:
+        raise ValueError(
+            f"CRITICAL: deleted stale preview database {database_resource} but FAILED to recreate "
+            f"it ({(c.stderr or c.stdout).strip()[:160] or 'create-database failed'}); the per-PR "
+            "branch is left WITHOUT its database — re-run the deploy to recreate it before using "
+            "this preview.")
 
 
-def _reconcile_preview_db_ownership(endpoint, database_resource, slug, sp_client_id, user_email,
-                                    env, auth_args):
-    """On a REUSED per-PR database, reconcile ownership of the ``genie_ontology_readiness`` schema
-    and its objects (and the database) to the CURRENT app SP, so the SP can create/own its history
-    tables and the preview is NOT stuck on "History is off".
+def _reconcile_preview_db_ownership(branch, database_resource, database_id, slug, role_name,
+                                    sp_client_id, endpoint, env, auth_args):
+    """On a REUSED per-PR database, if the database is OWNED BY A STALE prior app SP, RECREATE it
+    fresh (control plane) so it is owned by the CURRENT app SP and the app's start_history can create
+    its schema+tables as owner -> history on.
 
-    Runs object-scoped ownership DDL over a brief superuser connection opened AS THE DEPLOYING USER.
-    SAFETY, in layers:
-      * BRANCH/ENDPOINT GUARD — the endpoint must be exactly this slug's per-PR branch
-        (``.../branches/gor-pr-<slug>/endpoints/...``); the ``production`` branch, the shared
-        project, or any other branch is refused. The database name must be exactly ``gor_pr_<slug>``.
-      * REFUSE UNRESOLVED — if the live database name cannot be resolved, do NOT guess/assume a name;
-        skip. (The endpoint is validated as-is, never fabricated.)
-      * OBJECT-SCOPED — only ALTERs objects IN the connected per-PR database; never REASSIGN OWNED,
-        so nothing cluster-wide (other databases, tablespaces) is ever touched.
-      * FAIL-SAFE — transfers only FROM a role recognized as a prior app SP (a UUID); a human /
-        superuser / unknown owner is logged and skipped.
-      * ATOMIC — all statements run in one transaction (rollback on partial failure).
+    SAFETY, in layers (so a delete can only ever target this slug's own per-PR database):
+      * ENDPOINT/BRANCH + DATABASE-RESOURCE + DB-NAME GUARDS — enforced by the pure decider AND
+        re-checked implicitly here; a ``production``/shared/dev/stg/prod or non-``gor-pr-<slug>``
+        target is impossible.
+      * REFUSE UNRESOLVED — a missing db name / owning role -> skip (never act on a guess).
+      * CONTROL-PLANE ONLY — the owner is read from ``get-database`` (status.role) and the recreate
+        is ``postgres delete-database`` + ``create-database``; no Postgres SQL / superuser needed.
+      * FAIL-SAFE — recreate ONLY from a ``gor-<uuid>`` prior app SP owner; a human / superuser /
+        unrecognized owner is logged and skipped (never deleted).
       * FAILURE-ISOLATED — never raises; a failure leaves the reconcile undone and the deploy
-        proceeds (the app itself is unaffected).
+        proceeds (a delete-then-create failure is surfaced LOUDLY as CRITICAL).
+      * IDEMPOTENT — once the current SP owns the fresh database, a re-run is a no-op.
 
     FOLLOW-UP (out of scope here): scripts/post_deploy.py (real dev/stg/prod deploys) carries the
     same latent "owner assumed fresh" assumption, but is not currently biting (stable prod SP). If a
-    prod SP ever rotates, give post_deploy.py an equivalent reconcile."""
+    prod SP ever rotates, give post_deploy.py an equivalent recreate."""
     try:
         if not sp_client_id:
             print("  (owner reconcile) the app SP id is unknown — skipping")
             return
-        if not user_email:
-            print("  (owner reconcile) no deploying-user identity to connect as — skipping")
-            return
-        # BRANCH/ENDPOINT GUARD: refuse anything that is not THIS slug's per-PR compute endpoint
-        # (so a production/shared endpoint can never be operated on, even if the DB name looks right).
-        if not _is_safe_preview_endpoint(endpoint, slug):
-            print(f"  (owner reconcile) endpoint '{endpoint}' is not this preview's "
-                  f"gor-pr-{slug} branch endpoint — skipping (branch guard)")
-            return
-        # REFUSE UNRESOLVED: resolve the live underscore database name; NEVER fall back to a guess.
         pg_db_name = _postgres_database_name(database_resource, env, auth_args)
-        if not pg_db_name:
-            print("  (owner reconcile) could not resolve the live database name — skipping "
-                  "(refusing to operate on an assumed target)")
+        owner_role = _db_owner_role(database_resource, env, auth_args)
+        action, reason = _stale_owner_recreate_decision(pg_db_name, slug, endpoint,
+                                                        database_resource, owner_role, role_name)
+        if action == "noop":
+            print("  Lakebase per-PR database already owned by the current app SP; "
+                  "no recreate needed")
             return
-        if pg_db_name != _pg_db_name(slug):
-            print(f"  (owner reconcile) resolved database '{pg_db_name}' is not "
-                  f"'{_pg_db_name(slug)}' — skipping (prefix guard)")
+        if action == "skip":
+            print(f"  (owner reconcile) {reason} — skipping")
             return
-        host = _endpoint_host(endpoint, env, auth_args)
-        if not host:
-            print("  (owner reconcile) could not resolve the endpoint host — skipping")
-            return
-        token = _pg_generate_credential(endpoint, env, auth_args)
-        if not token:
-            print("  (owner reconcile) could not mint a database credential — skipping")
-            return
-        _apply_owner_reconcile_sql(host, pg_db_name, user_email, token, slug, sp_client_id)
-    except Exception as exc:  # noqa: BLE001 — a reconcile failure must never abort the deploy
-        print(f"  (warning) Lakebase ownership reconcile failed ({type(exc).__name__}: "
-              f"{str(exc)[:120]}); continuing — history may remain off until ownership is fixed")
+        print(f"  recreating stale-owned preview database {pg_db_name} ({reason}); "
+              "prior preview history discarded")
+        _recreate_preview_database(branch, database_resource, database_id, slug, role_name,
+                                   env, auth_args)
+        print(f"  recreated preview database {pg_db_name} owned by the current app SP "
+              "(history will initialize on app start)")
+    except Exception as exc:  # noqa: BLE001 — a recreate failure must never abort the deploy
+        print(f"  (warning) Lakebase database recreate failed ({type(exc).__name__}: "
+              f"{str(exc)[:200]}); continuing — history may remain off until it is recreated")
 
 
 def _attached_lakebase_branch(app):
@@ -1109,8 +1007,7 @@ def _ensure_lakebase_detached(app_name, resource_app, git_app, env, auth_args):
     return False
 
 
-def _reconcile_preview_lakebase(app_name, app, project_id, slug, lakebase_on, env, auth_args, *,
-                                user_email=""):
+def _reconcile_preview_lakebase(app_name, app, project_id, slug, lakebase_on, env, auth_args):
     """Bring the app to the intended history state, FAILURE-ISOLATED (never raises) so the git
     deploy always runs and the app always reaches RUNNING.
 
@@ -1141,8 +1038,7 @@ def _reconcile_preview_lakebase(app_name, app, project_id, slug, lakebase_on, en
         # auto-deploy container already has both its role and the attached resource.
         sp = _resolve_sp_client_id(app_name, env, auth_args, initial=_sp_client_id(app))
         prov = _provision_preview_lakebase(project_id, slug, sp, env, auth_args,
-                                           source_branch_id=source_branch, ttl=ttl,
-                                           user_email=user_email)
+                                           source_branch_id=source_branch, ttl=ttl)
         _attach_lakebase(app_name, app, _lakebase_postgres_resource(prov), env, auth_args)
         return True
     except (ValueError, OSError) as exc:
@@ -1841,8 +1737,7 @@ def main(argv=None):
         # Fully failure-isolated: ANY error (provision/attach/role) degrades to a stateless app and
         # the deploy still runs; opt-out or a failed provision leaves NO lakebase-db attached.
         history_attached = _reconcile_preview_lakebase(app_name, app_for_reconcile, project_id, slug,
-                                                       lakebase_on, env, auth_args,
-                                                       user_email=deploy_user)
+                                                       lakebase_on, env, auth_args)
         # The app must be RUNNING before `apps deploy` (the CLI refuses otherwise, "Cannot deploy
         # app ... as it is not in RUNNING state"): start it and wait for compute ACTIVE. Idempotent
         # for an already-running existing preview (reconcile path).
