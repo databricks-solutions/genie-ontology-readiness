@@ -101,7 +101,8 @@ _LAKEBASE_OFF_VALUES = {"off", "false", "0", "no", "none", "disable", "disabled"
 # OWNED BY A PRIOR app SP. The new SP has only CONNECT/CREATE on the database, so its startup
 # `CREATE TABLE ... IN genie_ontology_readiness` is denied (Postgres 42501) and the app degrades
 # to "History is off". On a reused database preview.py therefore reconciles ownership to the
-# CURRENT app SP (REASSIGN OWNED + ALTER DATABASE OWNER) BEFORE the app starts, over a brief
+# CURRENT app SP (OBJECT-SCOPED ALTER SCHEMA/TABLE/SEQUENCE/… + ALTER DATABASE, confined to the
+# connected per-PR database — never cluster-wide REASSIGN OWNED) BEFORE the app starts, over a brief
 # superuser connection opened AS THE DEPLOYING USER (the previews-project owner / databricks_superuser)
 # — the SAME connection mechanism post_deploy.py uses (asyncpg + a token minted on the endpoint via
 # `postgres generate-database-credential`). Mirrored natively here rather than imported (post_deploy
@@ -764,20 +765,46 @@ def _redact_role(role):
     return "<redacted-non-sp-role>"
 
 
-def _owner_reconcile_statements(pg_db_name, slug, db_owner, schema_owner, current_role):
-    """PURE planner: the SQL to reconcile ownership of the per-PR database + its history schema to
-    ``current_role`` (the current app SP's Postgres role), plus a list of human-readable skip
-    reasons. All three safety properties are enforced HERE so the I/O path cannot run a stray
-    statement:
+def _q(ident):
+    """A safely double-quoted Postgres identifier (embedded quotes doubled). The owner role is also
+    quoted this way; role/object names come from pg_catalog, but quoting keeps the DDL robust."""
+    return '"' + str(ident).replace('"', '""') + '"'
 
-      * PREFIX GUARD — returns NO statements unless ``pg_db_name`` is EXACTLY this slug's
-        ``gor_pr_<slug>`` database (so the reconcile can only ever touch the per-PR database).
-      * FAIL-SAFE on unknown owners — only REASSIGN from an owner that is a prior app SP (a UUID);
-        a human/superuser owner is recorded as a skip and left untouched.
-      * IDEMPOTENT — when the database and schema are already owned by ``current_role`` (or the
-        schema is absent), returns no statements.
 
-    Returns ``(statements, skips)``."""
+def _is_safe_preview_endpoint(endpoint, slug):
+    """True ONLY for this slug's per-PR compute endpoint
+    ``projects/<project>/branches/gor-pr-<slug>/endpoints/<id>`` — the branch-level guard that keeps
+    the reconcile from ever operating against the ``production`` source branch, the shared project,
+    or any other branch. Mirrors _is_safe_preview_branch, extended to the endpoint path."""
+    m = re.fullmatch(r"projects/[a-z0-9-]+/branches/(gor-pr-[a-z0-9-]+)/endpoints/[a-z0-9-]+",
+                     (endpoint or "").strip())
+    return bool(m and m.group(1) == _preview_branch_id(slug))
+
+
+# pg_class.relkind -> the ALTER verb for an ownership change. Only these object kinds are reconciled
+# (the history schema holds tables + their sequences; views/matviews are covered defensively).
+_RELKIND_ALTER = {"r": "TABLE", "p": "TABLE", "S": "SEQUENCE", "v": "VIEW", "m": "MATERIALIZED VIEW"}
+
+
+def _owner_reconcile_statements(pg_db_name, slug, db_owner, schema_owner, schema_objects,
+                                current_role):
+    """PURE planner: OBJECT-SCOPED ownership-transfer SQL that reconciles the per-PR database's
+    ``genie_ontology_readiness`` schema (and the objects IN it, and optionally the database) to
+    ``current_role``, plus a list of human-readable skip reasons.
+
+    Deliberately NOT ``REASSIGN OWNED BY`` — that reassigns EVERY object the old role owns across the
+    whole cluster (other databases, tablespaces), which a per-DB connection cannot contain. Instead
+    this emits ``ALTER SCHEMA`` / ``ALTER TABLE|SEQUENCE|VIEW|MATERIALIZED VIEW`` / ``ALTER DATABASE``
+    confined to the connected per-PR database only.
+
+    Safety enforced HERE so the I/O path cannot run a stray statement:
+      * PREFIX GUARD — no statements unless ``pg_db_name`` is EXACTLY this slug's ``gor_pr_<slug>``.
+      * FAIL-SAFE on unknown owners — only transfers FROM an owner that is a prior app SP (a UUID); a
+        human / superuser / unknown owner is recorded as a skip and left untouched.
+      * IDEMPOTENT — objects/schema/database already owned by ``current_role`` yield no statement.
+
+    ``schema_objects`` is a list of ``(relkind, name, owner)`` rows read from pg_catalog SCOPED to
+    the connected database's ``genie_ontology_readiness`` schema. Returns ``(statements, skips)``."""
     skips = []
     expected = _pg_db_name(slug)
     if pg_db_name != expected:
@@ -786,34 +813,43 @@ def _owner_reconcile_statements(pg_db_name, slug, db_owner, schema_owner, curren
     if not current_role:
         return [], ["the current app SP Postgres role is unknown — skipping ownership reconcile"]
     statements = []
-    reassigned = set()
-    for label, owner in (("database", db_owner), (f"schema {PREVIEW_HISTORY_SCHEMA}", schema_owner)):
+    cur_q = _q(current_role)
+    schema_q = _q(PREVIEW_HISTORY_SCHEMA)
+
+    def _transfer(owner, label, emit):
+        """Append ``emit`` when ``owner`` is a prior app SP that is not already the current role;
+        skip (log) a non-SP owner; no-op when already current."""
         owner = (owner or "").strip()
         if not owner or owner == current_role:
-            continue
+            return
         if not _looks_like_app_sp_role(owner):
             skips.append(f"{label} is owned by {_redact_role(owner)}, which is NOT a prior app "
                          "service principal — leaving ownership unchanged (fail safe)")
+            return
+        statements.append(emit)
+
+    # 1. the schema object itself.
+    _transfer(schema_owner, f"schema {PREVIEW_HISTORY_SCHEMA}",
+              f'ALTER SCHEMA {schema_q} OWNER TO {cur_q}')
+    # 2. every table/sequence/view IN that schema (object-scoped; never cluster-wide).
+    for relkind, name, owner in (schema_objects or []):
+        verb = _RELKIND_ALTER.get(relkind)
+        if not verb:
             continue
-        if owner not in reassigned:
-            # REASSIGN OWNED reassigns the schema AND all its tables/sequences (and any public-schema
-            # objects) owned by this prior SP, in one statement; data is preserved, never dropped.
-            statements.append(f'REASSIGN OWNED BY "{owner}" TO "{current_role}"')
-            reassigned.add(owner)
-    # The database itself: ALTER DATABASE OWNER is the authoritative owner change (only when the db
-    # is currently owned by a recognized prior app SP).
-    dbo = (db_owner or "").strip()
-    if dbo and dbo != current_role and _looks_like_app_sp_role(dbo):
-        statements.append(f'ALTER DATABASE "{pg_db_name}" OWNER TO "{current_role}"')
+        _transfer(owner, f"{PREVIEW_HISTORY_SCHEMA}.{name}",
+                  f'ALTER {verb} {schema_q}.{_q(name)} OWNER TO {cur_q}')
+    # 3. the single validated per-PR database (optional, authoritative owner change).
+    _transfer(db_owner, "database", f'ALTER DATABASE {_q(pg_db_name)} OWNER TO {cur_q}')
     return statements, skips
 
 
 def _apply_owner_reconcile_sql(host, pg_db_name, user, token, slug, current_role):
     """Open the brief superuser connection (asyncpg, as the deploying user) to ``pg_db_name``,
-    detect the current owners of the database and the ``genie_ontology_readiness`` schema, and run
-    the reconcile plan from :func:`_owner_reconcile_statements`. Separated from the orchestrator so
-    tests can stub the actual DB round-trip. Raises on a connection/SQL failure; the orchestrator
-    isolates it."""
+    detect the owners of the database, the ``genie_ontology_readiness`` schema, and every object IN
+    that schema, then run the object-scoped reconcile plan INSIDE A SINGLE TRANSACTION so a mid-way
+    failure rolls back (never a half-applied ownership state). Separated from the orchestrator so
+    tests can stub the DB round-trip; raises on a connection/SQL failure (the orchestrator isolates
+    it)."""
     import asyncio
 
     async def _go():
@@ -828,8 +864,20 @@ def _apply_owner_reconcile_sql(host, pg_db_name, user, token, slug, current_role
             schema_owner = await conn.fetchval(
                 "SELECT pg_catalog.pg_get_userbyid(nspowner) FROM pg_catalog.pg_namespace "
                 "WHERE nspname = $1", PREVIEW_HISTORY_SCHEMA)
-            statements, skips = _owner_reconcile_statements(pg_db_name, slug, db_owner,
-                                                            schema_owner, current_role)
+            # Objects are read SCOPED to this schema in the CONNECTED database (pg_class is per-DB),
+            # so nothing outside the per-PR database is ever enumerated or altered.
+            rows = await conn.fetch(
+                "SELECT c.relkind AS relkind, c.relname AS name, "
+                "       pg_catalog.pg_get_userbyid(c.relowner) AS owner "
+                "FROM pg_catalog.pg_class c "
+                "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+                "WHERE n.nspname = $1 AND c.relkind IN ('r', 'p', 'S', 'v', 'm')",
+                PREVIEW_HISTORY_SCHEMA)
+            objects = [((r["relkind"] if isinstance(r["relkind"], str)
+                         else r["relkind"].decode() if isinstance(r["relkind"], (bytes, bytearray))
+                         else str(r["relkind"])), r["name"], r["owner"]) for r in rows]
+            statements, skips = _owner_reconcile_statements(pg_db_name, slug, db_owner, schema_owner,
+                                                            objects, current_role)
             for reason in skips:
                 print(f"  (owner reconcile) {reason}")
             if not statements:
@@ -839,9 +887,11 @@ def _apply_owner_reconcile_sql(host, pg_db_name, user, token, slug, current_role
                 return
             print(f"  reconciling Lakebase ownership on {pg_db_name}: db owner "
                   f"{_redact_role(db_owner)} / schema owner {_redact_role(schema_owner)} -> "
-                  f"{_redact_role(current_role)}")
-            for stmt in statements:
-                await conn.execute(stmt)
+                  f"{_redact_role(current_role)} ({len(statements)} object-scoped statement(s))")
+            # ONE transaction: all-or-nothing, so a failure mid-way leaves nothing committed.
+            async with conn.transaction():
+                for stmt in statements:
+                    await conn.execute(stmt)
             print(f"  reconciled Lakebase ownership on {pg_db_name} "
                   f"({len(statements)} statement(s))")
         finally:
@@ -852,18 +902,23 @@ def _apply_owner_reconcile_sql(host, pg_db_name, user, token, slug, current_role
 
 def _reconcile_preview_db_ownership(endpoint, database_resource, slug, sp_client_id, user_email,
                                     env, auth_args):
-    """On a REUSED per-PR database, reconcile ownership of the database + its
-    ``genie_ontology_readiness`` schema to the CURRENT app SP, so the SP can create/own its history
+    """On a REUSED per-PR database, reconcile ownership of the ``genie_ontology_readiness`` schema
+    and its objects (and the database) to the CURRENT app SP, so the SP can create/own its history
     tables and the preview is NOT stuck on "History is off".
 
-    Runs destructive-ish DDL (REASSIGN OWNED / ALTER DATABASE OWNER) over a brief superuser
-    connection opened AS THE DEPLOYING USER. SAFETY, in layers:
-      * SCOPE — only ever the single per-PR ``gor_pr_<slug>`` database (prefix-guarded both here and
-        inside the pure planner); never the shared project, the ``production`` source branch, or any
-        dev/stg/prod database.
-      * FAIL-SAFE — only reassigns from a role recognized as a prior app SP (a UUID); a human /
-        superuser owner is logged and skipped.
-      * FAILURE-ISOLATED — never raises; a failure just leaves the reconcile undone and the deploy
+    Runs object-scoped ownership DDL over a brief superuser connection opened AS THE DEPLOYING USER.
+    SAFETY, in layers:
+      * BRANCH/ENDPOINT GUARD — the endpoint must be exactly this slug's per-PR branch
+        (``.../branches/gor-pr-<slug>/endpoints/...``); the ``production`` branch, the shared
+        project, or any other branch is refused. The database name must be exactly ``gor_pr_<slug>``.
+      * REFUSE UNRESOLVED — if the live database name cannot be resolved, do NOT guess/assume a name;
+        skip. (The endpoint is validated as-is, never fabricated.)
+      * OBJECT-SCOPED — only ALTERs objects IN the connected per-PR database; never REASSIGN OWNED,
+        so nothing cluster-wide (other databases, tablespaces) is ever touched.
+      * FAIL-SAFE — transfers only FROM a role recognized as a prior app SP (a UUID); a human /
+        superuser / unknown owner is logged and skipped.
+      * ATOMIC — all statements run in one transaction (rollback on partial failure).
+      * FAILURE-ISOLATED — never raises; a failure leaves the reconcile undone and the deploy
         proceeds (the app itself is unaffected).
 
     FOLLOW-UP (out of scope here): scripts/post_deploy.py (real dev/stg/prod deploys) carries the
@@ -876,9 +931,18 @@ def _reconcile_preview_db_ownership(endpoint, database_resource, slug, sp_client
         if not user_email:
             print("  (owner reconcile) no deploying-user identity to connect as — skipping")
             return
-        pg_db_name = _postgres_database_name(database_resource, env, auth_args) or _pg_db_name(slug)
-        # PREFIX GUARD (defense in depth; the planner re-checks): never touch a database that is not
-        # this preview's gor_pr_<slug>.
+        # BRANCH/ENDPOINT GUARD: refuse anything that is not THIS slug's per-PR compute endpoint
+        # (so a production/shared endpoint can never be operated on, even if the DB name looks right).
+        if not _is_safe_preview_endpoint(endpoint, slug):
+            print(f"  (owner reconcile) endpoint '{endpoint}' is not this preview's "
+                  f"gor-pr-{slug} branch endpoint — skipping (branch guard)")
+            return
+        # REFUSE UNRESOLVED: resolve the live underscore database name; NEVER fall back to a guess.
+        pg_db_name = _postgres_database_name(database_resource, env, auth_args)
+        if not pg_db_name:
+            print("  (owner reconcile) could not resolve the live database name — skipping "
+                  "(refusing to operate on an assumed target)")
+            return
         if pg_db_name != _pg_db_name(slug):
             print(f"  (owner reconcile) resolved database '{pg_db_name}' is not "
                   f"'{_pg_db_name(slug)}' — skipping (prefix guard)")
@@ -1407,43 +1471,68 @@ def _delete_preview_warehouse(warehouse_id, slug, env, auth_args):
 
 # --- Admin-principals injection (whoever deploys a preview is its admin) ------------------
 # The app gates its admin panel on the GOR_ADMIN_PRINCIPALS env (os.environ in app/server/config.py).
-# A preview is a GIT deploy of the COMMITTED app.yaml, and the Apps App API has NO env field — the
-# only per-deploy lever is the AppDeployment `env_vars` list, which OVERRIDES the app.yaml env. To
-# avoid betting on whether that override merges per-key or replaces the whole env, preview.py sends
-# the COMPLETE committed env set (every entry re-emitted verbatim, each `valueFrom` resource
-# reference passed through UNCHANGED as the API's value_from — never resolved to a literal) plus
-# GOR_ADMIN_PRINCIPALS merged with the deploying principal. The committed code carries only the
-# mechanism (resolve-at-deploy + inject); the principal is resolved at deploy via `current-user me`.
+# A preview is a GIT deploy, and the Apps App API has NO env field — the only per-deploy lever is the
+# AppDeployment `env_vars` list, which OVERRIDES the committed app.yaml env. To avoid betting on
+# whether that override merges per-key or replaces the whole env, preview.py sends the COMPLETE
+# committed env set (every entry re-emitted verbatim, each `valueFrom` resource reference passed
+# through UNCHANGED as the API's value_from — never resolved to a literal) plus GOR_ADMIN_PRINCIPALS
+# merged with the deploying principal. Crucially the env is read from the GIT REF ACTUALLY BEING
+# DEPLOYED (not the orchestrator's local checkout), so a --pr/--branch/fork deploy re-emits exactly
+# the env that will run. The committed code carries only the mechanism (resolve-at-deploy + inject);
+# the principal is resolved at deploy via `current-user me`.
 
 
-def _app_yaml_env_entries():
-    """The env entries from the COMMITTED app.yaml, each shaped as a deployment EnvVar dict that
+def _deployed_app_yaml_text(git_branch, git_url, env):
+    """The committed ``app/app.yaml`` text from the GIT REF ACTUALLY BEING DEPLOYED (``git_url`` at
+    ``git_branch``) — NOT the orchestrator's local working copy, which can diverge when --pr/--branch
+    deploys a different branch or a fork. Tries a local ref first (current checkout / same-repo
+    branch, incl. its remote-tracking ref), then fetches the exact ref from the deploy remote.
+
+    FAIL SAFE: raises ValueError when the file cannot be read from the deployed ref, so a preview is
+    never deployed with a possibly-divergent local env (which, under env_vars override semantics,
+    could drop/overwrite the deployed branch's variables)."""
+    rel = f"{APP_SOURCE_PATH}/app.yaml"
+    for ref in (git_branch, f"origin/{git_branch}"):
+        r = _run(["git", "show", f"{ref}:{rel}"], env, capture=True)
+        if r.returncode == 0 and r.stdout.strip():
+            return r.stdout
+    # Not a local ref (e.g. a fork, or an unfetched branch): fetch the exact ref from the deploy
+    # remote, then read it from FETCH_HEAD.
+    f = _run(["git", "fetch", "--depth=1", git_url, git_branch], env, capture=True,
+             timeout=DEFAULT_CALL_TIMEOUT)
+    if f.returncode == 0:
+        r = _run(["git", "show", f"FETCH_HEAD:{rel}"], env, capture=True)
+        if r.returncode == 0 and r.stdout.strip():
+            return r.stdout
+    raise ValueError(f"could not read {rel} from the deployed ref '{git_branch}' of {git_url}; "
+                     "refusing to deploy with a possibly-divergent local env (the deployment "
+                     "env_vars override replaces app.yaml, so the full committed env must come from "
+                     "the exact source that will run).")
+
+
+def _parse_app_yaml_env(text, source="the deployed app.yaml"):
+    """The env entries from committed app.yaml ``text``, each shaped as a deployment EnvVar dict that
     preserves the entry: ``{"name", "value"}`` or ``{"name", "value_from"}`` (app.yaml's camelCase
     ``valueFrom`` reference is passed through UNCHANGED as the API's ``value_from``).
 
-    FAIL SAFE: raises ValueError when app.yaml is missing/unparseable or has no non-empty ``env:``
-    section (or an entry is missing a name), so a preview is NEVER deployed with a partial/empty
-    deployment env that would drop its warehouse/Lakebase wiring."""
-    path = ROOT / APP_SOURCE_PATH / "app.yaml"
+    FAIL SAFE: raises ValueError when the YAML is unparseable or has no non-empty ``env:`` section
+    (or an entry is missing a name), so a preview is NEVER deployed with a partial/empty deployment
+    env that would drop its warehouse/Lakebase wiring."""
     try:
         import yaml
-        data = yaml.safe_load(path.read_text())
-    except FileNotFoundError as exc:
-        raise ValueError(f"{path} not found; refusing to deploy without the app's committed env (a "
-                         "deployment env_vars override replaces app.yaml, so dropping it would "
-                         "break the preview's warehouse/Lakebase wiring).") from exc
+        data = yaml.safe_load(text)
     except Exception as exc:  # noqa: BLE001 — any parse failure is a hard, fail-safe abort
-        raise ValueError(f"could not parse {path} ({type(exc).__name__}); refusing to deploy a "
+        raise ValueError(f"could not parse {source} ({type(exc).__name__}); refusing to deploy a "
                          "preview with a partial/empty env.") from exc
     env = (data or {}).get("env") if isinstance(data, dict) else None
     if not isinstance(env, list) or not env:
-        raise ValueError(f"{path} has no non-empty `env:` section; refusing to deploy a preview "
+        raise ValueError(f"{source} has no non-empty `env:` section; refusing to deploy a preview "
                          "with a partial/empty env (a deployment env_vars override would drop the "
                          "app's warehouse/Lakebase variables).")
     entries = []
     for item in env:
         if not isinstance(item, dict) or not str(item.get("name") or "").strip():
-            raise ValueError(f"{path} has an env entry without a name; refusing to deploy with a "
+            raise ValueError(f"{source} has an env entry without a name; refusing to deploy with a "
                              "malformed env.")
         out = {"name": str(item["name"])}
         if item.get("valueFrom") is not None:
@@ -1456,16 +1545,33 @@ def _app_yaml_env_entries():
 
 def _merge_admin_principals(entries, deploy_user):
     """Return ``(entries_with_admin, admins)``: append (or merge-by-key) GOR_ADMIN_PRINCIPALS so
-    ``deploy_user`` is an admin of this preview, APPENDING to any already-configured literal admin
+    ``deploy_user`` is an admin of this preview, APPENDING to any already-configured LITERAL admin
     list rather than clobbering it. De-duplicated case-insensitively, order preserved. No principal
-    is hardcoded — ``deploy_user`` is resolved at deploy time."""
+    is hardcoded — ``deploy_user`` is resolved at deploy time.
+
+    RESOURCE-BACKED admins: if the committed GOR_ADMIN_PRINCIPALS is ``value_from`` (a resource
+    reference) rather than a literal, a literal deployer principal cannot be safely merged into it —
+    so ABORT (ValueError) rather than SILENTLY replace the resource reference with a literal. When
+    there is no deployer to add, the resource-backed entry is preserved verbatim (``admins`` None)."""
     deploy_user = (deploy_user or "").strip()
-    kept, existing_raw = [], ""
+    kept, existing_raw, existing_resource = [], "", None
     for e in entries:
         if e.get("name") == "GOR_ADMIN_PRINCIPALS":
-            existing_raw = e.get("value", "") or ""  # merge any already-configured literal list
+            if "value_from" in e:
+                existing_resource = e  # resource-backed (e.g. a secret/resource) — see below
+            else:
+                existing_raw = e.get("value", "") or ""  # merge any already-configured literal list
             continue
         kept.append(e)
+    if existing_resource is not None:
+        if deploy_user:
+            raise ValueError(
+                "the deployed app.yaml sets GOR_ADMIN_PRINCIPALS from a resource (value_from); "
+                "refusing to silently replace that resource-backed admin list with a literal. "
+                "Make GOR_ADMIN_PRINCIPALS a literal `value` in app.yaml, or configure the admin "
+                "allowlist in that resource.")
+        kept.append(existing_resource)  # nothing to add — preserve the reference verbatim
+        return kept, None
     admins, seen = [], set()
     for principal in existing_raw.split(",") + ([deploy_user] if deploy_user else []):
         principal = principal.strip()
@@ -1734,11 +1840,14 @@ def main(argv=None):
         # FIX 2: make the DEPLOYING user an admin of this preview's admin panel. Deployment env_vars
         # OVERRIDE the committed app.yaml env, so send the COMPLETE committed env set (valueFrom
         # references unchanged) with GOR_ADMIN_PRINCIPALS merged with the deployer — never a partial
-        # env (that would drop warehouse/Lakebase wiring). FAIL SAFE: _app_yaml_env_entries raises
-        # (aborting this deploy) if app.yaml env is missing/unparseable. Git ref stays on the flags;
-        # env_vars rides the --json body (disjoint fields, merged by the CLI).
-        env_entries, admins = _merge_admin_principals(_app_yaml_env_entries(), deploy_user)
-        if deploy_user:
+        # env (that would drop warehouse/Lakebase wiring). The env is read from the GIT REF ACTUALLY
+        # BEING DEPLOYED (git_branch@git_url), not the local checkout, so a --pr/--branch/fork deploy
+        # re-emits exactly the env that will run. FAIL SAFE: this aborts the deploy if that env is
+        # missing/unparseable, or if GOR_ADMIN_PRINCIPALS is resource-backed and cannot be merged.
+        # Git ref stays on the flags; env_vars rides the --json body (disjoint fields, merged by CLI).
+        deployed_env = _parse_app_yaml_env(_deployed_app_yaml_text(git_branch, git_url, env))
+        env_entries, admins = _merge_admin_principals(deployed_env, deploy_user)
+        if deploy_user and admins is not None:
             print(f"  injecting GOR_ADMIN_PRINCIPALS ({len(admins)} admin(s)) so the deploying "
                   "principal can edit this preview's admin panel")
         dep = _run(["databricks", "apps", "deploy", app_name, "--git-branch", git_branch,
