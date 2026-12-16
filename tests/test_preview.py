@@ -2001,6 +2001,89 @@ def test_reconcile_triggered_on_reused_database(monkeypatch):
     assert endpoint == _EP_159
 
 
+# ---- raw project/slug validated BEFORE normalization (never guess a destructive identity) -
+
+@pytest.mark.parametrize("bad_project", [None, "", "   "])
+def test_canonical_target_rejects_unresolved_project(bad_project):
+    """A missing/empty project is refused BEFORE _pg_id would normalize it to 'gor' — no target."""
+    target, reason = preview._canonical_recreate_target(
+        "159", bad_project, _EP_159, _DB_159, "gor_pr_159", _ROLE_CUR)
+    assert target is None and "project" in reason
+
+
+@pytest.mark.parametrize("bad_slug", [None, "", "   ", "Bad_Slug", "gor pr"])
+def test_canonical_target_rejects_unresolved_or_malformed_slug(bad_slug):
+    """A missing/empty/malformed slug is refused BEFORE _preview_branch_id/_pg_db_name would turn it
+    into gor-pr-none / gor_pr_none — no target."""
+    target, reason = preview._canonical_recreate_target(
+        bad_slug, _PROJ, _EP_159, _DB_159, "gor_pr_159", _ROLE_CUR)
+    assert target is None and "slug" in reason
+
+
+def test_recreate_helper_refuses_unresolved_project_zero_destructive_calls(monkeypatch):
+    """`_recreate_preview_database` independently revalidates: project_id=None -> raises, NO
+    delete-database and NO create-database call."""
+    calls = []
+    monkeypatch.setattr(preview.subprocess, "run",
+                        lambda cmd, **kw: calls.append(cmd) or _cp(cmd, 0, ""))
+    with pytest.raises(ValueError, match="refusing to recreate"):
+        preview._recreate_preview_database("159", None, _EP_159, _DB_159, "gor_pr_159", _ROLE_CUR, {}, [])
+    assert all(c[:3] != ["databricks", "postgres", "delete-database"] for c in calls)
+    assert all(c[:3] != ["databricks", "postgres", "create-database"] for c in calls)
+
+
+def test_recreate_helper_refuses_unresolved_slug_zero_destructive_calls(monkeypatch):
+    """slug=None -> raises, NO delete-database and NO create-database call (no gor-pr-none target)."""
+    calls = []
+    monkeypatch.setattr(preview.subprocess, "run",
+                        lambda cmd, **kw: calls.append(cmd) or _cp(cmd, 0, ""))
+    with pytest.raises(ValueError, match="refusing to recreate"):
+        preview._recreate_preview_database(None, _PROJ, _EP_159, _DB_159, "gor_pr_159", _ROLE_CUR, {}, [])
+    assert all(c[:3] != ["databricks", "postgres", "delete-database"] for c in calls)
+    assert all(c[:3] != ["databricks", "postgres", "create-database"] for c in calls)
+
+
+def test_reconcile_refuses_unresolved_project_no_delete(monkeypatch, capsys):
+    """Orchestrator with an unresolved project -> skip, no destructive calls (join the fail-safe)."""
+    run, calls = _owner_run(_ROLE_OLD)
+    monkeypatch.setattr(preview.subprocess, "run", run)
+    _reconcile(project_id=None)
+    assert all(c[:3] != ["databricks", "postgres", "delete-database"] for c in calls)
+    assert all(c[:3] != ["databricks", "postgres", "create-database"] for c in calls)
+    assert "project" in capsys.readouterr().out
+
+
+def test_reconcile_refuses_unresolved_slug_no_delete(monkeypatch, capsys):
+    run, calls = _owner_run(_ROLE_OLD)
+    monkeypatch.setattr(preview.subprocess, "run", run)
+    _reconcile(slug="")
+    assert all(c[:3] != ["databricks", "postgres", "delete-database"] for c in calls)
+    assert all(c[:3] != ["databricks", "postgres", "create-database"] for c in calls)
+    assert "slug" in capsys.readouterr().out
+
+
+def test_reconcile_rejects_wrong_database_id(monkeypatch, capsys):
+    """A database resource whose --database-id != gor-pr-<slug> (branch ok) -> ABORT, no delete."""
+    wrong_id = _BR_159 + "/databases/gor-pr-158"
+    run, calls = _owner_run(_ROLE_OLD, db_resource=wrong_id)
+    monkeypatch.setattr(preview.subprocess, "run", run)
+    _reconcile(database_resource=wrong_id)
+    assert all(c[:3] != ["databricks", "postgres", "delete-database"] for c in calls)
+    assert "resource guard" in capsys.readouterr().out
+
+
+def test_reconcile_rejects_other_preview_target(monkeypatch, capsys):
+    """An 'other-preview' database (gor-pr-158, a DIFFERENT slug than the deploy's 159) -> ABORT, no
+    delete — delete/create must target EXACTLY this deploy's own slug."""
+    other = "projects/gor-previews/branches/gor-pr-158/databases/gor-pr-158"
+    run, calls = _owner_run(_ROLE_OLD, db_resource=other)
+    monkeypatch.setattr(preview.subprocess, "run", run)
+    _reconcile(database_resource=other)   # deploy slug stays 159
+    assert all(c[:3] != ["databricks", "postgres", "delete-database"] for c in calls)
+    assert all(c[:3] != ["databricks", "postgres", "create-database"] for c in calls)
+    assert "resource guard" in capsys.readouterr().out
+
+
 # ============================================================================================
 # FIX 2 — make the deploying user an admin of the preview's admin panel
 # ============================================================================================

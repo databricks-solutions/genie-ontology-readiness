@@ -757,11 +757,20 @@ def _canonical_recreate_target(slug, project_id, endpoint, database_resource, pg
     shared branch, a mismatched id/name) the whole operation is refused. So there is no reachable path
     where delete and create target different projects/branches, or where create lands on a branch
     other than the exact per-PR ``gor-pr-<slug>`` whose database was just deleted."""
-    bid = _preview_branch_id(slug)          # the canonical per-PR branch + database id: gor-pr-<slug>
-    expected_pg = _pg_db_name(slug)         # the canonical Postgres name: gor_pr_<slug>
-    expected_proj = _pg_id(project_id or "")
-    if not expected_proj:
-        return None, "the expected previews project is unknown (refusing to derive a delete target)"
+    # Validate the RAW project/slug BEFORE any naming/normalization helper — the helpers would turn
+    # a missing project into "gor" and a missing slug into "gor-pr-none" / "gor_pr_none", which the
+    # checks below would then wrongly ACCEPT. A missing/empty/malformed project or slug joins the
+    # same 'refuse unresolved' fail-safe: no destructive identity is ever guessed.
+    raw_proj = str(project_id).strip() if project_id else ""
+    raw_slug = str(slug).strip() if slug else ""
+    if not raw_proj:
+        return None, "the expected previews project is missing/empty (refusing to derive a destructive target)"
+    if not re.fullmatch(r"[a-z0-9]([a-z0-9-]*[a-z0-9])?", raw_slug):
+        return None, ("the preview slug is missing/empty/malformed (refusing to derive a "
+                      "destructive target)")
+    bid = _preview_branch_id(raw_slug)      # the canonical per-PR branch + database id: gor-pr-<slug>
+    expected_pg = _pg_db_name(raw_slug)     # the canonical Postgres name: gor_pr_<slug>
+    expected_proj = _pg_id(raw_proj)
 
     dbm = re.fullmatch(r"projects/([a-z0-9-]+)/branches/([a-z0-9-]+)/databases/([a-z0-9-]+)",
                        (database_resource or "").strip())
