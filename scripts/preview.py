@@ -762,12 +762,19 @@ def _canonical_recreate_target(slug, project_id, endpoint, database_resource, pg
     # checks below would then wrongly ACCEPT. A missing/empty/malformed project or slug joins the
     # same 'refuse unresolved' fail-safe: no destructive identity is ever guessed.
     raw_proj = str(project_id).strip() if project_id else ""
-    raw_slug = str(slug).strip() if slug else ""
+    raw_slug_in = str(slug).strip() if slug else ""
     if not raw_proj:
         return None, "the expected previews project is missing/empty (refusing to derive a destructive target)"
-    if not re.fullmatch(r"[a-z0-9]([a-z0-9-]*[a-z0-9])?", raw_slug):
-        return None, ("the preview slug is missing/empty/malformed (refusing to derive a "
-                      "destructive target)")
+    if not raw_slug_in:
+        return None, "the preview slug is missing/empty (refusing to derive a destructive target)"
+    # REUSE the CLI's complete slug validator (character rules AND the 23-char length limit) so two
+    # distinct OVERLONG slugs can never TRUNCATE to the same gor-pr-<slug> / gor_pr_<slug> target.
+    # One validator, no second drifting limit.
+    try:
+        raw_slug = validate_slug(raw_slug_in)
+    except ValueError:
+        return None, ("the preview slug is malformed or too long (refusing to derive a destructive "
+                      "target)")
     bid = _preview_branch_id(raw_slug)      # the canonical per-PR branch + database id: gor-pr-<slug>
     expected_pg = _pg_db_name(raw_slug)     # the canonical Postgres name: gor_pr_<slug>
     expected_proj = _pg_id(raw_proj)

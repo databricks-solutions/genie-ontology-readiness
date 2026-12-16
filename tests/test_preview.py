@@ -2020,6 +2020,32 @@ def test_canonical_target_rejects_unresolved_or_malformed_slug(bad_slug):
     assert target is None and "slug" in reason
 
 
+def test_canonical_target_rejects_overlong_slug():
+    """An overlong slug (beyond the CLI's 23-char limit, enforced via the shared validate_slug) is
+    refused in the binder — so a truncated gor-pr-<slug> / gor_pr_<slug> target cannot form."""
+    target, reason = preview._canonical_recreate_target(
+        "a" * 57, _PROJ, _EP_159, _DB_159, "gor_pr_159", _ROLE_CUR)
+    assert target is None and "slug" in reason
+
+
+def test_overlong_slug_collision_pair_both_refused_zero_destructive(monkeypatch):
+    """The exact collision pair: two DISTINCT overlong slugs that previously TRUNCATED (at 63 chars)
+    to the SAME destructive target are BOTH refused — in the decider AND the helper — with zero
+    delete-database / create-database, so they can never resolve to the same database."""
+    for slug in ("a" * 56 + "x", "a" * 56 + "y"):
+        action, _reason, target = preview._stale_owner_recreate_decision(
+            slug, _PROJ, _EP_159, _DB_159, "gor_pr_159", _ROLE_OLD, _ROLE_CUR)
+        assert action == "skip" and target is None
+        calls = []
+        monkeypatch.setattr(preview.subprocess, "run",
+                            lambda cmd, **kw: calls.append(cmd) or _cp(cmd, 0, ""))
+        with pytest.raises(ValueError, match="refusing to recreate"):
+            preview._recreate_preview_database(
+                slug, _PROJ, _EP_159, _DB_159, "gor_pr_159", _ROLE_CUR, {}, [])
+        assert all(c[:3] != ["databricks", "postgres", "delete-database"] for c in calls)
+        assert all(c[:3] != ["databricks", "postgres", "create-database"] for c in calls)
+
+
 def test_recreate_helper_refuses_unresolved_project_zero_destructive_calls(monkeypatch):
     """`_recreate_preview_database` independently revalidates: project_id=None -> raises, NO
     delete-database and NO create-database call."""
