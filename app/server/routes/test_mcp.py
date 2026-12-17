@@ -13,6 +13,7 @@ seams patched so the suite is hermetic. Covers:
   routes use, so a different principal cannot read another's run (no escalation).
 """
 
+import asyncio
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -248,9 +249,8 @@ class IdentityTest(_McpBase):
         self.assertFalse(is_error)
         self.assertEqual(m.call_args.kwargs["user_token"], self._TOKEN)
 
-    async def test_ownership_enforced_on_run_result_and_cancel(self):
-        """A run started as one principal cannot be read or cancelled by another — the
-        same resolved-principal scoping the REST routes apply."""
+    async def test_ownership_enforced_on_run_result(self):
+        """A run's result is readable only by the identity that started it."""
         with patch.object(runs, "run_assessment_stream", _complete_stream()):
             started, _ = await self._call_tool("configure_and_run_assessment", {})
             run_id = started["run_id"]
@@ -261,15 +261,43 @@ class IdentityTest(_McpBase):
             self.assertFalse(is_error)
             self.assertEqual(result["run_id"], run_id)
 
-            # A different identity sees neither the result nor a cancel target.
+            # A different identity cannot read it.
             self.app.dependency_overrides[_shared.current_principal] = lambda: "other@x"
             result, is_error = await self._call_tool("get_run_result", {"run_id": run_id})
             self.assertTrue(is_error)
             self.assertIn("no longer available", result["error"])
 
-            cancelled, is_error = await self._call_tool("cancel_run", {"run_id": run_id})
+    async def test_ownership_enforced_on_cancel_of_an_active_run(self):
+        """A different identity cannot cancel an owner's ACTIVE run; the owner can. (Uses a
+        gated stream so the run is genuinely still running when the cancels are attempted.)"""
+        gate = asyncio.Event()
+
+        def gated_stream():
+            async def _stream():
+                await gate.wait()
+                yield {"type": "complete", "overall": {}, "pillars": [], "top_gaps": []}
+            return _stream
+
+        with patch.object(runs, "run_assessment_stream", gated_stream()):
+            started, _ = await self._call_tool("configure_and_run_assessment", {})
+            run_id = started["run_id"]
+            # The run is active (the stream is blocked on the gate).
+            self.assertFalse(runs._runs[run_id].done)
+
+            # A different identity cannot cancel it, and it keeps running.
+            self.app.dependency_overrides[_shared.current_principal] = lambda: "other@x"
+            body, is_error = await self._call_tool("cancel_run", {"run_id": run_id})
             self.assertTrue(is_error)
-            self.assertIn("no longer running", cancelled["error"])
+            self.assertIn("no longer running", body["error"])
+            self.assertFalse(runs._runs[run_id].done)
+
+            # The owner can cancel it.
+            self.app.dependency_overrides[_shared.current_principal] = lambda: self.principal
+            body, is_error = await self._call_tool("cancel_run", {"run_id": run_id})
+            self.assertFalse(is_error)
+            self.assertTrue(body["cancelled"])
+
+        gate.set()
 
     async def test_ownership_enforced_on_snapshot_and_compare(self):
         """get_snapshot / compare_snapshots pass the resolved principal as created_by, so a
@@ -340,6 +368,16 @@ class SchemaEnforcementTest(_McpBase):
         self.assertTrue(is_error)
         self.assertIn("workspace_ids", body["error"])
 
+    async def test_null_scope_field_is_rejected_not_dropped(self):
+        # None of the schemas allow null; an explicit null must be rejected, not silently
+        # dropped by _assess_request_from (which would run with defaults).
+        with patch.object(runs, "start_run", MagicMock()) as m:
+            body, is_error = await self._call_tool(
+                "configure_and_run_assessment", {"catalogs": None})
+        self.assertTrue(is_error)
+        self.assertIn("catalogs", body["error"])
+        m.assert_not_called()
+
 
 class IdCoercionTest(_McpBase):
     """A snapshot/compare id must be a strict integer — a bool or fractional number is
@@ -362,6 +400,20 @@ class IdCoercionTest(_McpBase):
         with patch.object(assess_routes, "assess_compare", AsyncMock()) as m:
             body, is_error = await self._call_tool(
                 "compare_snapshots", {"baseline": 1, "current": 2.5})
+        self.assertTrue(is_error)
+        m.assert_not_called()
+
+    async def test_null_id_never_reaches_get_snapshot(self):
+        with patch.object(assess_routes, "assess_snapshot", AsyncMock()) as m:
+            body, is_error = await self._call_tool("get_snapshot", {"snapshot_id": None})
+        self.assertTrue(is_error)
+        self.assertIn("snapshot_id", body["error"])
+        m.assert_not_called()
+
+    async def test_null_compare_id_never_reaches_compare(self):
+        with patch.object(assess_routes, "assess_compare", AsyncMock()) as m:
+            body, is_error = await self._call_tool(
+                "compare_snapshots", {"baseline": 1, "current": None})
         self.assertTrue(is_error)
         m.assert_not_called()
 
@@ -409,6 +461,35 @@ class EnvelopeTest(_McpBase):
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.json()["result"], {})
 
+    async def test_idless_message_with_missing_method_is_error_not_notification(self):
+        # A malformed id-less message must NOT be swallowed as a notification (202).
+        resp = await self.client.post("/api/mcp", json={"jsonrpc": "2.0"})  # no method, no id
+        self.assertEqual(resp.status_code, 200)
+        envelope = resp.json()
+        self.assertEqual(envelope["error"]["code"], -32600)
+        self.assertIsNone(envelope["id"])
+
+    async def test_idless_message_with_non_string_method_is_error_not_notification(self):
+        resp = await self.client.post("/api/mcp", json={"jsonrpc": "2.0", "method": 123})
+        self.assertEqual(resp.status_code, 200)
+        envelope = resp.json()
+        self.assertEqual(envelope["error"]["code"], -32600)
+        self.assertIsNone(envelope["id"])
+
+    async def test_idless_message_with_bad_jsonrpc_version_is_error_not_notification(self):
+        resp = await self.client.post("/api/mcp", json={"jsonrpc": "1.0", "method": "ping"})
+        self.assertEqual(resp.status_code, 200)
+        envelope = resp.json()
+        self.assertEqual(envelope["error"]["code"], -32600)
+        self.assertIsNone(envelope["id"])
+
+    async def test_well_formed_idless_notification_is_dropped(self):
+        # A genuinely well-formed id-less message (valid version + string method, no id) is
+        # a notification: dropped with HTTP 202 and no body.
+        resp = await self.client.post("/api/mcp", json={"jsonrpc": "2.0", "method": "notifications/x"})
+        self.assertEqual(resp.status_code, 202)
+        self.assertEqual(resp.content, b"")
+
 
 class BatchTest(_McpBase):
     async def test_batch_answers_requests_and_drops_notifications(self):
@@ -441,6 +522,23 @@ class BatchTest(_McpBase):
         resp = await self.client.post("/api/mcp", json=batch)
         self.assertEqual(resp.status_code, 202)
         self.assertEqual(resp.content, b"")
+
+    async def test_batch_malformed_idless_item_is_error_well_formed_notification_dropped(self):
+        batch = [
+            {"jsonrpc": "2.0", "id": 1, "method": "ping"},
+            {"jsonrpc": "2.0", "method": 123},                      # malformed id-less → error
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},  # well-formed notify → dropped
+        ]
+        resp = await self.client.post("/api/mcp", json=batch)
+        self.assertEqual(resp.status_code, 200)
+        responses = resp.json()
+        # Two responses: the ping result and the malformed item's error (notification dropped).
+        self.assertEqual(len(responses), 2)
+        codes = [r.get("error", {}).get("code") for r in responses]
+        self.assertIn(-32600, codes)
+        # The malformed id-less item's error carries a null id.
+        err = next(r for r in responses if "error" in r)
+        self.assertIsNone(err["id"])
 
 
 class SnapshotToolInvocationTest(_McpBase):

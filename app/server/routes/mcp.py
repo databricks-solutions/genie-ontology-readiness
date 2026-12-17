@@ -220,8 +220,12 @@ def _validate_value(schema: dict, value: object, path: str) -> None:
         for req in schema.get("required", []):
             if req not in value:
                 raise _ToolInputError(f"'{_join_path(path, req)}' is required.")
+        # Validate EVERY present property, including an explicit null. None of the tool
+        # schemas allow null, so a present-but-null value is rejected by its subschema's
+        # type check (rather than silently dropped by _assess_request_from / slipping past
+        # the strict-integer id contract). An absent property keeps its deployed default.
         for key, subschema in props.items():
-            if key in value and value[key] is not None:
+            if key in value:
                 _validate_value(subschema, value[key], _join_path(path, key))
     elif expected == "array":
         assert isinstance(value, list)
@@ -536,60 +540,66 @@ def _valid_id(msg_id: object) -> bool:
 
 
 async def _handle_message(message: object, principal: str, token: Optional[str]) -> Optional[dict]:
-    """Handle one JSON-RPC message; return the response object, or ``None`` for a
-    notification (no ``id``) / notification-method so the transport sends no body.
+    """Handle one JSON-RPC message; return the response object, or ``None`` when there is
+    no response to send (a well-formed notification).
 
-    The envelope is validated BEFORE dispatch: a non-object request, a missing/non-string
-    ``method``, a disallowed ``id`` type, or a present-but-non-structured ``params`` are
-    all Invalid Request (-32600) — and the error ``id`` is null whenever the request's id
-    was absent or itself invalid."""
+    The ENTIRE envelope is validated BEFORE a message can be classified as a notification:
+    a non-object request, a disallowed ``id`` type, a wrong/absent ``jsonrpc`` version, a
+    missing/non-string ``method``, or a present-but-non-structured ``params`` are all
+    Invalid Request (-32600) with a null error ``id`` when the request's id was absent or
+    itself invalid. Only a WELL-FORMED id-less message is a notification (dropped, no
+    reply) — a malformed id-less message is NOT silently swallowed as one."""
     if not isinstance(message, dict):
         return _rpc_error(None, _INVALID_REQUEST, "Invalid Request: expected a JSON-RPC object.")
 
+    # Resolve the id first so every subsequent error can address the right request. A
+    # disallowed id type is itself invalid and its error id MUST be null (never echoed).
     has_id = "id" in message
     raw_id = message.get("id")
-    is_notification = not has_id
-    # A request carrying an id of a disallowed type is itself invalid, and its error id
-    # MUST be null (we never echo an object/array/bool id back).
     if has_id and not _valid_id(raw_id):
         return _rpc_error(None, _INVALID_REQUEST,
                           "Invalid Request: 'id' must be a string, number, or null.")
     msg_id = raw_id if has_id else None
 
-    def _fail(code: int, message_text: str, data: Optional[dict] = None) -> Optional[dict]:
-        # A notification gets no reply, even on error (the server can't address one).
-        return None if is_notification else _rpc_error(msg_id, code, message_text, data)
-
+    # Envelope validation — these make the message malformed regardless of whether it has
+    # an id, so they ALWAYS return an error (with null id when id-less), never a silent 202.
     if message.get("jsonrpc") != "2.0":
-        return _fail(_INVALID_REQUEST, "Invalid Request: 'jsonrpc' must be '2.0'.")
+        return _rpc_error(msg_id, _INVALID_REQUEST, "Invalid Request: 'jsonrpc' must be '2.0'.")
 
     method = message.get("method")
     if not isinstance(method, str) or not method:
-        return _fail(_INVALID_REQUEST, "Invalid Request: 'method' must be a non-empty string.")
+        return _rpc_error(msg_id, _INVALID_REQUEST,
+                          "Invalid Request: 'method' must be a non-empty string.")
 
     if "params" in message:
         params = message["params"]
         # Present params MUST be a structured value (object or array) — never coerce a
         # falsy scalar like `false`/`0`/`""` into an empty object.
         if not isinstance(params, (dict, list)):
-            return _fail(_INVALID_REQUEST, "Invalid Request: 'params' must be an object or array.")
+            return _rpc_error(msg_id, _INVALID_REQUEST,
+                              "Invalid Request: 'params' must be an object or array.")
     else:
         params = {}
+
+    # The message is now well-formed. A well-formed id-less message is a notification:
+    # dropped with no reply (even if its method is unknown). We do not dispatch it — none
+    # of this server's methods have a side effect worth running without a response.
+    if not has_id:
+        return None
+
     # Every method on this server takes named parameters; positional (array) params are
     # structurally valid JSON-RPC but unsupported here.
     if isinstance(params, list):
-        return _fail(_INVALID_PARAMS,
-                     "This server's methods take named parameters (an object), not an array.")
+        return _rpc_error(msg_id, _INVALID_PARAMS,
+                          "This server's methods take named parameters (an object), not an array.")
 
     try:
         result = await _dispatch(method, params, principal, token)
     except _RpcError as e:
-        return _fail(e.code, e.message, e.data)
+        return _rpc_error(msg_id, e.code, e.message, e.data)
     except Exception as e:
         reference, safe = safe_error(e, f"mcp method {method}", logger)
-        return _fail(_INTERNAL_ERROR, safe, {"reference": reference})
-    if is_notification:
-        return None
+        return _rpc_error(msg_id, _INTERNAL_ERROR, safe, {"reference": reference})
     return {"jsonrpc": "2.0", "id": msg_id, "result": result}
 
 
