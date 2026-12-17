@@ -68,6 +68,11 @@ export async function downloadAllZip(pillars: PillarScore[]): Promise<void> {
     if (dd && dd.rows.length > 0) {
       zip.file(`${p.key}.csv`, rowsToCsv(dd.columns, dd.rows));
     }
+    // Per-table metadata detail (#201) is a distinct breakdown — ship it as its own file.
+    const td = p.table_detail;
+    if (td && td.rows.length > 0) {
+      zip.file(`${p.key}-tables.csv`, rowsToCsv(td.columns, td.rows));
+    }
   }
   const blob = await zip.generateAsync({ type: 'blob' });
   downloadBlob(`genie-readiness-all-${stamp()}.zip`, blob);

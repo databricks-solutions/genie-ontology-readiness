@@ -118,6 +118,9 @@ export interface DrillDown {
   dimensions?: string[];
   // Set when the server kept only the first `rows.length` of `total_rows` rows.
   total_rows?: number;
+  // "Results limited" disclosure the modal surfaces above the table (#201): which
+  // schemas/tables were left out and how to inspect the rest.
+  note?: string;
 }
 
 // A catalog accessible to the selected workspaces, for the pre-run catalog filter.
@@ -190,6 +193,9 @@ export interface PillarScore {
   metrics: Record<string, unknown>;
   identity: SignalIdentity | null;
   drill_down: DrillDown | null;
+  // Per-table breakdown beneath the schema-level drill-down (#201, Metadata Richness):
+  // which specific tables/columns lack metadata. Null for other pillars / when unbuilt.
+  table_detail?: DrillDown | null;
   source_queries: SourceQuery[];
   unavailable_reason: UnavailableReason | null;
   // Left out of the overall score (not a 0), with a short reason to show the user.

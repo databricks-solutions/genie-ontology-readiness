@@ -120,6 +120,9 @@ def _assemble_pillar(pillar_def: dict, probe: dict) -> dict:
         # Per-catalog/schema/agent/workspace breakdown of where the gap is (#10):
         # {title, columns:[{key,label,unit?}], rows:[{...}]} or None.
         "drill_down": probe.get("drill_down"),
+        # Per-table breakdown beneath the schema-level drill-down (#201, Metadata
+        # Richness only): which specific tables/columns lack metadata. None otherwise.
+        "table_detail": probe.get("table_detail"),
         # The exact SQL this pillar ran, for the "view the query" disclosure (#22).
         "source_queries": probe.get("source_queries", []),
         # When available=False, WHY (insufficient_permission / scan_failed /
