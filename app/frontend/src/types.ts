@@ -118,6 +118,9 @@ export interface DrillDown {
   dimensions?: string[];
   // Set when the server kept only the first `rows.length` of `total_rows` rows.
   total_rows?: number;
+  // "Results limited" disclosure the modal surfaces above the table (#201): which
+  // schemas/tables were left out and how to inspect the rest.
+  note?: string;
 }
 
 // A catalog accessible to the selected workspaces, for the pre-run catalog filter.

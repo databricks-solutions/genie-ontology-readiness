@@ -178,17 +178,21 @@ def _reason_for(exc: Exception) -> str:
 _DIMENSION_KEYS = ("workspace", "catalog", "schema", "agent", "type")
 
 
-def _drill(title: str, columns: list[dict], rows: list[dict], total_rows: int | None = None) -> dict | None:
+def _drill(title: str, columns: list[dict], rows: list[dict], total_rows: int | None = None,
+           note: str | None = None) -> dict | None:
     """Uniform per-asset drill-down payload, or None when there's nothing to show.
     ``columns`` is [{key,label,unit?}]; ``rows`` are dicts keyed by column key.
     ``dimensions`` (auto-derived from the columns) names the columns the UI can
-    filter by (workspace / catalog / schema / agent)."""
+    filter by (workspace / catalog / schema / agent). ``note`` is an optional
+    'results limited' disclosure the UI surfaces above the table."""
     if not rows:
         return None
     dimensions = [c["key"] for c in columns if c["key"] in _DIMENSION_KEYS]
     out = {"title": title, "columns": columns, "rows": rows, "dimensions": dimensions}
     if total_rows is not None and total_rows > len(rows):
         out["total_rows"] = total_rows  # rows were capped server-side (UI says so)
+    if note:
+        out["note"] = note
     return out
 
 
@@ -713,16 +717,25 @@ _COV_SELECT = ("SELECT COUNT(*) AS total, "
                "SUM(CASE WHEN comment IS NOT NULL AND comment <> '' THEN 1 ELSE 0 END) AS commented FROM ")
 
 # Per-table metadata detail (#201): beneath the schema-level percentages, list the
-# individual tables (and how many of their columns) that lack a description, column
-# comments, or governed tags, so a user can act on specific tables instead of a bare
-# aggregate. It is a best-effort, failure-isolated REPORTING extra — never a signal —
-# so it can never change the pillar score. To stay bounded on a wide metastore it
-# covers the worst-covered schemas first (the uncovered portion that drags the score
-# down) up to a table budget, and caps the rows it ships.
+# individual tables that lack a description, column comments, or governed tags — and
+# the NAMES of the specific uncommented columns — so a user can act on specific tables
+# instead of a bare aggregate. It is a best-effort, failure-isolated REPORTING extra —
+# never a signal — so it can never change the pillar score. It stays bounded on a wide
+# metastore: it scans only the worst-covered schemas (the uncovered portion that drags
+# the score down), the worst-first ordering + row cap are pushed into SQL (so a huge
+# schema never ships more than the cap), and per-table column-name lists are capped too.
 _METADATA_TABLE_DETAIL_MAX_ROWS = 1000
-# Scan at most this many schemas for the per-table detail (worst first), so the
-# scoped read stays small even when each schema has few tables.
+# Scan at most this many schemas for the per-table detail (worst first), so the scoped
+# read stays small even when each schema has few tables.
 _METADATA_TABLE_DETAIL_MAX_SCHEMAS = 100
+# Hard ceiling on the tables scanned for the per-table detail: stop adding schemas once
+# their cumulative table count would exceed this (checked BEFORE adding a schema, so one
+# oversized schema can't pull the scan past the ceiling — the single worst schema is
+# always included). The SQL row cap bounds what is shipped regardless.
+_METADATA_TABLE_DETAIL_SCAN_BUDGET = 50_000
+# Max uncommented column NAMES listed per table (the rest are summarised as "+N more"),
+# so a very wide table can't blow up the payload.
+_METADATA_TABLE_DETAIL_MAX_COLS = 20
 
 
 def column_coverage_batch_sql(
@@ -916,111 +929,179 @@ def tagged_tables_sql(source: str, where: str) -> str:
     return render_sql(q["sql"], {"<TABLE_TAGS>": source}, schema_filter=where).rstrip(";")
 
 
+# A control character (unit separator) that cannot occur in a real catalog/schema/table
+# identifier, used to key exact (catalog, schema, table) tuples in an IN-list so the
+# column/tag detail reads match whole tuples — never independent IN-lists that would
+# cross-join unrelated catalog/schema/table combinations (#201 review).
+_TUPLE_SEP = "\x1f"
+
+
 def _table_detail_sources(sources: dict, catalogs: list[str]) -> tuple[str, str, str]:
-    """(tables, columns, table_tags) sources for the per-table detail, scoped to
-    ``catalogs``. System mode reads the metastore-wide views (then filtered by the
-    IN-lists the caller adds); per-catalog mode unions only those catalogs' own
+    """(columns, tables, table_tags) FROM sources for the per-table detail, scoped to
+    ``catalogs`` — returned WITHOUT an alias so the caller can alias them. System mode
+    reads the metastore-wide views; per-catalog mode unions only those catalogs' own
     information_schema views (named columns, not SELECT *, so an odd information_schema
-    can't break the UNION). Population matches the headline scans — no table_type
-    filter — so per-table rows reconcile with the schema-level percentages."""
+    can't break the UNION). Population matches the headline scans — no table_type filter
+    — so per-table rows reconcile with the schema-level percentages."""
     if sources.get("system_ok"):
         return (
-            "system.information_schema.tables",
             "system.information_schema.columns",
+            "system.information_schema.tables",
             "system.information_schema.table_tags",
         )
+    col = "(" + " UNION ALL ".join(
+        "SELECT table_catalog, table_schema, table_name, column_name, comment, ordinal_position "
+        f"FROM {quote_ident(c)}.information_schema.columns" for c in catalogs) + ")"
     tbl = "(" + " UNION ALL ".join(
         f"SELECT table_catalog, table_schema, table_name, comment FROM {quote_ident(c)}.information_schema.tables"
-        for c in catalogs) + ") AS _t"
-    col = "(" + " UNION ALL ".join(
-        f"SELECT table_catalog, table_schema, table_name, comment FROM {quote_ident(c)}.information_schema.columns"
-        for c in catalogs) + ") AS _c"
+        for c in catalogs) + ")"
     tag = "(" + " UNION ALL ".join(
         f"SELECT catalog_name, schema_name, table_name FROM {quote_ident(c)}.information_schema.table_tags"
-        for c in catalogs) + ") AS _g"
-    return tbl, col, tag
+        for c in catalogs) + ")"
+    return col, tbl, tag
 
 
-async def _metadata_table_detail(sources: dict, schema_rows: list[dict]) -> dict | None:
+def _pair_in(pairs: list[tuple[str, str]], cat_col: str, sch_col: str) -> str:
+    """Exact (catalog, schema) pair predicate: an OR of AND-ed equalities, so it matches
+    only the selected pairs and never cross-joins catalogs against unrelated schemas."""
+    return "(" + " OR ".join(
+        f"({cat_col} = {quote_literal(c)} AND {sch_col} = {quote_literal(s)})" for c, s in pairs) + ")"
+
+
+def _tuple_in(cols: list[str], keys: list[tuple[str, str, str]]) -> str:
+    """Exact (catalog, schema, table) tuple predicate via a separator-joined key, so the
+    detail reads target exactly the selected tables (never an independent IN-list cross
+    product). ``cols`` are the three SQL column expressions in catalog/schema/table order."""
+    expr = f"concat_ws({quote_literal(_TUPLE_SEP)}, {', '.join(cols)})"
+    lits = ", ".join(quote_literal(_TUPLE_SEP.join(k)) for k in keys)
+    return f"{expr} IN ({lits})"
+
+
+def _format_uncommented(names: list[str] | None, uncommented_count: int) -> str:
+    """The uncommented-column cell: the actual column NAMES (#201), capped, with a
+    "+N more" marker when a wide table's list was truncated. ``names`` is None when the
+    column-name read failed (fall back to the count) and [] when none are uncommented."""
+    if uncommented_count <= 0:
+        return "—"
+    if not names:  # None (read failed) or [] (none fetched) — disclose the count
+        return f"{uncommented_count} uncommented"
+    shown = names[:_METADATA_TABLE_DETAIL_MAX_COLS]
+    text = ", ".join(shown)
+    extra = uncommented_count - len(shown)
+    return text + (f" (+{extra} more)" if extra > 0 else "")
+
+
+async def _metadata_table_detail(
+    sources: dict, schema_rows: list[dict], total_schemas: int | None = None,
+) -> dict | None:
     """Per-table metadata drill-down (#201): WITHIN the worst-covered schemas, one row
     per table showing whether it has a description, what share of its columns are
-    commented, and whether it carries a governed tag — so a user can see exactly WHICH
-    tables (and columns) lack metadata, not just the schema aggregate.
+    commented, the NAMES of the specific uncommented columns, and whether it carries a
+    governed tag — so a user can see and act on exactly WHICH tables and columns lack
+    metadata, not just the schema aggregate.
 
     Derived from the SAME information_schema signals that drive the schema percentages
     (table comments, column comments, governed tags), so it stays consistent with the
-    score. It is a best-effort REPORTING extra, fully failure-isolated: any error
-    returns None (or leaves tag status unknown) and never touches scoring or the
-    schema-level drill-down. Bounded: it covers the worst schemas first (worst-first is
-    the uncovered portion) up to a table budget, and caps the rows it ships, so a wide
-    metastore never ships millions of rows.
+    score. It is a best-effort REPORTING extra, fully failure-isolated: any error returns
+    None (or degrades a single facet — unknown tags, count-only columns) and never
+    touches scoring or the schema-level drill-down.
+
+    Bounded end to end: it scans only the worst-covered schemas (stopping before the
+    cumulative table count exceeds the scan budget — checked BEFORE a schema is added, so
+    one oversized schema can't inflate the scan), the worst-first ordering and the row
+    cap are pushed into SQL (``ORDER BY … LIMIT`` — a huge schema never ships more than
+    the cap), each table's uncommented-column list is capped in SQL, and the subsequent
+    column/tag reads target exactly the selected table tuples. When schemas or tables are
+    left out, the payload carries a ``note`` the UI surfaces as a "results limited"
+    disclosure.
     """
     if not schema_rows:
         return None
-    # schema_rows arrive worst-first (ascending table+column coverage). Take the worst
-    # schemas until their cumulative table count reaches the budget, so the uncovered
-    # portion is always included while the scoped scan stays small.
+    # schema_rows arrive worst-first (ascending coverage). Add the worst schemas, but
+    # check the scan budget / schema cap BEFORE adding each one so a single oversized
+    # schema can't pull the scan past the ceiling; the single worst schema is always in.
     selected: list[tuple[str, str]] = []
-    budget = 0
+    scanned_tables = 0
     for r in schema_rows:
         cat, sch = r.get("catalog"), r.get("schema")
         if not cat or not sch:
             continue
-        selected.append((cat, sch))
-        budget += int(r.get("tables") or 0)
-        if len(selected) >= _METADATA_TABLE_DETAIL_MAX_SCHEMAS or budget >= _METADATA_TABLE_DETAIL_MAX_ROWS:
+        n = int(r.get("tables") or 0)
+        if selected and (len(selected) >= _METADATA_TABLE_DETAIL_MAX_SCHEMAS
+                         or scanned_tables + n > _METADATA_TABLE_DETAIL_SCAN_BUDGET):
             break
+        selected.append((cat, sch))
+        scanned_tables += n
     if not selected:
         return None
-    sel_set = set(selected)
     cats = sorted({c for c, _ in selected})
-    schs = sorted({sch for _, sch in selected})
-    cat_in = ", ".join(quote_literal(c) for c in cats)
-    sch_in = ", ".join(quote_literal(x) for x in schs)
-    tbl_src, col_src, tag_src = _table_detail_sources(sources, cats)
+    col_src, tbl_src, tag_src = _table_detail_sources(sources, cats)
 
-    # Table descriptions + per-table column-comment coverage are the backbone; a
-    # failure of either means no per-table view (but the pillar is untouched).
+    # Selection + per-table coverage in ONE query, worst-first with the row cap pushed
+    # into SQL so a huge schema never ships more than the cap. The join to the tables
+    # view yields each table's description flag; grouping yields its column coverage.
     try:
-        trows = await execute_sql(
-            "SELECT table_catalog AS cat, table_schema AS sch, table_name AS tbl, "
-            "CASE WHEN comment IS NOT NULL AND comment <> '' THEN 1 ELSE 0 END AS commented "
-            f"FROM {tbl_src} WHERE table_catalog IN ({cat_in}) AND table_schema IN ({sch_in})"
-        )
-        crows = await execute_sql(
-            "SELECT table_catalog AS cat, table_schema AS sch, table_name AS tbl, "
-            "COUNT(*) AS total, SUM(CASE WHEN comment IS NOT NULL AND comment <> '' THEN 1 ELSE 0 END) AS commented "
-            f"FROM {col_src} WHERE table_catalog IN ({cat_in}) AND table_schema IN ({sch_in}) "
-            "GROUP BY table_catalog, table_schema, table_name"
+        sel = await execute_sql(
+            "SELECT c.table_catalog AS cat, c.table_schema AS sch, c.table_name AS tbl, "
+            "COUNT(*) AS col_total, "
+            "SUM(CASE WHEN c.comment IS NOT NULL AND c.comment <> '' THEN 1 ELSE 0 END) AS col_commented, "
+            "MAX(CASE WHEN t.comment IS NOT NULL AND t.comment <> '' THEN 1 ELSE 0 END) AS has_desc "
+            f"FROM {col_src} AS c JOIN {tbl_src} AS t "
+            "ON c.table_catalog = t.table_catalog AND c.table_schema = t.table_schema "
+            "AND c.table_name = t.table_name "
+            f"WHERE {_pair_in(selected, 'c.table_catalog', 'c.table_schema')} "
+            "GROUP BY c.table_catalog, c.table_schema, c.table_name "
+            "ORDER BY has_desc ASC, col_commented * 1.0 / col_total ASC, col_total DESC "
+            f"LIMIT {_METADATA_TABLE_DETAIL_MAX_ROWS}"
         )
     except Exception as e:
         logger.info(f"metadata per-table detail scan failed: {str(e)[:80]}")
         return None
+    if not sel:
+        return None
+    keys = [(r.get("cat"), r.get("sch"), r.get("tbl")) for r in sel]
 
-    # Governed-tag presence is best-effort: a failure leaves tags UNKNOWN ("—"), never
-    # a false "No", mirroring how the headline tagged_tables signal treats failure.
+    # The NAMES of the uncommented columns per selected table (#201), capped per table in
+    # SQL (ROW_NUMBER … <= cap) and restricted to exactly the selected table tuples. A
+    # failure leaves names unknown (the cell falls back to a count).
+    names_by: dict[tuple, list[str]] | None = {}
+    try:
+        tkey = _tuple_in(["table_catalog", "table_schema", "table_name"], keys)
+        nrows = await execute_sql(
+            "SELECT cat, sch, tbl, column_name FROM ("
+            "SELECT table_catalog AS cat, table_schema AS sch, table_name AS tbl, column_name, "
+            "ROW_NUMBER() OVER (PARTITION BY table_catalog, table_schema, table_name "
+            "ORDER BY ordinal_position) AS rn "
+            f"FROM {col_src} "
+            f"WHERE (comment IS NULL OR comment = '') AND {tkey}"
+            f") WHERE rn <= {_METADATA_TABLE_DETAIL_MAX_COLS}"
+        )
+        for r in nrows:
+            names_by.setdefault((r.get("cat"), r.get("sch"), r.get("tbl")), []).append(r.get("column_name"))
+    except Exception:
+        names_by = None
+
+    # Governed-tag presence is best-effort: a failure leaves tags UNKNOWN ("—"), never a
+    # false "No", mirroring how the headline tagged_tables signal treats failure.
     tagged: set[tuple] | None = set()
     try:
         grows = await execute_sql(
             "SELECT DISTINCT catalog_name AS cat, schema_name AS sch, table_name AS tbl "
-            f"FROM {tag_src} WHERE catalog_name IN ({cat_in}) AND schema_name IN ({sch_in})"
+            f"FROM {tag_src} WHERE {_tuple_in(['catalog_name', 'schema_name', 'table_name'], keys)}"
         )
         for r in grows:
             tagged.add((r.get("cat"), r.get("sch"), r.get("tbl")))
     except Exception:
         tagged = None
 
-    col_by: dict[tuple, tuple[int, int]] = {}
-    for r in crows:
-        col_by[(r.get("cat"), r.get("sch"), r.get("tbl"))] = (int(r.get("total") or 0), int(r.get("commented") or 0))
-
     rows: list[dict] = []
-    for r in trows:
+    for r in sel:
         cat, sch, tbl = r.get("cat"), r.get("sch"), r.get("tbl")
-        if (cat, sch) not in sel_set:
-            continue  # independent IN-lists can admit an unselected (catalog, schema) pair
-        c_tot, c_com = col_by.get((cat, sch, tbl), (0, 0))
-        has_desc = int(r.get("commented") or 0) == 1
+        c_tot = int(r.get("col_total") or 0)
+        c_com = int(r.get("col_commented") or 0)
+        uncommented = max(c_tot - c_com, 0)
+        has_desc = int(r.get("has_desc") or 0) == 1
+        names = None if names_by is None else names_by.get((cat, sch, tbl), [])
         rows.append({
             "catalog": cat,
             "schema": sch,
@@ -1028,15 +1109,28 @@ async def _metadata_table_detail(sources: dict, schema_rows: list[dict]) -> dict
             "description": "Yes" if has_desc else "No",
             "columns": c_tot,
             "column_comment_pct": _pct(c_com, c_tot),
+            "uncommented_columns": _format_uncommented(names, uncommented),
             "tags": "—" if tagged is None else ("Yes" if (cat, sch, tbl) in tagged else "No"),
         })
-    if not rows:
-        return None
-    # Worst-first: tables with no description, then the least-commented columns, then
-    # untagged — so the tables making up the uncovered portion sort to the top.
+    # Display worst-first: no description, then least-commented columns, then untagged —
+    # so the tables that make up the uncovered portion sort to the top.
     rows.sort(key=lambda x: (x["description"] == "Yes", x["column_comment_pct"], x["tags"] == "Yes"))
-    total = len(rows)
-    rows = rows[:_METADATA_TABLE_DETAIL_MAX_ROWS]
+
+    # Truncation / omitted disclosure (#201 review): say plainly when schemas or tables
+    # were left out, with counts, and how to inspect the rest.
+    scanned_schemas = len(selected)
+    omitted_schemas = max((total_schemas if total_schemas is not None else scanned_schemas) - scanned_schemas, 0)
+    note_bits = [f"Showing the {len(rows)} lowest-coverage table(s) across the "
+                 f"{scanned_schemas} least-covered schema(s) in scope."]
+    if scanned_tables > len(rows):
+        note_bits.append(f"{scanned_tables - len(rows)} further table(s) in those schemas are not listed.")
+    if omitted_schemas:
+        note_bits.append(f"{omitted_schemas} more schema(s) are not shown — narrow the catalog/schema "
+                         "scope to inspect them.")
+    if names_by is None:
+        note_bits.append("Column names could not be read, so only uncommented counts are shown.")
+    note = " ".join(note_bits) if (scanned_tables > len(rows) or omitted_schemas or names_by is None) else None
+
     columns = [
         {"key": "catalog", "label": "Catalog"},
         {"key": "schema", "label": "Schema"},
@@ -1044,11 +1138,11 @@ async def _metadata_table_detail(sources: dict, schema_rows: list[dict]) -> dict
         {"key": "description", "label": "Description"},
         {"key": "columns", "label": "Columns"},
         {"key": "column_comment_pct", "label": "Columns commented", "unit": "%"},
+        {"key": "uncommented_columns", "label": "Uncommented columns"},
         {"key": "tags", "label": "Tags"},
     ]
-    title = ("Per-table metadata (worst first)" if total <= _METADATA_TABLE_DETAIL_MAX_ROWS
-             else f"Per-table metadata (worst {_METADATA_TABLE_DETAIL_MAX_ROWS} of {total})")
-    return _drill(title, columns, rows, total_rows=total)
+    return _drill("Per-table metadata (worst first)", columns, rows,
+                  total_rows=scanned_tables, note=note)
 
 
 async def probe_metadata() -> dict:
@@ -1193,7 +1287,7 @@ async def probe_metadata() -> dict:
         # failure here must never fail the pillar or change the score, so it is caught
         # separately from the outer probe try/except (which marks the pillar failed).
         try:
-            table_detail = await _metadata_table_detail(s, drill_rows)
+            table_detail = await _metadata_table_detail(s, drill_rows, total_schemas=drill_total)
         except Exception as e:
             logger.info(f"metadata per-table detail errored: {str(e)[:80]}")
             table_detail = None
