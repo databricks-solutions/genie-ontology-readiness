@@ -14,7 +14,8 @@ seams patched so the suite is hermetic. Covers:
 """
 
 import unittest
-from unittest.mock import AsyncMock, patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 from fastapi import FastAPI
@@ -66,17 +67,18 @@ class _McpBase(unittest.IsolatedAsyncioTestCase):
                 r.task.cancel()
         runs._runs.clear()
 
-    async def _rpc(self, method, params=None, msg_id=1):
+    async def _rpc(self, method, params=None, msg_id=1, headers=None):
         body = {"jsonrpc": "2.0", "method": method}
         if msg_id is not None:
             body["id"] = msg_id
         if params is not None:
             body["params"] = params
-        return await self.client.post("/api/mcp", json=body)
+        return await self.client.post("/api/mcp", json=body, headers=headers)
 
-    async def _call_tool(self, name, arguments=None, msg_id=1):
+    async def _call_tool(self, name, arguments=None, msg_id=1, headers=None):
         """Invoke a tool and return (structuredContent, is_error)."""
-        resp = await self._rpc("tools/call", {"name": name, "arguments": arguments or {}}, msg_id)
+        resp = await self._rpc("tools/call", {"name": name, "arguments": arguments or {}},
+                               msg_id, headers=headers)
         self.assertEqual(resp.status_code, 200)
         envelope = resp.json()
         self.assertEqual(envelope["jsonrpc"], "2.0")
@@ -199,38 +201,262 @@ class SinglePillarTest(_McpBase):
         self.assertEqual(m.call_args.args[0], "metadata")
         self.assertEqual(m.call_args.kwargs["catalogs"], ["c1"])
 
-    async def test_invalid_pillar_key_is_rejected_as_tool_error(self):
-        body, is_error = await self._call_tool("run_pillar", {"pillar_key": "not_a_pillar"})
+    async def test_invalid_pillar_key_is_rejected_by_schema_enum(self):
+        # The run_pillar inputSchema advertises an enum built from the authoritative
+        # PILLAR_KEYS, and that enum is enforced before the handler runs.
+        with patch.object(assess_routes, "run_single_pillar", AsyncMock()) as m:
+            body, is_error = await self._call_tool("run_pillar", {"pillar_key": "not_a_pillar"})
         self.assertTrue(is_error)
-        self.assertIn("Unknown pillar", body["error"])
-        self.assertIn("uc_foundation", body["valid_keys"])
+        self.assertIn("allowed values", body["error"])
+        self.assertIn("uc_foundation", body["allowed_values"])
+        m.assert_not_called()  # a bad key never reaches the assessment handler
 
     async def test_missing_pillar_key_is_rejected(self):
-        body, is_error = await self._call_tool("run_pillar", {})
+        with patch.object(assess_routes, "run_single_pillar", AsyncMock()) as m:
+            body, is_error = await self._call_tool("run_pillar", {})
         self.assertTrue(is_error)
         self.assertIn("pillar_key", body["error"])
+        m.assert_not_called()
 
 
 class IdentityTest(_McpBase):
-    async def test_run_is_scoped_to_the_resolved_principal_no_escalation(self):
-        """A run started as one principal is invisible to another — the MCP tools resolve
-        ownership through the same ``current_principal`` path as the REST routes, so there
-        is no way to read another identity's run by guessing its id."""
+    _TOKEN = "obo-token-abc"
+
+    async def test_obo_token_is_forwarded_into_the_full_run_handler(self):
+        """The forwarded X-Forwarded-Access-Token rides the JSON-RPC HTTP request and is
+        passed verbatim into the run registry — the MCP surface runs OBO as the viewer,
+        never with its own identity."""
+        fake_run = SimpleNamespace(id="rid-1")
+        # saves_history is already stubbed False by _McpBase; start_run is replaced so the
+        # token it receives can be asserted without launching a real background task.
+        with patch.object(runs, "start_run", MagicMock(return_value=fake_run)) as m:
+            started, is_error = await self._call_tool(
+                "configure_and_run_assessment", {"catalogs": ["c1"]},
+                headers={"X-Forwarded-Access-Token": self._TOKEN})
+        self.assertFalse(is_error)
+        self.assertEqual(started["run_id"], "rid-1")
+        # runs.start_run(principal, user_token, wsf, catalogs, schemas, ...) — the token is arg[1].
+        self.assertEqual(m.call_args.args[1], self._TOKEN)
+
+    async def test_obo_token_is_forwarded_into_the_single_pillar_handler(self):
+        pillar = {"key": "metadata", "available": True, "score": 1.0}
+        with patch.object(assess_routes, "run_single_pillar",
+                          AsyncMock(return_value=pillar)) as m:
+            _, is_error = await self._call_tool(
+                "run_pillar", {"pillar_key": "metadata"},
+                headers={"X-Forwarded-Access-Token": self._TOKEN})
+        self.assertFalse(is_error)
+        self.assertEqual(m.call_args.kwargs["user_token"], self._TOKEN)
+
+    async def test_ownership_enforced_on_run_result_and_cancel(self):
+        """A run started as one principal cannot be read or cancelled by another — the
+        same resolved-principal scoping the REST routes apply."""
         with patch.object(runs, "run_assessment_stream", _complete_stream()):
             started, _ = await self._call_tool("configure_and_run_assessment", {})
             run_id = started["run_id"]
             await self._await_run(run_id)
 
-            # Owner can read it.
-            status, is_error = await self._call_tool("get_run_status", {"run_id": run_id})
+            # Owner reads the result.
+            result, is_error = await self._call_tool("get_run_result", {"run_id": run_id})
             self.assertFalse(is_error)
-            self.assertEqual(status["state"], "finished")
+            self.assertEqual(result["run_id"], run_id)
 
-            # Switch the resolved identity to a different principal.
-            self.app.dependency_overrides[_shared.current_principal] = lambda: "someone-else@x"
-            status, is_error = await self._call_tool("get_run_status", {"run_id": run_id})
-            self.assertTrue(is_error)  # 404 → tool error; the other user cannot see it
-            self.assertIn("no longer available", status["error"])
+            # A different identity sees neither the result nor a cancel target.
+            self.app.dependency_overrides[_shared.current_principal] = lambda: "other@x"
+            result, is_error = await self._call_tool("get_run_result", {"run_id": run_id})
+            self.assertTrue(is_error)
+            self.assertIn("no longer available", result["error"])
+
+            cancelled, is_error = await self._call_tool("cancel_run", {"run_id": run_id})
+            self.assertTrue(is_error)
+            self.assertIn("no longer running", cancelled["error"])
+
+    async def test_ownership_enforced_on_snapshot_and_compare(self):
+        """get_snapshot / compare_snapshots pass the resolved principal as created_by, so a
+        snapshot that isn't the caller's is simply not found."""
+        owner = self.principal
+
+        async def _fake_get(snapshot_id, created_by=None):
+            # Only the owner can see the snapshots.
+            if created_by == owner:
+                return {"id": snapshot_id, "scorecard": {"pillars": []}}
+            return None
+
+        with patch.object(assess_routes.snapshots, "get_snapshot", AsyncMock(side_effect=_fake_get)), \
+                patch.object(assess_routes, "compare_snapshots", lambda b, c: {"delta": "ok"}):
+            # Owner: both ids resolve.
+            snap, is_error = await self._call_tool("get_snapshot", {"snapshot_id": 1})
+            self.assertFalse(is_error)
+            self.assertEqual(snap["id"], 1)
+            cmp_body, is_error = await self._call_tool("compare_snapshots", {"baseline": 1, "current": 2})
+            self.assertFalse(is_error)
+            self.assertEqual(cmp_body["delta"], "ok")
+
+            # A different identity: not found (created_by scoping enforced).
+            self.app.dependency_overrides[_shared.current_principal] = lambda: "other@x"
+            snap, is_error = await self._call_tool("get_snapshot", {"snapshot_id": 1})
+            self.assertTrue(is_error)
+            cmp_body, is_error = await self._call_tool("compare_snapshots", {"baseline": 1, "current": 2})
+            self.assertTrue(is_error)
+            self.assertEqual(cmp_body["missing"], [1, 2])
+
+
+class SchemaEnforcementTest(_McpBase):
+    """The advertised inputSchema is enforced BEFORE the handler runs, so a misspelled or
+    wrong-typed argument is rejected instead of silently starting a run with defaults."""
+
+    async def test_unknown_field_is_rejected_and_no_run_starts(self):
+        with patch.object(runs, "start_run", MagicMock()) as m:
+            body, is_error = await self._call_tool(
+                "configure_and_run_assessment", {"catalogz": ["c1"]})  # typo
+        self.assertTrue(is_error)
+        self.assertIn("Unknown field", body["error"])
+        self.assertIn("catalogz", body["error"])
+        m.assert_not_called()  # the misspelled scope never started an assessment
+
+    async def test_wrong_type_is_rejected(self):
+        with patch.object(runs, "start_run", MagicMock()) as m:
+            body, is_error = await self._call_tool(
+                "configure_and_run_assessment", {"catalogs": "c1"})  # should be an array
+        self.assertTrue(is_error)
+        self.assertIn("catalogs", body["error"])
+        self.assertIn("array", body["error"])
+        m.assert_not_called()
+
+    async def test_invalid_workspace_mode_is_rejected(self):
+        with patch.object(runs, "start_run", MagicMock()) as m:
+            body, is_error = await self._call_tool(
+                "configure_and_run_assessment",
+                {"workspace_filter": {"mode": "sideways"}})
+        self.assertTrue(is_error)
+        self.assertIn("workspace_filter.mode", body["error"])
+        self.assertIn("include", body["allowed_values"])
+        m.assert_not_called()
+
+    async def test_invalid_workspace_id_element_type_is_rejected(self):
+        body, is_error = await self._call_tool(
+            "configure_and_run_assessment",
+            {"workspace_filter": {"mode": "include", "workspace_ids": [123]}})
+        self.assertTrue(is_error)
+        self.assertIn("workspace_ids", body["error"])
+
+
+class IdCoercionTest(_McpBase):
+    """A snapshot/compare id must be a strict integer — a bool or fractional number is
+    rejected and never reaches the assessment handler (so it can't act on a different id)."""
+
+    async def test_bool_id_never_reaches_get_snapshot(self):
+        with patch.object(assess_routes, "assess_snapshot", AsyncMock()) as m:
+            body, is_error = await self._call_tool("get_snapshot", {"snapshot_id": True})
+        self.assertTrue(is_error)
+        self.assertIn("snapshot_id", body["error"])
+        m.assert_not_called()
+
+    async def test_fractional_id_never_reaches_get_snapshot(self):
+        with patch.object(assess_routes, "assess_snapshot", AsyncMock()) as m:
+            body, is_error = await self._call_tool("get_snapshot", {"snapshot_id": 3.5})
+        self.assertTrue(is_error)
+        m.assert_not_called()
+
+    async def test_fractional_id_never_reaches_compare(self):
+        with patch.object(assess_routes, "assess_compare", AsyncMock()) as m:
+            body, is_error = await self._call_tool(
+                "compare_snapshots", {"baseline": 1, "current": 2.5})
+        self.assertTrue(is_error)
+        m.assert_not_called()
+
+
+class EnvelopeTest(_McpBase):
+    """JSON-RPC 2.0 envelope validation (codes and id handling)."""
+
+    async def test_parse_error_is_32700(self):
+        resp = await self.client.post("/api/mcp", content=b"{not valid json",
+                                      headers={"Content-Type": "application/json"})
+        self.assertEqual(resp.status_code, 200)
+        err = resp.json()["error"]
+        self.assertEqual(err["code"], -32700)
+        self.assertIsNone(resp.json()["id"])
+
+    async def test_non_string_method_is_invalid_request(self):
+        resp = await self.client.post("/api/mcp", json={"jsonrpc": "2.0", "id": 1, "method": 123})
+        err = resp.json()["error"]
+        self.assertEqual(err["code"], -32600)
+
+    async def test_unknown_but_valid_method_is_method_not_found(self):
+        resp = await self._rpc("does/not/exist")
+        self.assertEqual(resp.json()["error"]["code"], -32601)
+
+    async def test_bad_id_type_returns_null_id_and_invalid_request(self):
+        resp = await self.client.post(
+            "/api/mcp", json={"jsonrpc": "2.0", "id": {"nested": 1}, "method": "ping"})
+        envelope = resp.json()
+        self.assertEqual(envelope["error"]["code"], -32600)
+        self.assertIsNone(envelope["id"])  # an object id must NOT be echoed back
+
+    async def test_present_but_scalar_params_is_rejected_not_coerced(self):
+        resp = await self.client.post(
+            "/api/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "ping", "params": False})
+        err = resp.json()["error"]
+        self.assertEqual(err["code"], -32600)
+        self.assertIn("params", err["message"])
+
+    async def test_wrong_jsonrpc_version_is_invalid_request(self):
+        resp = await self.client.post("/api/mcp", json={"jsonrpc": "1.0", "id": 1, "method": "ping"})
+        self.assertEqual(resp.json()["error"]["code"], -32600)
+
+    async def test_ping_returns_empty_result(self):
+        resp = await self._rpc("ping")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json()["result"], {})
+
+
+class BatchTest(_McpBase):
+    async def test_batch_answers_requests_and_drops_notifications(self):
+        batch = [
+            {"jsonrpc": "2.0", "id": 1, "method": "ping"},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},  # notification → no reply
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+        ]
+        resp = await self.client.post("/api/mcp", json=batch)
+        self.assertEqual(resp.status_code, 200)
+        responses = resp.json()
+        self.assertEqual(len(responses), 2)  # the notification produced no response
+        by_id = {r["id"]: r for r in responses}
+        self.assertEqual(by_id[1]["result"], {})
+        self.assertIn("tools", by_id[2]["result"])
+
+    async def test_mixed_batch_reports_per_item_errors(self):
+        batch = [
+            {"jsonrpc": "2.0", "id": 1, "method": "ping"},
+            {"jsonrpc": "2.0", "id": 2, "method": 999},  # invalid envelope
+        ]
+        resp = await self.client.post("/api/mcp", json=batch)
+        responses = resp.json()
+        by_id = {r["id"]: r for r in responses}
+        self.assertEqual(by_id[1]["result"], {})
+        self.assertEqual(by_id[2]["error"]["code"], -32600)
+
+    async def test_all_notification_batch_gets_202(self):
+        batch = [{"jsonrpc": "2.0", "method": "notifications/initialized"}]
+        resp = await self.client.post("/api/mcp", json=batch)
+        self.assertEqual(resp.status_code, 202)
+        self.assertEqual(resp.content, b"")
+
+
+class SnapshotToolInvocationTest(_McpBase):
+    async def test_list_snapshots_and_cancel_run_invoke_the_handlers(self):
+        with patch.object(assess_routes.snapshots, "list_snapshots",
+                          AsyncMock(return_value=[{"id": 7}])):
+            body, is_error = await self._call_tool("list_snapshots", {})
+        self.assertFalse(is_error)
+        self.assertEqual(body["snapshots"], [{"id": 7}])
+
+        # cancel_run on a live run returns {cancelled: true}.
+        with patch.object(runs, "run_assessment_stream", _complete_stream()), \
+                patch.object(runs, "cancel_run", return_value=True):
+            body, is_error = await self._call_tool("cancel_run", {"run_id": "whatever"})
+        self.assertFalse(is_error)
+        self.assertTrue(body["cancelled"])
 
 
 if __name__ == "__main__":

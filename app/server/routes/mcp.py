@@ -80,6 +80,7 @@ class _ToolInputError(Exception):
 
     def __init__(self, message: str, data: Optional[dict] = None):
         super().__init__(message)
+        self.message = message
         self.data = data
 
 
@@ -165,25 +166,78 @@ def _assess_request_from(args: dict) -> assess.AssessRequest:
                               {"detail": e.errors(include_url=False)})
 
 
-def _require_str(args: dict, name: str) -> str:
-    value = args.get(name)
-    if not isinstance(value, str) or not value:
-        raise _ToolInputError(f"'{name}' is required and must be a non-empty string.")
-    return value
+# ---------------------------------------------------------------------------
+# Input-schema enforcement — the advertised tool `inputSchema` is actually
+# validated before a handler runs, so a misspelled/wrong-typed/out-of-range
+# argument is rejected instead of silently starting a run with defaults.
+# ---------------------------------------------------------------------------
+def _type_matches(value: object, expected: str) -> bool:
+    """Whether ``value`` matches a JSON-Schema ``type``. ``integer`` is STRICT: a
+    bool is never an integer (``True``/``False`` would otherwise coerce to 1/0), and a
+    fractional/float number is not an integer — so an id can never silently change
+    (REST rejects fractional ids too). ``number`` likewise excludes bool."""
+    if expected == "object":
+        return isinstance(value, dict)
+    if expected == "array":
+        return isinstance(value, list)
+    if expected == "string":
+        return isinstance(value, str)
+    if expected == "boolean":
+        return isinstance(value, bool)
+    if expected == "integer":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if expected == "number":
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    return True
 
 
-def _require_int(args: dict, name: str) -> int:
-    value = args.get(name)
-    if isinstance(value, bool) or not isinstance(value, int):
-        # Accept an integer-valued string / float too, to be forgiving to agents.
-        try:
-            return int(value)  # type: ignore[arg-type]
-        except (TypeError, ValueError):
-            raise _ToolInputError(f"'{name}' is required and must be an integer.")
-    return value
+def _join_path(path: str, key: str) -> str:
+    return f"{path}.{key}" if path else key
+
+
+def _validate_value(schema: dict, value: object, path: str) -> None:
+    """Validate ``value`` against the subset of JSON Schema the tool schemas use
+    (``type`` / ``enum`` / ``properties`` / ``required`` / ``additionalProperties:false``
+    / array ``items``). Raises ``_ToolInputError`` with a tight message on the first
+    violation, so the advertised schema is genuinely enforced."""
+    label = path or "argument"
+    expected = schema.get("type")
+    if expected and not _type_matches(value, expected):
+        raise _ToolInputError(f"'{label}' must be of type {expected}.")
+    enum = schema.get("enum")
+    if enum is not None and value not in enum:
+        raise _ToolInputError(f"'{label}' must be one of the allowed values.",
+                              {"field": label, "allowed_values": list(enum)})
+    if expected == "object":
+        assert isinstance(value, dict)
+        props: dict = schema.get("properties", {})
+        if schema.get("additionalProperties") is False:
+            extra = sorted(k for k in value if k not in props)
+            if extra:
+                raise _ToolInputError(
+                    f"Unknown field(s) {extra} for '{path or 'arguments'}'.",
+                    {"allowed_fields": sorted(props)})
+        for req in schema.get("required", []):
+            if req not in value:
+                raise _ToolInputError(f"'{_join_path(path, req)}' is required.")
+        for key, subschema in props.items():
+            if key in value and value[key] is not None:
+                _validate_value(subschema, value[key], _join_path(path, key))
+    elif expected == "array":
+        assert isinstance(value, list)
+        item_schema = schema.get("items")
+        if isinstance(item_schema, dict):
+            for i, item in enumerate(value):
+                _validate_value(item_schema, item, f"{label}[{i}]")
+
+
+def _validate_arguments(schema: dict, arguments: dict) -> None:
+    """Validate a ``tools/call`` arguments object against its tool's input schema."""
+    _validate_value(schema, arguments, "")
 
 
 def _optional_wait(args: dict, default: float = 0.0) -> float:
+    """The ``wait`` seconds (schema already guaranteed it is a number if present)."""
     value = args.get("wait", default)
     try:
         return max(0.0, float(value))
@@ -210,30 +264,26 @@ async def _tool_run_assessment_and_wait(args: dict, principal: str, token: Optio
 
 
 async def _tool_run_pillar(args: dict, principal: str, token: Optional[str]):
-    pillar_key = _require_str(args, "pillar_key")
-    # Validate against the authoritative PILLAR_KEYS (server.pillars) up front so an
-    # agent gets a tight, discoverable rejection; the route re-checks it too.
-    if pillar_key not in PILLAR_KEYS:
-        raise _ToolInputError(f"Unknown pillar '{pillar_key}'.", {"valid_keys": PILLAR_KEYS})
+    # Schema validation (enum built from the authoritative server.pillars.PILLAR_KEYS)
+    # already rejected any key outside the canonical set before this runs; the route
+    # re-checks it too. So the key here is guaranteed valid.
+    pillar_key = args["pillar_key"]
     req = _assess_request_from(args)
     return await assess.assess_pillar(pillar_key=pillar_key, req=req,
                                       x_forwarded_access_token=token)
 
 
 async def _tool_get_run_status(args: dict, principal: str, token: Optional[str]):
-    run_id = _require_str(args, "run_id")
-    return await assess.assess_run_status(run_id=run_id, principal=principal)
+    return await assess.assess_run_status(run_id=args["run_id"], principal=principal)
 
 
 async def _tool_get_run_result(args: dict, principal: str, token: Optional[str]):
-    run_id = _require_str(args, "run_id")
     wait = _optional_wait(args, default=0.0)
-    return await assess.assess_run_result(run_id=run_id, wait=wait, principal=principal)
+    return await assess.assess_run_result(run_id=args["run_id"], wait=wait, principal=principal)
 
 
 async def _tool_cancel_run(args: dict, principal: str, token: Optional[str]):
-    run_id = _require_str(args, "run_id")
-    return await assess.assess_run_cancel(run_id=run_id, principal=principal)
+    return await assess.assess_run_cancel(run_id=args["run_id"], principal=principal)
 
 
 async def _tool_list_snapshots(args: dict, principal: str, token: Optional[str]):
@@ -241,14 +291,13 @@ async def _tool_list_snapshots(args: dict, principal: str, token: Optional[str])
 
 
 async def _tool_get_snapshot(args: dict, principal: str, token: Optional[str]):
-    snapshot_id = _require_int(args, "snapshot_id")
-    return await assess.assess_snapshot(snapshot_id=snapshot_id, principal=principal)
+    # Schema enforced a strict integer id (no bool, no fractional) before this runs.
+    return await assess.assess_snapshot(snapshot_id=args["snapshot_id"], principal=principal)
 
 
 async def _tool_compare_snapshots(args: dict, principal: str, token: Optional[str]):
-    baseline = _require_int(args, "baseline")
-    current = _require_int(args, "current")
-    return await assess.assess_compare(baseline=baseline, current=current, principal=principal)
+    return await assess.assess_compare(baseline=args["baseline"], current=args["current"],
+                                       principal=principal)
 
 
 ToolHandler = Callable[[dict, str, Optional[str]], Awaitable[object]]
@@ -454,9 +503,10 @@ async def _tools_call(params: dict, principal: str, token: Optional[str]) -> dic
     if not isinstance(arguments, dict):
         raise _RpcError(_INVALID_PARAMS, "'arguments' must be an object.")
     try:
+        _validate_arguments(tool["inputSchema"], arguments)
         raw = await tool["handler"](arguments, principal, token)
     except _ToolInputError as e:
-        return _tool_error_result(str(e), e.data)
+        return _tool_error_result(e.message, e.data)
     payload, is_error = _unwrap(raw)
     return _tool_result(payload, is_error)
 
@@ -477,29 +527,67 @@ async def _dispatch(method: object, params: dict, principal: str, token: Optiona
     raise _RpcError(_METHOD_NOT_FOUND, f"Method not found: {method}")
 
 
+def _valid_id(msg_id: object) -> bool:
+    """A JSON-RPC ``id`` must be a String, Number, or Null (a bool is NOT a JSON-RPC
+    number). An object/array id is invalid and must be echoed back as null."""
+    if msg_id is None or isinstance(msg_id, str):
+        return True
+    return isinstance(msg_id, (int, float)) and not isinstance(msg_id, bool)
+
+
 async def _handle_message(message: object, principal: str, token: Optional[str]) -> Optional[dict]:
     """Handle one JSON-RPC message; return the response object, or ``None`` for a
-    notification (no ``id``) / notification-method so the transport sends no body."""
+    notification (no ``id``) / notification-method so the transport sends no body.
+
+    The envelope is validated BEFORE dispatch: a non-object request, a missing/non-string
+    ``method``, a disallowed ``id`` type, or a present-but-non-structured ``params`` are
+    all Invalid Request (-32600) — and the error ``id`` is null whenever the request's id
+    was absent or itself invalid."""
     if not isinstance(message, dict):
         return _rpc_error(None, _INVALID_REQUEST, "Invalid Request: expected a JSON-RPC object.")
+
+    has_id = "id" in message
+    raw_id = message.get("id")
+    is_notification = not has_id
+    # A request carrying an id of a disallowed type is itself invalid, and its error id
+    # MUST be null (we never echo an object/array/bool id back).
+    if has_id and not _valid_id(raw_id):
+        return _rpc_error(None, _INVALID_REQUEST,
+                          "Invalid Request: 'id' must be a string, number, or null.")
+    msg_id = raw_id if has_id else None
+
+    def _fail(code: int, message_text: str, data: Optional[dict] = None) -> Optional[dict]:
+        # A notification gets no reply, even on error (the server can't address one).
+        return None if is_notification else _rpc_error(msg_id, code, message_text, data)
+
     if message.get("jsonrpc") != "2.0":
-        return _rpc_error(message.get("id"), _INVALID_REQUEST,
-                          "Invalid Request: 'jsonrpc' must be '2.0'.")
-    is_notification = "id" not in message
-    msg_id = message.get("id")
+        return _fail(_INVALID_REQUEST, "Invalid Request: 'jsonrpc' must be '2.0'.")
+
     method = message.get("method")
-    params = message.get("params") or {}
-    if not isinstance(params, dict):
-        return None if is_notification else _rpc_error(msg_id, _INVALID_PARAMS,
-                                                       "'params' must be an object.")
+    if not isinstance(method, str) or not method:
+        return _fail(_INVALID_REQUEST, "Invalid Request: 'method' must be a non-empty string.")
+
+    if "params" in message:
+        params = message["params"]
+        # Present params MUST be a structured value (object or array) — never coerce a
+        # falsy scalar like `false`/`0`/`""` into an empty object.
+        if not isinstance(params, (dict, list)):
+            return _fail(_INVALID_REQUEST, "Invalid Request: 'params' must be an object or array.")
+    else:
+        params = {}
+    # Every method on this server takes named parameters; positional (array) params are
+    # structurally valid JSON-RPC but unsupported here.
+    if isinstance(params, list):
+        return _fail(_INVALID_PARAMS,
+                     "This server's methods take named parameters (an object), not an array.")
+
     try:
         result = await _dispatch(method, params, principal, token)
     except _RpcError as e:
-        return None if is_notification else _rpc_error(msg_id, e.code, e.message, e.data)
+        return _fail(e.code, e.message, e.data)
     except Exception as e:
         reference, safe = safe_error(e, f"mcp method {method}", logger)
-        return None if is_notification else _rpc_error(
-            msg_id, _INTERNAL_ERROR, safe, {"reference": reference})
+        return _fail(_INTERNAL_ERROR, safe, {"reference": reference})
     if is_notification:
         return None
     return {"jsonrpc": "2.0", "id": msg_id, "result": result}
