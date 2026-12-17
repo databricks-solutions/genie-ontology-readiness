@@ -161,8 +161,12 @@ function unavailableStyle(reason: UnavailableReason | null) {
 
 export default function PillarDetail({ pillar, config }: { pillar: PillarScore; config: AppConfig }) {
   const [drillOpen, setDrillOpen] = useState(false);
+  const [tableDrillOpen, setTableDrillOpen] = useState(false);
   const [sqlOpen, setSqlOpen] = useState(false);
   const hasDrill = !!pillar.drill_down && (pillar.drill_down.rows?.length ?? 0) > 0;
+  // Per-table metadata detail (#201): a second drill-down beneath the schema-level one,
+  // listing the specific tables/columns that lack metadata.
+  const hasTableDetail = !!pillar.table_detail && (pillar.table_detail.rows?.length ?? 0) > 0;
   const hasQueries = (pillar.source_queries?.length ?? 0) > 0;
 
   const drillModal = drillOpen ? (
@@ -172,6 +176,15 @@ export default function PillarDetail({ pillar, config }: { pillar: PillarScore; 
       drill={pillar.drill_down}
       queries={pillar.source_queries || []}
       onClose={() => setDrillOpen(false)}
+    />
+  ) : null;
+  const tableDrillModal = tableDrillOpen ? (
+    <DrillDownModal
+      pillarName={pillar.name}
+      pillarKey={`${pillar.key}-tables`}
+      drill={pillar.table_detail || null}
+      queries={pillar.source_queries || []}
+      onClose={() => setTableDrillOpen(false)}
     />
   ) : null;
   // SQL-only overlay for pillars that have no drill-down table (unavailable pillars,
@@ -267,22 +280,33 @@ export default function PillarDetail({ pillar, config }: { pillar: PillarScore; 
 
       {/* Drill down: opens an overlay with the per-asset table (sortable, ~10 rows then
           scroll), slice-by filters (workspace/catalog/schema), CSV export, and a View SQL
-          button (#10/#22). Pillars with no per-asset rows go straight to the SQL overlay. */}
-      {hasDrill ? (
-        <button
-          onClick={() => setDrillOpen(true)}
-          className="btn-secondary py-1.5 px-3 inline-flex items-center gap-1.5 text-xs"
-        >
-          <Table2 size={14} /> Drill down ({pillar.drill_down!.rows.length})
-        </button>
-      ) : hasQueries ? (
-        <button
-          onClick={() => setSqlOpen(true)}
-          className="btn-secondary py-1.5 px-3 inline-flex items-center gap-1.5 text-xs"
-        >
-          <Code size={13} /> View SQL
-        </button>
-      ) : null}
+          button (#10/#22). Pillars with no per-asset rows go straight to the SQL overlay.
+          Metadata Richness also offers a per-table detail overlay (#201). */}
+      <div className="flex flex-wrap items-center gap-2">
+        {hasDrill ? (
+          <button
+            onClick={() => setDrillOpen(true)}
+            className="btn-secondary py-1.5 px-3 inline-flex items-center gap-1.5 text-xs"
+          >
+            <Table2 size={14} /> Drill down ({pillar.drill_down!.rows.length})
+          </button>
+        ) : hasQueries ? (
+          <button
+            onClick={() => setSqlOpen(true)}
+            className="btn-secondary py-1.5 px-3 inline-flex items-center gap-1.5 text-xs"
+          >
+            <Code size={13} /> View SQL
+          </button>
+        ) : null}
+        {hasTableDetail && (
+          <button
+            onClick={() => setTableDrillOpen(true)}
+            className="btn-secondary py-1.5 px-3 inline-flex items-center gap-1.5 text-xs"
+          >
+            <Table2 size={14} /> Per-table detail ({pillar.table_detail!.rows.length})
+          </button>
+        )}
+      </div>
 
       {pillar.key === 'uc_foundation' &&
         Array.isArray(pillar.metrics?.legacy_by_schema) &&
@@ -312,6 +336,7 @@ export default function PillarDetail({ pillar, config }: { pillar: PillarScore; 
       {pillar.key === 'genie_agents' && config.genie_space_configured && <GenieTester />}
 
       {drillModal}
+      {tableDrillModal}
       {sqlModal}
     </div>
   );

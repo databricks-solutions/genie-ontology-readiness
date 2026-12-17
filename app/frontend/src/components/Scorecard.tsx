@@ -345,7 +345,7 @@ export default function Scorecard({
         const pillars = config.pillars
           .map((cp) => pillarsByKey[cp.key])
           .filter(Boolean)
-          .map(({ drill_down, source_queries, ...rest }) => rest);
+          .map(({ drill_down, table_detail, source_queries, ...rest }) => rest);
         body = { scorecard: { overall, pillars, top_gaps: topGaps } };
       }
       const res = await fetch('/api/assess/pdf', {

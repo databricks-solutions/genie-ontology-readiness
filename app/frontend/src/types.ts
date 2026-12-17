@@ -190,6 +190,9 @@ export interface PillarScore {
   metrics: Record<string, unknown>;
   identity: SignalIdentity | null;
   drill_down: DrillDown | null;
+  // Per-table breakdown beneath the schema-level drill-down (#201, Metadata Richness):
+  // which specific tables/columns lack metadata. Null for other pillars / when unbuilt.
+  table_detail?: DrillDown | null;
   source_queries: SourceQuery[];
   unavailable_reason: UnavailableReason | null;
   // Left out of the overall score (not a 0), with a short reason to show the user.
