@@ -13,6 +13,62 @@ const DIM_LABEL: Record<string, string> = {
   agent: 'Agent',
 };
 
+// Column keys whose cell is a comma-separated list of names that can get long (#201
+// review feedback: a wide table's uncommented-column list wrapped to many lines and
+// took up too much vertical space). These render as one compact row — the first few
+// names inline with a "+N more" affordance to reveal the rest — instead of wrapping.
+const LIST_COLUMN_KEYS = new Set(['uncommented_columns']);
+// How many names to show before collapsing into "+N more".
+const LIST_INLINE_MAX = 3;
+// A trailing server-side truncation marker like " (+5 more)" (see probes.py
+// `_format_uncommented`, which already caps very wide tables). We fold its remainder
+// into the inline count so the two "+N more" markers never stack.
+const SERVER_MORE_RE = /\s*\(\+(\d+) more\)$/;
+
+// One compact, expandable cell for a long comma-separated name list. Reuses the
+// inline "+N more" idiom from utils/scope.ts. Display-only: the raw string is left
+// untouched for sorting and CSV export. Sentinel values ("—", "N uncommented") and
+// short lists render verbatim with no affordance.
+function ListCell({ value }: { value: string }) {
+  const [expanded, setExpanded] = useState(false);
+  const m = value.match(SERVER_MORE_RE);
+  const serverExtra = m ? Number(m[1]) : 0;
+  const base = m ? value.slice(0, m.index) : value;
+  const items = base.split(', ').map((s) => s.trim()).filter(Boolean);
+  const remaining = Math.max(items.length - LIST_INLINE_MAX, 0) + serverExtra;
+
+  // Nothing to collapse (sentinel, empty, or already short): render verbatim.
+  if (items.length === 0 || remaining === 0) return <>{value}</>;
+
+  if (expanded) {
+    return (
+      <span className="whitespace-normal break-words">
+        {value}{' '}
+        <button
+          type="button"
+          onClick={() => setExpanded(false)}
+          className="font-sans font-medium text-databricks-600 hover:text-databricks-700 hover:underline"
+        >
+          Show less
+        </button>
+      </span>
+    );
+  }
+  return (
+    <span className="whitespace-nowrap">
+      {items.slice(0, LIST_INLINE_MAX).join(', ')}{' '}
+      <button
+        type="button"
+        onClick={() => setExpanded(true)}
+        className="font-sans font-medium text-databricks-600 hover:text-databricks-700 hover:underline"
+        aria-label={`Show ${remaining} more uncommented column${remaining === 1 ? '' : 's'}`}
+      >
+        +{remaining} more
+      </button>
+    </span>
+  );
+}
+
 // Focused overlay for a pillar's drill-down (#10/#22): a filterable, sortable table
 // (slice by workspace/catalog/schema where present), CSV export of the current view,
 // and a "View SQL" button that opens the source SQL in its own overlay. Opened from
@@ -177,14 +233,21 @@ export default function DrillDownModal({
                     <tbody>
                       {sorted.map((r, i) => (
                         <tr key={i} className="border-t border-gray-100">
-                          {drill.columns.map((c, j) => (
-                            <td
-                              key={c.key}
-                              className={`px-3 py-1.5 ${j === 0 ? 'text-ink-800 font-mono text-xs' : 'text-right tabular-nums text-ink-700'}`}
-                            >
-                              {r[c.key] === null || r[c.key] === undefined ? '—' : `${r[c.key]}${c.unit ? c.unit : ''}`}
-                            </td>
-                          ))}
+                          {drill.columns.map((c, j) => {
+                            const raw = r[c.key];
+                            const isNull = raw === null || raw === undefined;
+                            const isList = LIST_COLUMN_KEYS.has(c.key);
+                            const className = isList
+                              ? 'px-3 py-1.5 text-left align-top text-ink-800 font-mono text-xs'
+                              : `px-3 py-1.5 ${j === 0 ? 'text-ink-800 font-mono text-xs' : 'text-right tabular-nums text-ink-700'}`;
+                            return (
+                              <td key={c.key} className={className}>
+                                {isNull ? '—'
+                                  : isList ? <ListCell value={String(raw)} />
+                                  : `${raw}${c.unit ? c.unit : ''}`}
+                              </td>
+                            );
+                          })}
                         </tr>
                       ))}
                     </tbody>

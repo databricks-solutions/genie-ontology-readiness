@@ -135,6 +135,79 @@ describe('DrillDownModal — per-table metadata detail (#201)', () => {
   });
 });
 
+// Long uncommented-column lists used to wrap to many lines and make each table row
+// very tall (#201 review feedback). They now render as one compact row: the first few
+// names inline with a "+N more" affordance that expands to the full list.
+const longDetail: DrillDown = {
+  title: 'Per-table metadata (worst first)',
+  columns: [
+    { key: 'table', label: 'Table' },
+    { key: 'uncommented_columns', label: 'Uncommented columns' },
+  ],
+  rows: [
+    // 7 names, no server marker: shows the first 3 + "+4 more".
+    { table: 'wide', uncommented_columns: 'c1, c2, c3, c4, c5, c6, c7' },
+    // 4 names the server already capped with its own "(+6 more)": the two markers must
+    // fold into a single "+7 more" (3 hidden here + 4 the server dropped... i.e. 1 + 6).
+    { table: 'server_capped', uncommented_columns: 'a, b, c, d (+6 more)' },
+    // Short list and the "fully covered" sentinel render verbatim with no affordance.
+    { table: 'short', uncommented_columns: 'x, y' },
+    { table: 'none', uncommented_columns: '—' },
+  ],
+};
+
+describe('DrillDownModal — long uncommented-column list truncation (#201 feedback)', () => {
+  function renderLong() {
+    render(
+      <DrillDownModal
+        pillarName="Metadata Richness"
+        pillarKey="metadata-tables"
+        drill={longDetail}
+        queries={[]}
+        onClose={() => {}}
+      />,
+    );
+  }
+
+  it('truncates a long list to the first few names with a "+N more" affordance', () => {
+    renderLong();
+    const row = within(rowFor('wide'));
+    // Only the first 3 names are shown inline; the 4th-7th are hidden until expanded.
+    expect(row.getByText('c1, c2, c3')).toBeTruthy();
+    expect(row.queryByText('c1, c2, c3, c4, c5, c6, c7')).toBeNull();
+    expect(row.getByText('+4 more')).toBeTruthy();
+  });
+
+  it('folds the server-side "(+N more)" marker into the inline count (correct N)', () => {
+    renderLong();
+    const row = within(rowFor('server_capped'));
+    expect(row.getByText('a, b, c')).toBeTruthy();
+    // 1 name hidden inline + 6 the server already dropped = 7, not two stacked markers.
+    expect(row.getByText('+7 more')).toBeTruthy();
+    expect(row.queryByText(/\+6 more/)).toBeNull();
+  });
+
+  it('shows a short list and the "—" sentinel in full with no "+N more"', () => {
+    renderLong();
+    const shortRow = within(rowFor('short'));
+    expect(shortRow.getByText('x, y')).toBeTruthy();
+    expect(shortRow.queryByRole('button', { name: /more/i })).toBeNull();
+    const noneRow = within(rowFor('none'));
+    expect(noneRow.getByText('—')).toBeTruthy();
+    expect(noneRow.queryByRole('button', { name: /more/i })).toBeNull();
+  });
+
+  it('expands to the full list when "+N more" is clicked, then collapses again', () => {
+    renderLong();
+    fireEvent.click(within(rowFor('wide')).getByText('+4 more'));
+    // The complete name list is now visible, with a "Show less" control to re-collapse.
+    expect(within(rowFor('wide')).getByText('c1, c2, c3, c4, c5, c6, c7')).toBeTruthy();
+    fireEvent.click(within(rowFor('wide')).getByText('Show less'));
+    expect(within(rowFor('wide')).getByText('+4 more')).toBeTruthy();
+    expect(within(rowFor('wide')).queryByText('c1, c2, c3, c4, c5, c6, c7')).toBeNull();
+  });
+});
+
 describe('PillarDetail — per-table detail entry point (#201)', () => {
   it('opens the per-table detail modal when its button is clicked (interaction)', () => {
     render(<PillarDetail pillar={metadataPillar()} config={config} />);
