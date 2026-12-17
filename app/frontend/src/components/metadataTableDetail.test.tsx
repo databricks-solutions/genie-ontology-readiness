@@ -148,11 +148,14 @@ const longDetail: DrillDown = {
     // 7 names, no server marker: shows the first 3 + "+4 more".
     { table: 'wide', uncommented_columns: 'c1, c2, c3, c4, c5, c6, c7' },
     // 4 names the server already capped with its own "(+6 more)": the two markers must
-    // fold into a single "+7 more" (3 hidden here + 4 the server dropped... i.e. 1 + 6).
+    // fold into a single "+7 more" — 1 name hidden inline (4 shown minus the 3 cap) + 6
+    // the server already dropped = 7.
     { table: 'server_capped', uncommented_columns: 'a, b, c, d (+6 more)' },
-    // Short list and the "fully covered" sentinel render verbatim with no affordance.
+    // Short list and the two sentinels (fully covered "—", and "N uncommented" when the
+    // column names could not be read) render verbatim with no affordance.
     { table: 'short', uncommented_columns: 'x, y' },
     { table: 'none', uncommented_columns: '—' },
+    { table: 'unread', uncommented_columns: '5 uncommented' },
   ],
 };
 
@@ -187,7 +190,7 @@ describe('DrillDownModal — long uncommented-column list truncation (#201 feedb
     expect(row.queryByText(/\+6 more/)).toBeNull();
   });
 
-  it('shows a short list and the "—" sentinel in full with no "+N more"', () => {
+  it('shows a short list and the "—" / "N uncommented" sentinels in full with no "+N more"', () => {
     renderLong();
     const shortRow = within(rowFor('short'));
     expect(shortRow.getByText('x, y')).toBeTruthy();
@@ -195,6 +198,10 @@ describe('DrillDownModal — long uncommented-column list truncation (#201 feedb
     const noneRow = within(rowFor('none'));
     expect(noneRow.getByText('—')).toBeTruthy();
     expect(noneRow.queryByRole('button', { name: /more/i })).toBeNull();
+    // "N uncommented" (column names unavailable) is a passthrough sentinel, not a list.
+    const unreadRow = within(rowFor('unread'));
+    expect(unreadRow.getByText('5 uncommented')).toBeTruthy();
+    expect(unreadRow.queryByRole('button', { name: /more/i })).toBeNull();
   });
 
   it('expands to the full list when "+N more" is clicked, then collapses again', () => {

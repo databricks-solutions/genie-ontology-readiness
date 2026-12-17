@@ -47,6 +47,7 @@ function ListCell({ value }: { value: string }) {
         <button
           type="button"
           onClick={() => setExpanded(false)}
+          aria-expanded={true}
           className="font-sans font-medium text-databricks-600 hover:text-databricks-700 hover:underline"
         >
           Show less
@@ -60,6 +61,7 @@ function ListCell({ value }: { value: string }) {
       <button
         type="button"
         onClick={() => setExpanded(true)}
+        aria-expanded={false}
         className="font-sans font-medium text-databricks-600 hover:text-databricks-700 hover:underline"
         aria-label={`Show ${remaining} more uncommented column${remaining === 1 ? '' : 's'}`}
       >
