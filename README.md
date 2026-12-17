@@ -615,6 +615,47 @@ it supplies** — the API still honors what it is given:
 The API adds no way to bypass this — it cannot read as a user whose token it does not
 carry.
 
+### MCP (agent-facing) interface
+
+The same assessment verbs are exposed as a minimal **Model Context Protocol (MCP)**
+JSON-RPC 2.0 server (#191), served from the app at **`POST /api/mcp`** — so an agent can
+discover and drive the assessment with no bespoke client. It is a thin wrapper over the
+programmatic API above: the tools call the **same in-process handlers**, so there is no
+duplicated scoring logic, no second code path, and no new runtime dependency (it reuses
+the JSON-RPC conventions the app already speaks for its Genie-MCP probe).
+
+Methods: `initialize`, `tools/list`, `tools/call` (plus `ping` and `notifications/*`).
+One JSON-RPC message per POST, answered as `application/json`; a notification (no `id`)
+is acknowledged with HTTP 202 and no body. Tools:
+
+| Tool | Wraps | Purpose |
+|---|---|---|
+| `configure_and_run_assessment` | `POST /assess/runs` | Start a background run → `{run_id}`. |
+| `run_assessment_and_wait` | `POST /assess/runs?wait=` | Start + block up to `wait` s for the scorecard (one call). |
+| `run_pillar` | `POST /assess/pillars/{key}` | Run one pillar in isolation (`pillar_key` validated against the canonical keys). |
+| `get_run_status` | `GET /assess/runs/{id}` | Run status JSON. |
+| `get_run_result` | `GET /assess/runs/{id}/result` | Final scorecard (optional `wait` long-poll). |
+| `cancel_run` | `DELETE /assess/runs/{id}` | Stop a running assessment. |
+| `list_snapshots` | `GET /assess/history` | The caller's saved history. |
+| `get_snapshot` | `GET /assess/snapshot/{id}` | One saved assessment. |
+| `compare_snapshots` | `GET /assess/compare` | Per-pillar + overall deltas between two saved runs. |
+
+Tool arguments mirror the REST body exactly: scope (`workspace_filter {mode,
+workspace_ids}`, `catalogs`, `schemas`) and the per-call behavior flags (`force_sp`,
+`assess_uc_pages`, `probe_genie_mcp`). Each tool carries a self-describing JSON input
+schema so capability is discoverable via `tools/list` with no external docs. (As with the
+REST body, the deployed `GENIE_SPACE_ID` is **not** a per-call argument — it drives only
+the live Genie conversation demo, not which agent the Genie pillar assesses.)
+
+**Identity — no privilege escalation.** The JSON-RPC request rides the same FastAPI
+transport as the REST API, so the Apps proxy's `X-Forwarded-Email` /
+`X-Forwarded-Access-Token` headers are present on it. The endpoint resolves ownership with
+the **same `current_principal`** dependency the REST routes use and forwards the same OBO
+token into the handlers, so every tool runs under exactly the app's identity policy
+(OBO-first, SP fallback) and **never with more access** — per-user reads are scoped to the
+resolved principal, so one caller cannot reach another's runs or history by guessing an id,
+and no new secret material is introduced.
+
 ## Permissions required
 
 The app reads only **metadata** (`information_schema`, tags) and **system tables**

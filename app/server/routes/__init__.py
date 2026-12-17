@@ -20,6 +20,7 @@ from .plan import router as plan_router
 from .genie import router as genie_router
 from .workspaces import router as workspaces_router
 from .catalogs import router as catalogs_router
+from .mcp import router as mcp_router
 
 
 def _phase_dep(phase: str):
@@ -47,6 +48,9 @@ _PHASE_BY_ROUTER = [
     (catalogs_router, "assess"),
     (workspaces_router, "assess"),
     (genie_router, "assess"),
+    # The MCP JSON-RPC surface (#191) wraps the assessment verbs, so it is part of the
+    # Assess phase and its outbound Databricks calls are tagged like the other assess routers.
+    (mcp_router, "assess"),
     (plan_router, "plan"),
     (content_router, "learn"),
 ]
